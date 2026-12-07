@@ -1,0 +1,69 @@
+-- goivr schema (SQLite 3).
+--
+-- Every timestamp is stored as RFC3339 UTC text ("2006-01-02T15:04:05Z"), so
+-- lexicographic ordering equals chronological ordering and comparisons in
+-- WHERE clauses need no date parsing.
+
+CREATE TABLE IF NOT EXISTS campaigns (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT    NOT NULL UNIQUE,
+    trunk       TEXT    NOT NULL DEFAULT '',
+    context     TEXT    NOT NULL DEFAULT 'ivr-marca1',
+    exten       TEXT    NOT NULL DEFAULT 's',
+    webhook_url TEXT    NOT NULL DEFAULT '',
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- One row per phone number inside a campaign. UNIQUE(campaign_id, phone) is
+-- the deduplication key used by `goivr import`, and (campaign_id, state) is
+-- the index that makes "give me the next pending leads" cheap.
+CREATE TABLE IF NOT EXISTS leads (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id   INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
+    phone         TEXT    NOT NULL,
+    name          TEXT    NOT NULL DEFAULT '',
+    state         TEXT    NOT NULL DEFAULT 'PENDING',
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    last_uniqueid TEXT    NOT NULL DEFAULT '',
+    interested_at TEXT,
+    updated_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE (campaign_id, phone)
+);
+
+-- Append-only audit trail: one row per dial attempt.
+CREATE TABLE IF NOT EXISTS call_logs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id  INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
+    lead_id      INTEGER NOT NULL REFERENCES leads (id) ON DELETE CASCADE,
+    action_id    TEXT    NOT NULL DEFAULT '',
+    uniqueid     TEXT    NOT NULL DEFAULT '',
+    outcome      TEXT    NOT NULL DEFAULT '',
+    hangup_cause TEXT    NOT NULL DEFAULT '',
+    started_at   TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    finished_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- Durable outbox: a webhook for an interested lead is written here in the
+-- same code path that marks the lead INTERESTED_1, so a crash or a dead
+-- endpoint can never lose the lead. Workers claim rows by
+-- (state, next_attempt_at) and retry with a persisted backoff.
+CREATE TABLE IF NOT EXISTS webhook_queue (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    lead_id         INTEGER NOT NULL REFERENCES leads (id) ON DELETE CASCADE,
+    campaign_id     INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
+    phone           TEXT    NOT NULL,
+    url             TEXT    NOT NULL DEFAULT '',
+    payload         TEXT    NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    state           TEXT    NOT NULL DEFAULT 'PENDING',
+    next_attempt_at TEXT    NOT NULL,
+    sent_at         TEXT,
+    last_error      TEXT    NOT NULL DEFAULT '',
+    created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_leads_campaign_state ON leads (campaign_id, state);
+CREATE INDEX IF NOT EXISTS idx_call_logs_lead       ON call_logs (lead_id);
+CREATE INDEX IF NOT EXISTS idx_call_logs_uniqueid   ON call_logs (uniqueid);
+CREATE INDEX IF NOT EXISTS idx_webhook_queue_due    ON webhook_queue (state, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_queue_lead   ON webhook_queue (lead_id);

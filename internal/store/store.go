@@ -1,0 +1,779 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// schemaSQL is the whole DDL, embedded so the binary is self-contained: no
+// migrations directory to ship next to the executable.
+//
+//go:embed schema.sql
+var schemaSQL string
+
+// schemaVersion is tracked in PRAGMA user_version so future releases can run
+// incremental migrations without guessing what the file already contains.
+const schemaVersion = 1
+
+// ErrNotFound is returned when a campaign or lead lookup fails.
+var ErrNotFound = errors.New("store: not found")
+
+const timeLayout = "2006-01-02T15:04:05Z"
+
+func nowStr() string { return time.Now().UTC().Format(timeLayout) }
+
+// Store wraps the SQLite database. It is safe for concurrent use: all writes
+// go through single statements executed by database/sql.
+type Store struct {
+	db   *sql.DB
+	path string
+}
+
+// Campaign holds the persisted defaults for a dialing campaign. `run` uses
+// them as flag defaults so a campaign can be repeated without retyping the
+// trunk or the webhook URL.
+type Campaign struct {
+	ID         int64
+	Name       string
+	Trunk      string
+	Context    string
+	Exten      string
+	WebhookURL string
+	CreatedAt  time.Time
+}
+
+// Lead is one phone number inside a campaign.
+type Lead struct {
+	ID           int64
+	CampaignID   int64
+	Phone        string
+	Name         string
+	State        LeadState
+	Attempts     int
+	LastUniqueid string
+	InterestedAt *time.Time
+	UpdatedAt    time.Time
+}
+
+// LeadInput is what the CSV importer feeds the store.
+type LeadInput struct {
+	Phone string
+	Name  string
+}
+
+// CallLog is one dial attempt, appended on every final state.
+type CallLog struct {
+	CampaignID  int64
+	LeadID      int64
+	ActionID    string
+	Uniqueid    string
+	Outcome     string
+	HangupCause string
+	StartedAt   time.Time
+	FinishedAt  time.Time
+}
+
+// WebhookItem is a row of the durable outbox.
+type WebhookItem struct {
+	ID         int64
+	LeadID     int64
+	CampaignID int64
+	Phone      string
+	URL        string
+	Payload    string
+	Attempts   int
+	State      string
+}
+
+// Stats is the summary printed by `goivr status`.
+type Stats struct {
+	Total         int
+	Pending       int
+	InProgress    int
+	Interested    int
+	AnsweredNoDtm int
+	NoAnswer      int
+	Busy          int
+	Failed        int
+}
+
+// ExportRow is one line of `goivr export`.
+type ExportRow struct {
+	Phone        string
+	Name         string
+	State        LeadState
+	Attempts     int
+	InterestedAt *time.Time
+	LastUniqueid string
+}
+
+// Open opens (creating if needed) the SQLite file and applies the schema.
+func Open(path string) (*Store, error) {
+	if path == "" {
+		return nil, errors.New("store: empty database path")
+	}
+	// WAL keeps readers (status/export) from blocking the dialer writer;
+	// busy_timeout makes concurrent writers wait instead of failing fast.
+	dsn := fmt.Sprintf(
+		"file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate",
+		url.PathEscape(path),
+	)
+	if strings.HasPrefix(path, "/") {
+		// PathEscape keeps the leading slash untouched (slashes are legal in
+		// the path component), so absolute paths stay absolute.
+		dsn = fmt.Sprintf(
+			"file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate",
+			path,
+		)
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
+	db.SetConnMaxLifetime(0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: ping %s: %w", path, err)
+	}
+	s := &Store{db: db, path: path}
+	if err := s.migrate(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Path returns the database file backing this store.
+func (s *Store) Path() string { return s.path }
+
+// Close releases the database handle.
+func (s *Store) Close() error { return s.db.Close() }
+
+// DB exposes the raw handle for advanced use (tests, ad-hoc queries).
+func (s *Store) DB() *sql.DB { return s.db }
+
+func (s *Store) migrate(ctx context.Context) error {
+	var version int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("store: read user_version: %w", err)
+	}
+	for _, stmt := range splitStatements(schemaSQL) {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("store: apply schema: %w\nstatement: %s", err, stmt)
+		}
+	}
+	if version < schemaVersion {
+		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
+			return fmt.Errorf("store: set user_version: %w", err)
+		}
+	}
+	return nil
+}
+
+// splitStatements cuts the embedded DDL into single statements, dropping
+// "--" comments so they cannot swallow the following statement.
+func splitStatements(src string) []string {
+	var (
+		out  []string
+		cur  strings.Builder
+		seen bool
+	)
+	for _, line := range strings.Split(src, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "--") {
+			continue
+		}
+		cur.WriteString(line)
+		cur.WriteString("\n")
+		seen = true
+		if strings.HasSuffix(trimmed, ";") {
+			out = append(out, strings.TrimSpace(cur.String()))
+			cur.Reset()
+			seen = false
+		}
+	}
+	if seen {
+		out = append(out, strings.TrimSpace(cur.String()))
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Campaigns
+// ---------------------------------------------------------------------------
+
+// CreateCampaign inserts a campaign, failing if the name already exists.
+func (s *Store) CreateCampaign(ctx context.Context, name, trunk, contextName, exten, webhookURL string) (*Campaign, error) {
+	now := nowStr()
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO campaigns (name, trunk, context, exten, webhook_url, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		name, trunk, contextName, exten, webhookURL, now)
+	if err != nil {
+		return nil, fmt.Errorf("store: create campaign %q: %w", name, err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	return s.CampaignByID(ctx, id)
+}
+
+// EnsureCampaign returns the campaign called name, creating it when missing.
+// This is what `goivr import --create` uses.
+func (s *Store) EnsureCampaign(ctx context.Context, name string) (*Campaign, error) {
+	c, err := s.CampaignByName(ctx, name)
+	if err == nil {
+		return c, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	now := nowStr()
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO campaigns (name, created_at) VALUES (?, ?) ON CONFLICT (name) DO NOTHING`, name, now)
+	if err != nil {
+		return nil, fmt.Errorf("store: ensure campaign %q: %w", name, err)
+	}
+	if id, _ := res.LastInsertId(); id > 0 {
+		return s.CampaignByID(ctx, id)
+	}
+	return s.CampaignByName(ctx, name)
+}
+
+// CampaignByID loads a campaign by primary key.
+func (s *Store) CampaignByID(ctx context.Context, id int64) (*Campaign, error) {
+	return s.queryCampaign(ctx, `SELECT id, name, trunk, context, exten, webhook_url, created_at FROM campaigns WHERE id = ?`, id)
+}
+
+// CampaignByName loads a campaign by its unique name.
+func (s *Store) CampaignByName(ctx context.Context, name string) (*Campaign, error) {
+	return s.queryCampaign(ctx, `SELECT id, name, trunk, context, exten, webhook_url, created_at FROM campaigns WHERE name = ?`, name)
+}
+
+func (s *Store) queryCampaign(ctx context.Context, query string, arg any) (*Campaign, error) {
+	var (
+		c   Campaign
+		ts  string
+		err error
+	)
+	row := s.db.QueryRowContext(ctx, query, arg)
+	err = row.Scan(&c.ID, &c.Name, &c.Trunk, &c.Context, &c.Exten, &c.WebhookURL, &ts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.CreatedAt, _ = time.Parse(timeLayout, ts)
+	return &c, nil
+}
+
+// ResolveCampaign accepts either a numeric id or a campaign name, which is how
+// every CLI command receives --campaign.
+func (s *Store) ResolveCampaign(ctx context.Context, ref string) (*Campaign, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, errors.New("store: empty campaign reference")
+	}
+	if id, err := strconv.ParseInt(ref, 10, 64); err == nil {
+		c, err := s.CampaignByID(ctx, id)
+		if err == nil {
+			return c, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+	}
+	c, err := s.CampaignByName(ctx, ref)
+	if errors.Is(err, ErrNotFound) {
+		return nil, fmt.Errorf("store: campaign %q does not exist (run `goivr import --campaign %s --create --file leads.csv`)", ref, ref)
+	}
+	return c, err
+}
+
+// SaveCampaignParams persists the dialing parameters so the next `run` can
+// reuse them as flag defaults.
+func (s *Store) SaveCampaignParams(ctx context.Context, id int64, trunk, contextName, exten, webhookURL string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE campaigns SET trunk = ?, context = ?, exten = ?, webhook_url = ? WHERE id = ?`,
+		trunk, contextName, exten, webhookURL, id)
+	if err != nil {
+		return fmt.Errorf("store: save campaign params: %w", err)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Leads
+// ---------------------------------------------------------------------------
+
+// ImportLeads inserts phones in a single transaction, skipping numbers that
+// already exist in the campaign. It also de-duplicates within the input slice,
+// so a CSV that repeats a number reports it once as a duplicate.
+func (s *Store) ImportLeads(ctx context.Context, campaignID int64, leads []LeadInput) (inserted, duplicates int, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx,
+		`INSERT INTO leads (campaign_id, phone, name, state, updated_at) VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT (campaign_id, phone) DO NOTHING`)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer stmt.Close()
+
+	seen := make(map[string]struct{}, len(leads))
+	now := nowStr()
+	for _, l := range leads {
+		phone := strings.TrimSpace(l.Phone)
+		if phone == "" {
+			continue
+		}
+		if _, ok := seen[phone]; ok {
+			duplicates++
+			continue
+		}
+		seen[phone] = struct{}{}
+		res, err := stmt.ExecContext(ctx, campaignID, phone, l.Name, string(StatePending), now)
+		if err != nil {
+			return inserted, duplicates, fmt.Errorf("store: insert lead %s: %w", phone, err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			duplicates++
+			continue
+		}
+		inserted++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return inserted, duplicates, nil
+}
+
+// ClaimPendingLeads marks up to limit PENDING leads as DIALING and returns
+// them. The UPDATE ... WHERE state = 'PENDING' guard makes the claim atomic
+// even if a second `goivr run` is pointed at the same campaign.
+func (s *Store) ClaimPendingLeads(ctx context.Context, campaignID int64, limit int) ([]Lead, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id FROM leads WHERE campaign_id = ? AND state = ? ORDER BY id LIMIT ?`,
+		campaignID, string(StatePending), limit)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, tx.Commit()
+	}
+
+	placeholders := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+3)
+	args = append(args, string(StateDialing), nowStr())
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	args = append(args, string(StatePending))
+	query := fmt.Sprintf(
+		`UPDATE leads SET state = ?, updated_at = ? WHERE id IN (%s) AND state = ?`,
+		strings.Join(placeholders, ","))
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return nil, err
+	}
+
+	out := make([]Lead, 0, len(ids))
+	idArgs := make([]any, len(ids))
+	for i, id := range ids {
+		idArgs[i] = id
+	}
+	rows, err = tx.QueryContext(ctx,
+		fmt.Sprintf(`SELECT id, campaign_id, phone, name, state, attempts, last_uniqueid, interested_at, updated_at
+		             FROM leads WHERE id IN (%s) AND state = ? ORDER BY id`,
+			strings.Join(placeholders, ",")), append(idArgs, string(StateDialing))...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		l, err := scanLead(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RevertLeadToPending puts a lead that was claimed but never actually dialed
+// (AMI down, originate rejected before sending) back in the queue.
+func (s *Store) RevertLeadToPending(ctx context.Context, leadID int64) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE leads SET state = ?, updated_at = ? WHERE id = ?`,
+		string(StatePending), nowStr(), leadID)
+	if err != nil {
+		return fmt.Errorf("store: revert lead %d: %w", leadID, err)
+	}
+	return nil
+}
+
+// RevertTransientStates resets DIALING/RINGING/IN_CALL to PENDING. Called at
+// the start of every `run`: an AMI channel dies with the process that
+// originated it, so those states are always stale after a restart.
+func (s *Store) RevertTransientStates(ctx context.Context, campaignID int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE leads SET state = ?, updated_at = ?
+		 WHERE campaign_id = ? AND state IN (?, ?, ?)`,
+		string(StatePending), nowStr(), campaignID,
+		string(StateDialing), string(StateRinging), string(StateInCall))
+	if err != nil {
+		return 0, fmt.Errorf("store: revert transient states: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// CompleteLead stores the terminal state of a lead, bumps the attempt counter
+// and (when the callee pressed 1) stamps interested_at once.
+func (s *Store) CompleteLead(ctx context.Context, leadID int64, state LeadState, uniqueid string, interested bool) error {
+	if !state.Valid() {
+		return fmt.Errorf("store: invalid state %q", state)
+	}
+	now := nowStr()
+	var err error
+	if interested {
+		_, err = s.db.ExecContext(ctx,
+			`UPDATE leads SET state = ?, attempts = attempts + 1, last_uniqueid = ?,
+			        interested_at = COALESCE(interested_at, ?), updated_at = ?
+			 WHERE id = ?`, string(state), uniqueid, now, now, leadID)
+	} else {
+		_, err = s.db.ExecContext(ctx,
+			`UPDATE leads SET state = ?, attempts = attempts + 1, last_uniqueid = ?, updated_at = ?
+			 WHERE id = ?`, string(state), uniqueid, now, leadID)
+	}
+	if err != nil {
+		return fmt.Errorf("store: complete lead %d: %w", leadID, err)
+	}
+	return nil
+}
+
+// MarkLeadProgress records a transient state (RINGING / IN_CALL) so `status`
+// reflects what is happening while the campaign runs.
+func (s *Store) MarkLeadProgress(ctx context.Context, leadID int64, state LeadState, uniqueid string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE leads SET state = ?, last_uniqueid = CASE WHEN ? <> '' THEN ? ELSE last_uniqueid END, updated_at = ?
+		 WHERE id = ? AND state NOT IN (?, ?, ?, ?, ?)`,
+		string(state), uniqueid, uniqueid, nowStr(), leadID,
+		string(StateInterested), string(StateAnswered), string(StateNoAnswer), string(StateBusy), string(StateFailed))
+	if err != nil {
+		return fmt.Errorf("store: mark lead %d %s: %w", leadID, state, err)
+	}
+	return nil
+}
+
+// MarkLeadInterested flips a lead to INTERESTED_1 as soon as the "1" is
+// detected, without touching the attempt counter (CompleteLead does that at
+// hangup). Persisting the interest immediately is what makes the webhook
+// outbox write safe: the lead is already marked when the job is enqueued.
+func (s *Store) MarkLeadInterested(ctx context.Context, leadID int64, uniqueid string) error {
+	now := nowStr()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE leads SET state = ?, interested_at = COALESCE(interested_at, ?),
+		        last_uniqueid = CASE WHEN ? <> '' THEN ? ELSE last_uniqueid END, updated_at = ?
+		 WHERE id = ?`,
+		string(StateInterested), now, uniqueid, uniqueid, now, leadID)
+	if err != nil {
+		return fmt.Errorf("store: mark lead %d interested: %w", leadID, err)
+	}
+	return nil
+}
+
+// InsertCallLog appends one dial attempt to the audit trail.
+func (s *Store) InsertCallLog(ctx context.Context, entry CallLog) error {
+	if entry.StartedAt.IsZero() {
+		entry.StartedAt = time.Now().UTC()
+	}
+	if entry.FinishedAt.IsZero() {
+		entry.FinishedAt = entry.StartedAt
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO call_logs (campaign_id, lead_id, action_id, uniqueid, outcome, hangup_cause, started_at, finished_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		entry.CampaignID, entry.LeadID, entry.ActionID, entry.Uniqueid, entry.Outcome, entry.HangupCause,
+		entry.StartedAt.UTC().Format(timeLayout), entry.FinishedAt.UTC().Format(timeLayout))
+	if err != nil {
+		return fmt.Errorf("store: insert call log: %w", err)
+	}
+	return nil
+}
+
+// ExportRows returns the campaign snapshot for `goivr export`.
+func (s *Store) ExportRows(ctx context.Context, campaignID int64, onlyInterested bool) ([]ExportRow, error) {
+	query := `SELECT phone, name, state, attempts, interested_at, last_uniqueid FROM leads WHERE campaign_id = ?`
+	if onlyInterested {
+		query += ` AND state = 'INTERESTED_1'`
+	}
+	query += ` ORDER BY id`
+	rows, err := s.db.QueryContext(ctx, query, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ExportRow
+	for rows.Next() {
+		var (
+			r     ExportRow
+			state string
+			iat   sql.NullString
+		)
+		if err := rows.Scan(&r.Phone, &r.Name, &state, &r.Attempts, &iat, &r.LastUniqueid); err != nil {
+			return nil, err
+		}
+		r.State = LeadState(state)
+		if iat.Valid && iat.String != "" {
+			if t, err := time.Parse(timeLayout, iat.String); err == nil {
+				r.InterestedAt = &t
+			}
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// CampaignStats aggregates the counters shown by `goivr status`.
+func (s *Store) CampaignStats(ctx context.Context, campaignID int64) (Stats, error) {
+	var st Stats
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*),
+		        COALESCE(SUM(state = 'PENDING'), 0),
+		        COALESCE(SUM(state IN ('DIALING','RINGING','IN_CALL')), 0),
+		        COALESCE(SUM(state = 'INTERESTED_1'), 0),
+		        COALESCE(SUM(state = 'ANSWERED_NO_DTMF'), 0),
+		        COALESCE(SUM(state = 'NO_ANSWER'), 0),
+		        COALESCE(SUM(state = 'BUSY'), 0),
+		        COALESCE(SUM(state = 'FAILED'), 0)
+		 FROM leads WHERE campaign_id = ?`, campaignID).
+		Scan(&st.Total, &st.Pending, &st.InProgress, &st.Interested, &st.AnsweredNoDtm, &st.NoAnswer, &st.Busy, &st.Failed)
+	if err != nil {
+		return st, fmt.Errorf("store: campaign stats: %w", err)
+	}
+	return st, nil
+}
+
+// ---------------------------------------------------------------------------
+// Webhook outbox
+// ---------------------------------------------------------------------------
+
+// EnqueueWebhook writes a webhook job. It is called in the same code path that
+// flips the lead to INTERESTED_1, so an interested lead is never lost.
+func (s *Store) EnqueueWebhook(ctx context.Context, leadID, campaignID int64, phone, targetURL, payload string) (int64, error) {
+	now := nowStr()
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO webhook_queue (lead_id, campaign_id, phone, url, payload, attempts, state, next_attempt_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+		leadID, campaignID, phone, targetURL, payload, WebhookPending, now, now)
+	if err != nil {
+		return 0, fmt.Errorf("store: enqueue webhook: %w", err)
+	}
+	return res.LastInsertId()
+}
+
+// ResetStaleWebhooks returns jobs left in SENDING by a crash to PENDING so a
+// restart retries them.
+func (s *Store) ResetStaleWebhooks(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE webhook_queue SET state = ?, next_attempt_at = ? WHERE state = ?`,
+		WebhookPending, nowStr(), WebhookSending)
+	if err != nil {
+		return 0, fmt.Errorf("store: reset stale webhooks: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// WebhookQueueDepth counts jobs still waiting to be delivered.
+func (s *Store) WebhookQueueDepth(ctx context.Context) (pending, dead int, err error) {
+	err = s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(state IN ('PENDING','SENDING')), 0), COALESCE(SUM(state = 'DEAD'), 0) FROM webhook_queue`).
+		Scan(&pending, &dead)
+	return pending, dead, err
+}
+
+// ClaimDueWebhooks atomically hands up to limit due jobs to a worker.
+func (s *Store) ClaimDueWebhooks(ctx context.Context, limit int) ([]WebhookItem, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id FROM webhook_queue WHERE state = ? AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT ?`,
+		WebhookPending, nowStr(), limit)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, tx.Commit()
+	}
+
+	placeholders := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+2)
+	args = append(args, WebhookSending, WebhookPending)
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(
+		`UPDATE webhook_queue SET state = ? WHERE state = ? AND id IN (%s)`,
+		strings.Join(placeholders, ",")), args...); err != nil {
+		return nil, err
+	}
+
+	idArgs := make([]any, len(ids))
+	for i, id := range ids {
+		idArgs[i] = id
+	}
+	rows, err = tx.QueryContext(ctx, fmt.Sprintf(
+		`SELECT id, lead_id, campaign_id, phone, url, payload, attempts, state
+		 FROM webhook_queue WHERE id IN (%s) AND state = ? ORDER BY id`,
+		strings.Join(placeholders, ",")), append(idArgs, WebhookSending)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WebhookItem
+	for rows.Next() {
+		var it WebhookItem
+		if err := rows.Scan(&it.ID, &it.LeadID, &it.CampaignID, &it.Phone, &it.URL, &it.Payload, &it.Attempts, &it.State); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// MarkWebhookSent records a successful delivery.
+func (s *Store) MarkWebhookSent(ctx context.Context, id int64) error {
+	now := nowStr()
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE webhook_queue SET state = ?, attempts = attempts + 1, sent_at = ? WHERE id = ?`,
+		WebhookSent, now, id)
+	if err != nil {
+		return fmt.Errorf("store: mark webhook %d sent: %w", id, err)
+	}
+	return nil
+}
+
+// MarkWebhookFailed reschedules a failed delivery with a persisted backoff.
+func (s *Store) MarkWebhookFailed(ctx context.Context, id int64, nextAttempt time.Time, errMsg string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE webhook_queue SET state = ?, attempts = attempts + 1, next_attempt_at = ?, last_error = ? WHERE id = ?`,
+		WebhookPending, nextAttempt.UTC().Format(timeLayout), truncate(errMsg, 500), id)
+	if err != nil {
+		return fmt.Errorf("store: mark webhook %d failed: %w", id, err)
+	}
+	return nil
+}
+
+// MarkWebhookDead gives up on a delivery after the retry budget is exhausted.
+func (s *Store) MarkWebhookDead(ctx context.Context, id int64, errMsg string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE webhook_queue SET state = ?, last_error = ? WHERE id = ?`,
+		WebhookDead, truncate(errMsg, 500), id)
+	if err != nil {
+		return fmt.Errorf("store: mark webhook %d dead: %w", id, err)
+	}
+	return nil
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max]
+}
+
+func scanLead(rows *sql.Rows) (*Lead, error) {
+	var (
+		l    Lead
+		iat  sql.NullString
+		upd  string
+		stat string
+	)
+	if err := rows.Scan(&l.ID, &l.CampaignID, &l.Phone, &l.Name, &stat, &l.Attempts, &l.LastUniqueid, &iat, &upd); err != nil {
+		return nil, err
+	}
+	l.State = LeadState(stat)
+	l.UpdatedAt, _ = time.Parse(timeLayout, upd)
+	if iat.Valid && iat.String != "" {
+		if t, err := time.Parse(timeLayout, iat.String); err == nil {
+			l.InterestedAt = &t
+		}
+	}
+	return &l, nil
+}

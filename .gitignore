@@ -1,0 +1,5 @@
+goivr.db
+goivr
+/goivr
+*.db-wal
+*.db-shm

@@ -1,0 +1,131 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"goivr/internal/store"
+)
+
+// Version is stamped at build time with -ldflags "-X goivr/internal/cli.Version=..."
+var Version = "0.1.0"
+
+// app carries the state shared by every subcommand: one SQLite handle opened
+// once in PersistentPreRunE and closed on exit, plus the logger.
+type app struct {
+	dbPath string
+	log    *slog.Logger
+	st     *store.Store
+	logFmt string
+	logLvl string
+}
+
+// Execute builds the command tree and runs it, returning a process exit code.
+func Execute() int {
+	root := newRootCommand()
+	if err := root.Execute(); err != nil {
+		// cobra already printed flag errors; runtime errors are printed here.
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	return 0
+}
+
+func newRootCommand() *cobra.Command {
+	a := &app{}
+	root := &cobra.Command{
+		Use:   "goivr",
+		Short: "High-throughput IVR \"press 1\" dialer driven through Asterisk AMI",
+		Long: `goivr originates outbound calls through Asterisk's Manager Interface under a
+strict CPS limit and a hard cap on simultaneous channels, detects when the
+callee presses 1, persists every lead state in SQLite and delivers an
+asynchronous webhook for each interested lead.
+
+Typical flow:
+  goivr init
+  goivr import --campaign promo --file leads.csv --create
+  goivr run --campaign promo --trunk PJSIP/troncal --cps 5 --max-channels 10
+  goivr status --campaign promo
+  goivr export --campaign promo --only-interested --out interested.csv`,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			a.log = newLogger(os.Stderr, a.logLvl, a.logFmt)
+			st, err := store.Open(a.dbPath)
+			if err != nil {
+				return err
+			}
+			a.st = st
+			return nil
+		},
+		PersistentPostRunE: func(*cobra.Command, []string) error {
+			if a.st != nil {
+				return a.st.Close()
+			}
+			return nil
+		},
+	}
+
+	root.PersistentFlags().StringVar(&a.dbPath, "db", "./goivr.db", "path to the SQLite database file")
+	root.PersistentFlags().StringVar(&a.logLvl, "log-level", "info", "log level: debug, info, warn, error")
+	root.PersistentFlags().StringVar(&a.logFmt, "log-format", "text", "log format: text or json")
+
+	root.AddCommand(
+		newInitCmd(a),
+		newImportCmd(a),
+		newRunCmd(a),
+		newStatusCmd(a),
+		newExportCmd(a),
+		newVersionCmd(),
+	)
+	return root
+}
+
+func newVersionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Print the goivr version",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			fmt.Fprintf(cmd.OutOrStdout(), "goivr %s\n", Version)
+			return nil
+		},
+	}
+}
+
+// newLogger builds the process logger. Logs go to stderr so stdout stays
+// machine-readable for `status` and `export`.
+func newLogger(w *os.File, level, format string) *slog.Logger {
+	var lvl slog.Level
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn", "warning":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		lvl = slog.LevelInfo
+	}
+	opts := &slog.HandlerOptions{Level: lvl}
+	if strings.EqualFold(format, "json") {
+		return slog.New(slog.NewJSONHandler(w, opts))
+	}
+	return slog.New(slog.NewTextHandler(w, opts))
+}
+
+// requireStore guards commands that need the database handle.
+func (a *app) requireStore() (*store.Store, error) {
+	if a.st == nil {
+		return nil, errors.New("database is not open")
+	}
+	return a.st, nil
+}
+
+// rootContext returns the context every command should use for DB work.
+func rootContext() context.Context { return context.Background() }

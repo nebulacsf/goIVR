@@ -16,10 +16,11 @@ aquí está el detalle.
 
 ## Configuración de ejemplo
 
-En [`asterisk/`](asterisk/) están los dos ficheros de referencia listos para copiar:
+En [`asterisk/`](asterisk/) están los tres ficheros de referencia listos para copiar:
 
 - [`asterisk/manager.conf`](asterisk/manager.conf) — usuario AMI con `write = originate` y `read = all`, más una variante endurecida con `eventfilter`.
 - [`asterisk/extensions.conf`](asterisk/extensions.conf) — dialplan de la campaña, el contrato que goivr espera (`Set(MARCA_UNO=1)`).
+- [`asterisk/trunks.conf`](asterisk/trunks.conf) — troncal de salida (carrier) para chan_sip, PJSIP e IAX2, con auth por IP y variante digest.
 
 ## Fuera de esta carpeta
 

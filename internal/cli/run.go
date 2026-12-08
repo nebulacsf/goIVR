@@ -111,8 +111,8 @@ run that needs it. The number kept in SQLite is always the imported one.`,
 				// line up before spending a real call.
 				sample := dryRunDialString(st, camp.ID, dialer.Config{Trunk: trunk, NumberPrefix: numberPrefix})
 				fmt.Fprintf(cmd.OutOrStdout(),
-					"dry run: campaign=%s trunk=%s number-prefix=%q context=%s exten=%s cps=%.2f max-channels=%d webhook=%q ami=%s@%s:%d\n",
-					camp.Name, trunk, numberPrefix, contextName, exten, cps, maxChannels, webhookURL, amiUser, amiHost, amiPort)
+					"dry run: campaign=%s trunk=%s number-prefix=%q originator=%q context=%s exten=%s cps=%.2f max-channels=%d webhook=%q ami=%s@%s:%d\n",
+					camp.Name, trunk, numberPrefix, originator, contextName, exten, cps, maxChannels, webhookURL, amiUser, amiHost, amiPort)
 				fmt.Fprintf(cmd.OutOrStdout(), "dry run: channel sample %s\n", sample)
 				return nil
 			}
@@ -121,6 +121,14 @@ run that needs it. The number kept in SQLite is always the imported one.`,
 			}
 			if amiSecret == "" {
 				return fmt.Errorf("--ami-secret is required (or set GOIVR_AMI_SECRET)")
+			}
+			// Without an explicit caller id Asterisk presents whatever the peer
+			// default is, which is often "Anonymous"; many carriers challenge
+			// that INVITE with 401/407 and the call never leaves the PBX. It is
+			// only a warning: some peers set callerid= and never need the flag.
+			if originator == "" {
+				a.log.Warn("no --originator: calls are presented with Asterisk's default caller id (often Anonymous) and carriers may reject the INVITE with 401/407",
+					"hint", `pass --originator <number> or '--originator "Name" <number>'`)
 			}
 
 			if err := st.SaveCampaignParams(ctx, camp.ID, trunk, contextName, exten, webhookURL); err != nil {

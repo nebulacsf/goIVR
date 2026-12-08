@@ -116,7 +116,7 @@ goivr run \
 | `--drain-timeout` | `60s` | Espera máxima a los canales activos al apagar |
 | `--call-timeout` | `120s` | Cierra como `FAILED` una llamada que no recibe evento final en este tiempo (watchdog) |
 | `--batch-size` | `2 × max-channels` | Leads reclamados de SQLite por consulta |
-| `--originator` | vacío | Caller ID presentado (header `CallerID` del `Originate`) |
+| `--originator` | vacío | Caller ID presentado (header `CallerID` del `Originate`). Sin él el INVITE sale con el CallerID por defecto de Asterisk (a menudo anónimo) y muchos carriers lo desafían con 401/407: `run` avisa con un `WARN` |
 | `--ami-host` | `127.0.0.1` | Host del manager de Asterisk |
 | `--ami-port` | `5038` | Puerto del manager |
 | `--ami-user` | `goivr` | Usuario AMI |

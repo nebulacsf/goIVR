@@ -56,6 +56,51 @@ Events: on
 > cualquier cambio de administración, y haz `manager reload` fuera de horas punta:
 > las sesiones AMI de `cron`/`sendcron` se renegocian.
 
+## La troncal del carrier (`sip.conf` / `pjsip.conf` / `iax.conf`)
+
+`goivr` **no escribe configuración de Asterisk**: asume que el peer de salida ya
+existe y se limita a nombrarlo en `--trunk`. La plantilla lista para pegar, con
+chan_sip, PJSIP e IAX2, está en [`asterisk/trunks.conf`](asterisk/trunks.conf).
+
+Si vienes de Vicidial, su página *Admin → Carriers* escribe estos mismos ficheros
+en el host. La equivalencia con los flags de `goivr` es directa:
+
+| Campo de Vicidial | Dónde vive | Equivalente en `goivr` |
+| --- | --- | --- |
+| **Account Entry** (`[BAJOCOSTO]` con `host=`, `allow=`, …) | `sip.conf` del Asterisk | Ninguno: el peer se queda en Asterisk, `goivr` sólo lo nombra en `--trunk` |
+| **Dialplan Entry** (`Dial(SIP/BAJOCOSTO/52${EXTEN:…})`) | `extensions.conf` | `--trunk SIP/BAJOCOSTO` + `--number-prefix 52` |
+| **Caller ID** de la campaña / el que sella el AGI | canal Asterisk, antes del `Dial()` | `--originator` |
+
+El dial string que se envía es `<--trunk>/<--number-prefix><teléfono>`, así que un
+`Dial(SIP/BAJOCOSTO/52XXXXXXXXXX)` de Vicidial se replica con
+`--trunk SIP/BAJOCOSTO --number-prefix 52` y los números guardados **sin** el
+prefijo. Verifica el armado con `run --dry-run`.
+
+### Autenticación: por IP o por credenciales
+
+| Modalidad | Cómo se reconoce | Qué hay que configurar |
+| --- | --- | --- |
+| Por IP (habitual) | `sip show peer XXX` muestra `Secret: <Not set>` y `Status: OK` | Nada: el carrier autoriza la IP pública de este Asterisk |
+| Por credenciales | El carrier responde `401 Unauthorized` / `407 Proxy Authentication Required` | `defaultuser=` + `secret=` (o `fromuser=`/`fromdomain=`) en el peer |
+
+Un `401`/`407` en el INVITE significa que el problema está en **credenciales o en
+la IP de origen autorizada**, nunca en el marcador: `goivr` ya construyó el mismo
+dial string que usaría el dialplan a mano. Con auth por IP, la IP de la máquina
+donde corre `goivr` debe ser la que el proveedor tiene habilitada.
+
+> **En Vicidial estos ficheros se regeneran** desde la página de administración.
+> El peer que ves en *Admin → Carriers* puede no coincidir con el cargado: la
+> fuente de verdad es `asterisk -rx "sip show peer XXX"`. Compáralas cuando
+> persigas una diferencia de comportamiento entre Vicidial y `goivr`.
+
+Verificación de un peer concreto:
+
+```bash
+asterisk -rx "sip show peer SALIENTE"        # chan_sip: Status, Codecs, Secret, FromUser
+asterisk -rx "pjsip show endpoint SALIENTE"  # PJSIP: endpoint, aor y auth
+asterisk -rx "iax2 show peers"               # IAX2
+```
+
 ## `extensions.conf` — el contrato del dialplan
 
 `goivr` no ejecuta el dialplan: **origina el canal y lo entrega** a

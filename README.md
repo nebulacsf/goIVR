@@ -78,8 +78,9 @@ goivr run --campaign promo --trunk PJSIP/troncal_salida --dry-run
 | [docs/](docs/README.md) | Índice de la carpeta y configuración de ejemplo |
 
 Ficheros de configuración listos para copiar:
-[`docs/asterisk/manager.conf`](docs/asterisk/manager.conf) y
-[`docs/asterisk/extensions.conf`](docs/asterisk/extensions.conf).
+[`docs/asterisk/manager.conf`](docs/asterisk/manager.conf),
+[`docs/asterisk/extensions.conf`](docs/asterisk/extensions.conf) y
+[`docs/asterisk/trunks.conf`](docs/asterisk/trunks.conf).
 
 ## Licencia
 

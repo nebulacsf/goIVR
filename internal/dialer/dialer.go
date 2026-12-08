@@ -194,6 +194,7 @@ func (d *Dialer) Run(ctx context.Context) error {
 		"trunk", d.cfg.Trunk,
 		"context", d.cfg.Context,
 		"exten", d.cfg.Exten,
+		"originator", originatorForLog(d.cfg.Originator),
 		"cps", d.limiter.String(),
 		"max_channels", d.cfg.MaxChannels,
 		"call_timeout", d.cfg.CallTimeout)
@@ -512,6 +513,16 @@ func (d *Dialer) watchdogLoop(ctx context.Context) {
 // Stats reports the counters accumulated by this run.
 func (d *Dialer) Stats() (originated, interested, completed int64) {
 	return d.originated.Load(), d.interested.Load(), d.completed.Load()
+}
+
+// originatorForLog renders the caller id for the startup log without lying by
+// omission: an unset value must be visible as such, because it means every call
+// goes out with Asterisk's default caller id.
+func originatorForLog(originator string) string {
+	if strings.TrimSpace(originator) == "" {
+		return "<asterisk default>"
+	}
+	return originator
 }
 
 // sleepCtx sleeps for d and reports whether ctx is still alive afterwards.

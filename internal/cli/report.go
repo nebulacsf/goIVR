@@ -1,0 +1,395 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"goivr/internal/store"
+)
+
+// This file holds the read-only operator commands: `campaigns`, `leads`,
+// `calls` and `lookup`. All of them print a tab-aligned table on stdout and use
+// no AMI connection, so they are safe while a dialer is writing to the same
+// database (WAL mode).
+
+// commandContext returns cmd.Context() or, when cobra was driven without one,
+// the root background context.
+func commandContext(cmd *cobra.Command) context.Context {
+	if ctx := cmd.Context(); ctx != nil {
+		return ctx
+	}
+	return rootContext()
+}
+
+// parseStates turns the repeated/comma-separated --state values into store
+// states, rejecting anything the schema does not know.
+func parseStates(raw []string) ([]store.LeadState, error) {
+	var out []store.LeadState
+	for _, chunk := range raw {
+		for _, part := range strings.Split(chunk, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			st := store.LeadState(strings.ToUpper(part))
+			if !st.Valid() {
+				return nil, fmt.Errorf("unknown lead state %q (valid: %s)", part, leadStateList())
+			}
+			out = append(out, st)
+		}
+	}
+	return out, nil
+}
+
+// leadStateList renders the valid states for error messages.
+func leadStateList() string {
+	return joinStates(store.AllLeadStates())
+}
+
+func joinStates(states []store.LeadState) string {
+	names := make([]string, len(states))
+	for i, st := range states {
+		names[i] = string(st)
+	}
+	return strings.Join(names, ", ")
+}
+
+// normalizeQueryPhone applies the same normalisation as the importer, so
+// `600 111 222` finds `+34600111222` instead of returning nothing.
+func normalizeQueryPhone(raw string) string {
+	if p, ok := normalizePhone(raw); ok {
+		return p
+	}
+	return strings.TrimSpace(raw)
+}
+
+func formatTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02 15:04:05")
+}
+
+func newCampaignsCmd(a *app) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "campaigns",
+		Short: "List every campaign with its lead, call and webhook counters",
+		Long: `Prints one row per campaign with the lead counters of ` + "`status`" + ` plus the
+number of dial attempts recorded in call_logs and the webhook queue depth.
+
+It is the multi-campaign view: use it to pick the campaign you then pass to
+--campaign in the other commands.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := a.requireStore()
+			if err != nil {
+				return err
+			}
+			rows, err := st.ListCampaigns(commandContext(cmd))
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if len(rows) == 0 {
+				fmt.Fprintln(out, "no campaigns yet: run `goivr import --campaign <name> --create --file leads.csv`")
+				return nil
+			}
+			w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(w, "ID\tNAME\tCREATED\tLEADS\tPENDING\tIN_PROGRESS\tINTERESTED\tANSWERED\tNO_ANSWER\tBUSY\tFAILED\tCALLS\tHOOKS")
+			for _, c := range rows {
+				fmt.Fprintf(w, "%d\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
+					c.ID, c.Name, formatTime(c.CreatedAt), c.Total, c.Pending, c.InProgress,
+					c.Interested, c.AnsweredNoDtm, c.NoAnswer, c.Busy, c.Failed, c.Calls,
+					c.HooksPending+c.HooksDead)
+			}
+			return w.Flush()
+		},
+	}
+	return cmd
+}
+
+func newLeadsCmd(a *app) *cobra.Command {
+	var (
+		campaignRef string
+		stateFlags  []string
+		phoneFlag   string
+		limit       int
+	)
+	cmd := &cobra.Command{
+		Use:   "leads",
+		Short: "List the leads of a campaign, optionally filtered by state or phone",
+		Long: `Prints the leads of one campaign with their state, attempt counter and last
+channel uniqueid.
+
+--phone is a partial match on the stored number: ` + "`--phone 600111`" + ` finds
+` + "`+34600111222`" + `. Use ` + "`goivr lookup`" + ` when you want the full history of a
+number (lead row, call_logs and webhook_queue).`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := a.requireStore()
+			if err != nil {
+				return err
+			}
+			if campaignRef == "" {
+				return fmt.Errorf("--campaign is required")
+			}
+			ctx := commandContext(cmd)
+			c, err := st.ResolveCampaign(ctx, campaignRef)
+			if err != nil {
+				return err
+			}
+			states, err := parseStates(stateFlags)
+			if err != nil {
+				return err
+			}
+			f := store.LeadFilter{CampaignID: c.ID, States: states, Limit: limit}
+			if strings.TrimSpace(phoneFlag) != "" {
+				f.Phone = normalizeQueryPhone(phoneFlag)
+			}
+			rows, err := st.ListLeads(ctx, f)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if len(rows) == 0 {
+				fmt.Fprintf(out, "no leads match in campaign %s\n", c.Name)
+				return nil
+			}
+			w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+			fmt.Fprintln(w, "ID\tPHONE\tNAME\tSTATE\tATTEMPTS\tINTERESTED_AT\tUPDATED\tUNIQUEID")
+			for _, l := range rows {
+				interested := ""
+				if l.InterestedAt != nil {
+					interested = formatTime(*l.InterestedAt)
+				}
+				fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+					l.ID, l.Phone, l.Name, l.State, l.Attempts, interested, formatTime(l.UpdatedAt), l.LastUniqueid)
+			}
+			if err := w.Flush(); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "\n%d lead(s)\n", len(rows))
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (required)")
+	cmd.Flags().StringSliceVar(&stateFlags, "state", nil, "filter by state, repeatable or comma separated")
+	cmd.Flags().StringVar(&phoneFlag, "phone", "", "partial phone match")
+	cmd.Flags().IntVar(&limit, "limit", 50, "maximum number of rows")
+	return cmd
+}
+
+func newCallsCmd(a *app) *cobra.Command {
+	var (
+		campaignRef string
+		phoneFlags  []string
+		outcome     string
+		since       string
+		limit       int
+	)
+	cmd := &cobra.Command{
+		Use:   "calls",
+		Short: "Show the dial attempts recorded in call_logs",
+		Long: `Prints call_logs rows, most recent first: one row per dial attempt with its
+outcome, hangup cause, uniqueid and duration.
+
+call_logs is the append-only audit trail: a reset never deletes it, so this is
+the command that shows what really happened to a number even after its lead was
+sent back to PENDING.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := a.requireStore()
+			if err != nil {
+				return err
+			}
+			ctx := commandContext(cmd)
+			f := store.CallLogFilter{Outcome: outcome, Since: since, Limit: limit}
+			if campaignRef != "" {
+				c, err := st.ResolveCampaign(ctx, campaignRef)
+				if err != nil {
+					return err
+				}
+				f.CampaignID = c.ID
+			}
+			if len(phoneFlags) == 0 {
+				return a.printCalls(cmd, st, f, "")
+			}
+			for _, phone := range phoneFlags {
+				if err := a.printCalls(cmd, st, f, normalizeQueryPhone(phone)); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (default: all campaigns)")
+	cmd.Flags().StringSliceVar(&phoneFlags, "phone", nil, "partial phone match, repeatable")
+	cmd.Flags().StringVar(&outcome, "outcome", "", "filter by outcome, e.g. BUSY or ORIGINATE_REJECTED")
+	cmd.Flags().StringVar(&since, "since", "", "only calls started on or after this date (YYYY-MM-DD or RFC3339)")
+	cmd.Flags().IntVar(&limit, "limit", 100, "maximum number of rows")
+	return cmd
+}
+
+// printCalls renders one call_logs table. phone is already normalised and may
+// be empty, in which case no phone filter is applied.
+func (a *app) printCalls(cmd *cobra.Command, st *store.Store, f store.CallLogFilter, phone string) error {
+	f.Phone = phone
+	rows, err := st.ListCallLogs(commandContext(cmd), f)
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	if phone != "" {
+		fmt.Fprintf(out, "phone: %s\n", phone)
+	}
+	if len(rows) == 0 {
+		fmt.Fprintln(out, "no calls match")
+		return nil
+	}
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "STARTED\tCAMPAIGN\tPHONE\tOUTCOME\tCAUSE\tDURATION\tUNIQUEID")
+	for _, r := range rows {
+		duration := ""
+		if !r.StartedAt.IsZero() && !r.FinishedAt.IsZero() {
+			duration = r.FinishedAt.Sub(r.StartedAt).Round(time.Second).String()
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			formatTime(r.StartedAt), r.CampaignName, r.Phone, r.Outcome, r.HangupCause, duration, r.Uniqueid)
+	}
+	return w.Flush()
+}
+
+func newLookupCmd(a *app) *cobra.Command {
+	var (
+		phoneFlags  []string
+		campaignRef string
+		limit       int
+	)
+	cmd := &cobra.Command{
+		Use:   "lookup",
+		Short: "Show the full history of one or more phone numbers",
+		Long: `Prints, for each number, the lead row (per campaign), every dial attempt in
+call_logs and every webhook_queue row generated for it.
+
+This is the command to answer "what happened with this number?" without
+touching SQLite by hand. --phone is a partial match after normalisation, so
+` + "`--phone 600 111 222`" + ` finds ` + "`+34600111222`" + `.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := a.requireStore()
+			if err != nil {
+				return err
+			}
+			if len(phoneFlags) == 0 {
+				return fmt.Errorf("--phone is required")
+			}
+			ctx := commandContext(cmd)
+			var campaignID int64
+			if campaignRef != "" {
+				c, err := st.ResolveCampaign(ctx, campaignRef)
+				if err != nil {
+					return err
+				}
+				campaignID = c.ID
+			}
+			out := cmd.OutOrStdout()
+			for i, raw := range phoneFlags {
+				phone := normalizeQueryPhone(raw)
+				if i > 0 {
+					fmt.Fprintln(out)
+				}
+				if err := printLookup(cmd, st, campaignID, phone, limit); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringSliceVar(&phoneFlags, "phone", nil, "phone number to audit, repeatable (required)")
+	cmd.Flags().StringVar(&campaignRef, "campaign", "", "limit the report to one campaign (default: all)")
+	cmd.Flags().IntVar(&limit, "limit", 50, "maximum call_logs and webhook rows per section")
+	return cmd
+}
+
+func printLookup(cmd *cobra.Command, st *store.Store, campaignID int64, phone string, limit int) error {
+	out := cmd.OutOrStdout()
+	ctx := commandContext(cmd)
+	leads, err := st.ListLeads(ctx, store.LeadFilter{CampaignID: campaignID, Phone: phone, Limit: limit})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "== phone %s ==\n", phone)
+	if len(leads) == 0 {
+		fmt.Fprintln(out, "no lead matches this number")
+	} else {
+		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "LEAD_ID\tCAMPAIGN\tNAME\tSTATE\tATTEMPTS\tINTERESTED_AT\tUNIQUEID")
+		for _, l := range leads {
+			interested := ""
+			if l.InterestedAt != nil {
+				interested = formatTime(*l.InterestedAt)
+			}
+			fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s\t%s\n",
+				l.ID, l.CampaignName, l.Name, l.State, l.Attempts, interested, l.LastUniqueid)
+		}
+		if err := w.Flush(); err != nil {
+			return err
+		}
+	}
+
+	calls, err := st.ListCallLogs(ctx, store.CallLogFilter{CampaignID: campaignID, Phone: phone, Limit: limit})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "\ncalls: %d\n", len(calls))
+	if len(calls) > 0 {
+		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "STARTED\tCAMPAIGN\tOUTCOME\tCAUSE\tDURATION\tUNIQUEID")
+		for _, c := range calls {
+			duration := ""
+			if !c.StartedAt.IsZero() && !c.FinishedAt.IsZero() {
+				duration = c.FinishedAt.Sub(c.StartedAt).Round(time.Second).String()
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+				formatTime(c.StartedAt), c.CampaignName, c.Outcome, c.HangupCause, duration, c.Uniqueid)
+		}
+		if err := w.Flush(); err != nil {
+			return err
+		}
+	}
+
+	hooks, err := st.ListWebhookRows(ctx, campaignID, phone, limit)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "\nwebhooks: %d\n", len(hooks))
+	if len(hooks) == 0 {
+		return nil
+	}
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tCAMPAIGN\tSTATE\tATTEMPTS\tCREATED\tSENT\tLAST_ERROR")
+	for _, h := range hooks {
+		sent := ""
+		if h.SentAt != nil {
+			sent = formatTime(*h.SentAt)
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s\t%d\t%s\t%s\t%s\n",
+			h.ID, h.CampaignName, h.State, h.Attempts, formatTime(h.CreatedAt), sent, h.LastError)
+	}
+	return w.Flush()
+}
+
+// parseInt64 parses a numeric flag such as --lead-id.
+func parseInt64(raw string) (int64, error) {
+	v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid number %q", raw)
+	}
+	return v, nil
+}

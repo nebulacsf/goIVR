@@ -39,6 +39,15 @@ goivr export --campaign promo --only-interested --out interesados.csv
                                                # 5. Leads que pulsaron 1
 ```
 
+Inspección y reinicio de campañas:
+
+```bash
+goivr campaigns                                # todas las campañas y sus contadores
+goivr leads --campaign promo --state BUSY      # filtrar leads por estado
+goivr lookup --phone 600111222                 # ficha, llamadas y webhooks de un número
+goivr reset --campaign promo --dry-run         # volver a PENDING; INTERESTED_1 se conserva
+```
+
 Antes de la primera llamada real, valida la configuración sin gastar minutos:
 
 ```bash
@@ -59,6 +68,7 @@ goivr run --campaign promo --trunk PJSIP/troncal_salida --dry-run
 | Documento | Contenido |
 | --- | --- |
 | [docs/instalacion.md](docs/instalacion.md) | Compilación, cross-compilación, `systemd`, permisos y ubicación de datos |
+| [docs/comandos.md](docs/comandos.md) | Tabla maestra de todos los comandos, lectura vs escritura y recetas |
 | [docs/uso.md](docs/uso.md) | Referencia completa de la CLI: flags, CSVs de entrada y salida |
 | [docs/configuracion.md](docs/configuracion.md) | `manager.conf`, `extensions.conf`, códecs, prefijo de ruta, payload del webhook |
 | [docs/arquitectura.md](docs/arquitectura.md) | Paquetes, correlador AMI, estados del lead, esquema SQLite |

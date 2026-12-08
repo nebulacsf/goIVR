@@ -52,7 +52,13 @@ Typical flow:
   goivr import --campaign promo --file leads.csv --create
   goivr run --campaign promo --trunk PJSIP/troncal --cps 5 --max-channels 10
   goivr status --campaign promo
-  goivr export --campaign promo --only-interested --out interested.csv`,
+  goivr export --campaign promo --only-interested --out interested.csv
+
+Inspect and re-run:
+  goivr campaigns                     # every campaign with its counters
+  goivr calls --phone 600111222       # audit the calls of one number
+  goivr reset --campaign promo        # back to PENDING, INTERESTED_1 kept
+  goivr set-state --campaign promo --phone 600111222 --state PENDING`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
@@ -81,6 +87,12 @@ Typical flow:
 		newImportCmd(a),
 		newRunCmd(a),
 		newStatusCmd(a),
+		newCampaignsCmd(a),
+		newLeadsCmd(a),
+		newCallsCmd(a),
+		newLookupCmd(a),
+		newResetCmd(a),
+		newSetStateCmd(a),
 		newExportCmd(a),
 		newVersionCmd(),
 	)

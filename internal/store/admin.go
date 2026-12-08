@@ -1,0 +1,583 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// This file holds the read/write surface behind the operator commands:
+// `campaigns`, `leads`, `calls`, `lookup` (reporting) and `reset`/`set-state`
+// (state changes). Nothing here deletes rows: call_logs and webhook_queue are
+// the audit trail and stay intact across every reset.
+
+// CampaignSummary is one row of `goivr campaigns`: the campaign row plus the
+// lead counters, the number of dial attempts and the webhook queue depth.
+type CampaignSummary struct {
+	Campaign
+	Stats
+	Calls        int
+	HooksPending int
+	HooksDead    int
+}
+
+// LeadRow is a lead joined with the name of its campaign, so a report can show
+// both without a second query.
+type LeadRow struct {
+	Lead
+	CampaignName string
+}
+
+// CallLogRow is one row of call_logs joined with the campaign name and the
+// phone number, which is what makes an audit of a single number possible.
+type CallLogRow struct {
+	CallLog
+	ID           int64
+	CampaignName string
+	Phone        string
+}
+
+// WebhookRow is a webhook_queue row joined with the campaign name. The payload
+// is deliberately not selected: it can be large and the audit rarely needs it.
+type WebhookRow struct {
+	ID            int64
+	LeadID        int64
+	CampaignID    int64
+	CampaignName  string
+	Phone         string
+	URL           string
+	Attempts      int
+	State         string
+	CreatedAt     time.Time
+	NextAttemptAt time.Time
+	SentAt        *time.Time
+	LastError     string
+}
+
+// LeadFilter narrows ListLeads. A zero CampaignID means "any campaign".
+type LeadFilter struct {
+	CampaignID int64
+	States     []LeadState
+	Phone      string // partial match against the stored number
+	Limit      int
+}
+
+// CallLogFilter narrows ListCallLogs. A zero CampaignID means "any campaign".
+type CallLogFilter struct {
+	CampaignID int64
+	Phone      string // partial match against the stored number
+	Outcome    string
+	Since      string // inclusive lower bound, date or full timestamp
+	Limit      int
+}
+
+// ResetOptions configures ResetLeads.
+type ResetOptions struct {
+	CampaignID        int64
+	States            []LeadState // empty: every state but INTERESTED_1
+	IncludeInterested bool        // also revert INTERESTED_1
+	Force             bool        // proceed even with transient leads
+	DryRun            bool        // count only, write nothing
+}
+
+// ResetResult is what `goivr reset` prints: the per-state breakdown of the
+// rows that were (or would be) moved back to PENDING, plus the audit counters
+// that the reset preserves.
+type ResetResult struct {
+	ByState         map[LeadState]int
+	Total           int
+	Kept            int // leads left untouched by this reset
+	Transient       int // of Total, how many were DIALING/RINGING/IN_CALL
+	CallLogs        int
+	WebhooksPending int
+	WebhooksDead    int
+	Applied         bool
+}
+
+// ---------------------------------------------------------------------------
+// Reporting
+// ---------------------------------------------------------------------------
+
+// ListCampaigns returns every campaign with its lead counters. The lead
+// aggregate is a single LEFT JOIN + GROUP BY; the call and webhook counters are
+// scalar subqueries so the joins cannot multiply each other's rows.
+func (s *Store) ListCampaigns(ctx context.Context) ([]CampaignSummary, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT c.id, c.name, c.trunk, c.context, c.exten, c.webhook_url, c.created_at,
+		        COUNT(l.id),
+		        COALESCE(SUM(l.state = ?), 0),
+		        COALESCE(SUM(l.state IN (?, ?, ?)), 0),
+		        COALESCE(SUM(l.state = ?), 0),
+		        COALESCE(SUM(l.state = ?), 0),
+		        COALESCE(SUM(l.state = ?), 0),
+		        COALESCE(SUM(l.state = ?), 0),
+		        COALESCE(SUM(l.state = ?), 0),
+		        (SELECT COUNT(*) FROM call_logs cl WHERE cl.campaign_id = c.id),
+		        (SELECT COUNT(*) FROM webhook_queue w WHERE w.campaign_id = c.id AND w.state IN (?, ?)),
+		        (SELECT COUNT(*) FROM webhook_queue w WHERE w.campaign_id = c.id AND w.state = ?)
+		 FROM campaigns c
+		 LEFT JOIN leads l ON l.campaign_id = c.id
+		 GROUP BY c.id
+		 ORDER BY c.id`,
+		string(StatePending),
+		string(StateDialing), string(StateRinging), string(StateInCall),
+		string(StateInterested), string(StateAnswered), string(StateNoAnswer),
+		string(StateBusy), string(StateFailed),
+		WebhookPending, WebhookSending, WebhookDead)
+	if err != nil {
+		return nil, fmt.Errorf("store: list campaigns: %w", err)
+	}
+	defer rows.Close()
+
+	var out []CampaignSummary
+	for rows.Next() {
+		var (
+			c  CampaignSummary
+			ts string
+		)
+		if err := rows.Scan(&c.ID, &c.Name, &c.Trunk, &c.Context, &c.Exten, &c.WebhookURL, &ts,
+			&c.Total, &c.Pending, &c.InProgress, &c.Interested, &c.AnsweredNoDtm,
+			&c.NoAnswer, &c.Busy, &c.Failed, &c.Calls, &c.HooksPending, &c.HooksDead); err != nil {
+			return nil, err
+		}
+		c.CreatedAt, _ = time.Parse(timeLayout, ts)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ListLeads returns leads newest-first by id, filtered by state and by a
+// partial phone match.
+func (s *Store) ListLeads(ctx context.Context, f LeadFilter) ([]LeadRow, error) {
+	where := make([]string, 0, 3)
+	args := make([]any, 0, 4)
+	if f.CampaignID > 0 {
+		where = append(where, "l.campaign_id = ?")
+		args = append(args, f.CampaignID)
+	}
+	if phone := strings.TrimSpace(f.Phone); phone != "" {
+		where = append(where, "l.phone LIKE ?")
+		args = append(args, "%"+phone+"%")
+	}
+	if len(f.States) > 0 {
+		ph := make([]string, len(f.States))
+		for i, st := range f.States {
+			ph[i] = "?"
+			args = append(args, string(st))
+		}
+		where = append(where, fmt.Sprintf("l.state IN (%s)", strings.Join(ph, ",")))
+	}
+	q := `SELECT l.id, l.campaign_id, l.phone, l.name, l.state, l.attempts, l.last_uniqueid,
+	             l.interested_at, l.updated_at, c.name
+	      FROM leads l JOIN campaigns c ON c.id = l.campaign_id`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY l.id LIMIT ?"
+	args = append(args, limitOrDefault(f.Limit, 50))
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list leads: %w", err)
+	}
+	defer rows.Close()
+
+	var out []LeadRow
+	for rows.Next() {
+		r, err := scanLeadRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// LeadByID loads a single lead.
+func (s *Store) LeadByID(ctx context.Context, id int64) (*Lead, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, campaign_id, phone, name, state, attempts, last_uniqueid, interested_at, updated_at
+		 FROM leads WHERE id = ?`, id)
+	if err != nil {
+		return nil, fmt.Errorf("store: lead %d: %w", id, err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrNotFound
+	}
+	return scanLead(rows)
+}
+
+// LeadsByPhone returns the leads whose stored number matches exactly. A zero
+// campaignID searches every campaign.
+func (s *Store) LeadsByPhone(ctx context.Context, campaignID int64, phone string) ([]Lead, error) {
+	q := `SELECT id, campaign_id, phone, name, state, attempts, last_uniqueid, interested_at, updated_at
+	      FROM leads WHERE phone = ?`
+	args := []any{strings.TrimSpace(phone)}
+	if campaignID > 0 {
+		q += " AND campaign_id = ?"
+		args = append(args, campaignID)
+	}
+	q += " ORDER BY id"
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: leads by phone: %w", err)
+	}
+	defer rows.Close()
+	var out []Lead
+	for rows.Next() {
+		l, err := scanLead(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *l)
+	}
+	return out, rows.Err()
+}
+
+// ListCallLogs returns dial attempts, most recent first.
+func (s *Store) ListCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogRow, error) {
+	where := make([]string, 0, 4)
+	args := make([]any, 0, 5)
+	if f.CampaignID > 0 {
+		where = append(where, "cl.campaign_id = ?")
+		args = append(args, f.CampaignID)
+	}
+	if phone := strings.TrimSpace(f.Phone); phone != "" {
+		where = append(where, "l.phone LIKE ?")
+		args = append(args, "%"+phone+"%")
+	}
+	if outcome := strings.TrimSpace(f.Outcome); outcome != "" {
+		where = append(where, "cl.outcome = ?")
+		args = append(args, strings.ToUpper(outcome))
+	}
+	if since := normalizeSince(f.Since); since != "" {
+		where = append(where, "cl.started_at >= ?")
+		args = append(args, since)
+	}
+	q := `SELECT cl.id, cl.campaign_id, cl.lead_id, cl.action_id, cl.uniqueid, cl.outcome,
+	             cl.hangup_cause, cl.started_at, cl.finished_at, c.name, l.phone
+	      FROM call_logs cl
+	      JOIN campaigns c ON c.id = cl.campaign_id
+	      JOIN leads l ON l.id = cl.lead_id`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY cl.started_at DESC, cl.id DESC LIMIT ?"
+	args = append(args, limitOrDefault(f.Limit, 100))
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list call logs: %w", err)
+	}
+	defer rows.Close()
+
+	var out []CallLogRow
+	for rows.Next() {
+		var (
+			r        CallLogRow
+			started  string
+			finished string
+		)
+		if err := rows.Scan(&r.ID, &r.CampaignID, &r.LeadID, &r.ActionID, &r.Uniqueid, &r.Outcome,
+			&r.HangupCause, &started, &finished, &r.CampaignName, &r.Phone); err != nil {
+			return nil, err
+		}
+		r.StartedAt, _ = time.Parse(timeLayout, started)
+		r.FinishedAt, _ = time.Parse(timeLayout, finished)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListWebhookRows returns webhook_queue rows, most recent first. A zero
+// campaignID searches every campaign.
+func (s *Store) ListWebhookRows(ctx context.Context, campaignID int64, phone string, limit int) ([]WebhookRow, error) {
+	where := make([]string, 0, 2)
+	args := make([]any, 0, 3)
+	if campaignID > 0 {
+		where = append(where, "w.campaign_id = ?")
+		args = append(args, campaignID)
+	}
+	if p := strings.TrimSpace(phone); p != "" {
+		where = append(where, "w.phone LIKE ?")
+		args = append(args, "%"+p+"%")
+	}
+	q := `SELECT w.id, w.lead_id, w.campaign_id, c.name, w.phone, w.url, w.attempts, w.state,
+	             w.created_at, w.next_attempt_at, w.sent_at, w.last_error
+	      FROM webhook_queue w JOIN campaigns c ON c.id = w.campaign_id`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY w.id DESC LIMIT ?"
+	args = append(args, limitOrDefault(limit, 50))
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list webhooks: %w", err)
+	}
+	defer rows.Close()
+
+	var out []WebhookRow
+	for rows.Next() {
+		var (
+			r       WebhookRow
+			created string
+			next    string
+			sent    sql.NullString
+		)
+		if err := rows.Scan(&r.ID, &r.LeadID, &r.CampaignID, &r.CampaignName, &r.Phone, &r.URL,
+			&r.Attempts, &r.State, &created, &next, &sent, &r.LastError); err != nil {
+			return nil, err
+		}
+		r.CreatedAt, _ = time.Parse(timeLayout, created)
+		r.NextAttemptAt, _ = time.Parse(timeLayout, next)
+		if sent.Valid && sent.String != "" {
+			if t, err := time.Parse(timeLayout, sent.String); err == nil {
+				r.SentAt = &t
+			}
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// State changes
+// ---------------------------------------------------------------------------
+
+// ResetLeads moves leads of a campaign back to PENDING so the next `run`
+// dials them again. By default INTERESTED_1 is preserved: a callee who already
+// pressed 1 must not be called (and sent a second webhook) by accident.
+//
+// Only leads.state and leads.updated_at change. attempts, last_uniqueid and
+// interested_at are history, and call_logs / webhook_queue are never touched.
+func (s *Store) ResetLeads(ctx context.Context, opts ResetOptions) (ResetResult, error) {
+	var res ResetResult
+	if opts.CampaignID <= 0 {
+		return res, errors.New("store: reset needs a campaign id")
+	}
+	states, err := opts.resetStates()
+	if err != nil {
+		return res, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return res, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	placeholders := make([]string, len(states))
+	inArgs := make([]any, 0, len(states)+1)
+	inArgs = append(inArgs, opts.CampaignID)
+	for i, st := range states {
+		placeholders[i] = "?"
+		inArgs = append(inArgs, string(st))
+	}
+	where := fmt.Sprintf("campaign_id = ? AND state IN (%s)", strings.Join(placeholders, ","))
+
+	res.ByState = make(map[LeadState]int, len(states))
+	rows, err := tx.QueryContext(ctx,
+		`SELECT state, COUNT(*) FROM leads WHERE `+where+` GROUP BY state`, inArgs...)
+	if err != nil {
+		return res, fmt.Errorf("store: reset breakdown: %w", err)
+	}
+	for rows.Next() {
+		var (
+			st string
+			n  int
+		)
+		if err := rows.Scan(&st, &n); err != nil {
+			rows.Close()
+			return res, err
+		}
+		res.ByState[LeadState(st)] = n
+		res.Total += n
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return res, err
+	}
+	for _, t := range TransientStates {
+		res.Transient += res.ByState[t]
+	}
+
+	keptPlaceholders := make([]string, len(states))
+	keptArgs := make([]any, 0, len(states)+1)
+	keptArgs = append(keptArgs, opts.CampaignID)
+	for i, st := range states {
+		keptPlaceholders[i] = "?"
+		keptArgs = append(keptArgs, string(st))
+	}
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM leads WHERE campaign_id = ? AND state NOT IN (`+
+			strings.Join(keptPlaceholders, ",")+`)`, keptArgs...).Scan(&res.Kept); err != nil {
+		return res, fmt.Errorf("store: reset kept count: %w", err)
+	}
+	if err := tx.QueryRowContext(ctx,
+		`SELECT (SELECT COUNT(*) FROM call_logs WHERE campaign_id = ?),
+		        (SELECT COUNT(*) FROM webhook_queue WHERE campaign_id = ? AND state IN (?, ?)),
+		        (SELECT COUNT(*) FROM webhook_queue WHERE campaign_id = ? AND state = ?)`,
+		opts.CampaignID, opts.CampaignID, WebhookPending, WebhookSending,
+		opts.CampaignID, WebhookDead).
+		Scan(&res.CallLogs, &res.WebhooksPending, &res.WebhooksDead); err != nil {
+		return res, fmt.Errorf("store: reset audit counts: %w", err)
+	}
+
+	if res.Total == 0 {
+		return res, nil
+	}
+	// A lead in DIALING/RINGING/IN_CALL is claimed by a running dialer: the
+	// process holds it in memory, so flipping it to PENDING would dial it (and
+	// enqueue its webhook) twice. Refuse unless the operator is certain.
+	if res.Transient > 0 && !opts.Force {
+		return res, fmt.Errorf(
+			"store: %d lead(s) of campaign %d are DIALING/RINGING/IN_CALL (a `goivr run` may be active); "+
+				"stop it first or pass --force", res.Transient, opts.CampaignID)
+	}
+	if opts.DryRun {
+		return res, nil
+	}
+
+	updateArgs := make([]any, 0, len(inArgs)+2)
+	updateArgs = append(updateArgs, string(StatePending), nowStr())
+	updateArgs = append(updateArgs, inArgs...)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE leads SET state = ?, updated_at = ? WHERE `+where, updateArgs...); err != nil {
+		return res, fmt.Errorf("store: reset leads: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	res.Applied = true
+	return res, nil
+}
+
+// resetStates resolves the states ResetLeads may revert, dropping INTERESTED_1
+// unless the caller asked for it.
+func (o ResetOptions) resetStates() ([]LeadState, error) {
+	candidates := o.States
+	explicit := len(candidates) > 0
+	if !explicit {
+		candidates = AllLeadStates()
+	}
+	out := make([]LeadState, 0, len(candidates))
+	for _, st := range candidates {
+		if !st.Valid() {
+			return nil, fmt.Errorf("store: unknown lead state %q (valid: %s)", st, stateList())
+		}
+		// PENDING is the target of the reset: counting it as "moved" would
+		// inflate the report and rewrite updated_at for no reason.
+		if st == StatePending {
+			continue
+		}
+		if st == StateInterested && !o.IncludeInterested {
+			continue
+		}
+		out = append(out, st)
+	}
+	if len(out) == 0 {
+		if explicit {
+			return nil, fmt.Errorf("store: nothing to reset: the selected states are already PENDING " +
+				"(or INTERESTED_1 without --include-interested)")
+		}
+		return nil, fmt.Errorf("store: nothing to reset: pass --include-interested to reset " +
+			"INTERESTED_1 leads as well")
+	}
+	return out, nil
+}
+
+// SetLeadState forces a lead into a state chosen by the operator. Transient
+// states are rejected: they belong to the AMI correlator, which is the only
+// writer that knows whether a channel is still up.
+func (s *Store) SetLeadState(ctx context.Context, leadID int64, state LeadState) error {
+	if !state.Valid() {
+		return fmt.Errorf("store: unknown lead state %q (valid: %s)", state, stateList())
+	}
+	for _, t := range TransientStates {
+		if state == t {
+			return fmt.Errorf("store: %s cannot be set manually: it is owned by the AMI correlator "+
+				"(pick PENDING, INTERESTED_1, ANSWERED_NO_DTMF, NO_ANSWER, BUSY or FAILED)", state)
+		}
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE leads SET state = ?, updated_at = ? WHERE id = ?`, string(state), nowStr(), leadID)
+	if err != nil {
+		return fmt.Errorf("store: set lead %d state: %w", leadID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// AllLeadStates lists every known lead state in lifecycle order. It is the
+// enumeration used by the CLI to parse --state and to print breakdowns.
+func AllLeadStates() []LeadState {
+	return []LeadState{
+		StatePending, StateDialing, StateRinging, StateInCall, StateInterested,
+		StateAnswered, StateNoAnswer, StateBusy, StateFailed,
+	}
+}
+
+func stateList() string {
+	all := AllLeadStates()
+	names := make([]string, len(all))
+	for i, st := range all {
+		names[i] = string(st)
+	}
+	return strings.Join(names, ", ")
+}
+
+// normalizeSince turns a date or a full timestamp into the storage layout so
+// the comparison stays a plain string comparison in SQLite.
+func normalizeSince(raw string) string {
+	raw = strings.TrimSpace(raw)
+	switch len(raw) {
+	case 0:
+		return ""
+	case 10: // YYYY-MM-DD
+		return raw + "T00:00:00Z"
+	default:
+		return raw
+	}
+}
+
+func limitOrDefault(limit, def int) int {
+	if limit <= 0 {
+		return def
+	}
+	return limit
+}
+
+func scanLeadRow(rows *sql.Rows) (*LeadRow, error) {
+	var (
+		r   LeadRow
+		st  string
+		iat sql.NullString
+		upd string
+	)
+	if err := rows.Scan(&r.ID, &r.CampaignID, &r.Phone, &r.Name, &st, &r.Attempts,
+		&r.LastUniqueid, &iat, &upd, &r.CampaignName); err != nil {
+		return nil, err
+	}
+	r.State = LeadState(st)
+	r.UpdatedAt, _ = time.Parse(timeLayout, upd)
+	if iat.Valid && iat.String != "" {
+		if t, err := time.Parse(timeLayout, iat.String); err == nil {
+			r.InterestedAt = &t
+		}
+	}
+	return &r, nil
+}

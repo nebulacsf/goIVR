@@ -226,6 +226,168 @@ trabaja sobre la misma base.
 
 `webhooks queued` y `webhooks dead` cuentan la tabla `webhook_queue` **completa**,
 no filtrada por campaña; en un despliegue con una sola campaña activa coinciden.
+Para ver la cola separada por campaña usa `goivr campaigns`.
+
+---
+
+## `campaigns` — todas las campañas
+
+```bash
+goivr campaigns
+# ID  NAME         CREATED              LEADS  PENDING  IN_PROGRESS  INTERESTED  ANSWERED  NO_ANSWER  BUSY  FAILED  CALLS  HOOKS
+# 1   promo-enero  2026-01-15 09:00:00  1200   834      5            41          120       180        15    5       1200   0
+# 2   promo-feb   2026-02-01 10:00:00  800    800      0            0           0         0          0     0       0      0
+```
+
+Es la vista multi-campaña: los contadores de `status` más `CALLS` (filas de
+`call_logs`) y `HOOKS` (webhooks pendientes + muertos de esa campaña). Sin flags.
+Sobre una base vacía imprime un recordatorio del `import --create`.
+
+| Columna | Contenido |
+| --- | --- |
+| `LEADS` | Total de leads de la campaña |
+| `PENDING` … `FAILED` | Un contador por estado del lead |
+| `CALLS` | Intentos de llamada registrados en `call_logs` |
+| `HOOKS` | Filas de `webhook_queue` pendientes + muertas |
+
+---
+
+## `leads` — listado de leads
+
+```bash
+goivr leads --campaign promo-enero --limit 5
+# ID  PHONE        NAME       STATE  ATTEMPTS  INTERESTED_AT        UPDATED              UNIQUEID
+# 1   +34600111222 Ana López  BUSY   1                              2026-01-15 09:30:12  1699999999.42
+# 2   600111444    Carol      PENDING 0                             2026-01-15 09:00:00
+#
+# 2 lead(s)
+```
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--campaign` | — | ID o nombre de campaña (obligatorio) |
+| `--state` | todos | Filtra por estado; repetible o separado por comas (`--state BUSY,FAILED`) |
+| `--phone` | vacío | Coincidencia **parcial** sobre el número normalizado |
+| `--limit` | `50` | Número máximo de filas |
+
+`--phone 600 111 222` se normaliza a `600111222` y encuentra `+34600111222`, igual
+que el importador. Para el historial completo de un número usa `lookup`.
+
+---
+
+## `calls` — historial de intentos
+
+```bash
+goivr calls --phone 600111222
+# phone: 600111222
+# STARTED              CAMPAIGN     PHONE        OUTCOME  CAUSE              DURATION  UNIQUEID
+# 2026-01-15 09:30:12  promo-enero  +34600111222 BUSY     User busy          0s        1699999999.42
+```
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--campaign` | todas | Limita el listado a una campaña |
+| `--phone` | vacío | Coincidencia parcial; repetible para auditar varios números |
+| `--outcome` | vacío | Filtra por resultado (`BUSY`, `NO_ANSWER`, `INTERESTED_1`, `ORIGINATE_REJECTED`, …) |
+| `--since` | vacío | Solo llamadas iniciadas en o después de `YYYY-MM-DD` o RFC3339 |
+| `--limit` | `100` | Número máximo de filas |
+
+`call_logs` es append-only: **ningún** comando lo borra, así que aquí sigue
+apareciendo lo que pasó con un número aunque su lead se haya devuelto a
+`PENDING` con `reset` o `set-state`.
+
+---
+
+## `lookup` — auditoría de un número
+
+```bash
+goivr lookup --phone 600111222
+# == phone 600111222 ==
+# LEAD_ID  CAMPAIGN     NAME       STATE  ATTEMPTS  INTERESTED_AT        UNIQUEID
+# 7        promo-enero  Ana López  BUSY   2                              1699999999.42
+#
+# calls: 2
+# ...
+# webhooks: 0
+```
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--phone` | — | Número a auditar (obligatorio); repetible |
+| `--campaign` | todas | Limita el informe a una campaña |
+| `--limit` | `50` | Filas máximas por sección (`call_logs` y `webhook_queue`) |
+
+Imprime tres secciones por número: la ficha del lead (una fila por campaña), sus
+intentos en `call_logs` y sus filas de `webhook_queue`. Es la respuesta a "¿qué
+pasó con este número?" sin abrir SQLite a mano.
+
+---
+
+## `reset` — volver a marcar desde cero
+
+```bash
+goivr reset --campaign promo-enero --dry-run
+# dry run: campaign=promo-enero (id 1)
+#
+# STATE  LEADS  ACTION
+# BUSY   15     would go to PENDING
+# ...
+# leads moved: 350
+# leads kept:  41
+# preserved:   call_logs=1200 webhooks_pending=0 webhooks_dead=0
+#
+# nothing written (--dry-run)
+
+goivr reset --campaign promo-enero        # aplicar
+```
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--campaign` | — | ID o nombre de campaña (obligatorio) |
+| `--include-interested` | `false` | Reinicia también los leads `INTERESTED_1` |
+| `--state` | todos menos `PENDING`/`INTERESTED_1` | Limita el reset a esos estados |
+| `--force` | `false` | Continúa aunque haya leads `DIALING/RINGING/IN_CALL` |
+| `--dry-run` | `false` | Imprime el desglose sin escribir nada |
+
+Lo que **sí** cambia: `leads.state` y `leads.updated_at`.
+
+Lo que **no** cambia:
+
+- `attempts`, `last_uniqueid` e `interested_at` se conservan. `attempts` seguirá
+  creciendo entre reinicios, así que refleja el total acumulado de la campaña.
+- `call_logs` y `webhook_queue` no se tocan nunca: el histórico de la corrida
+  anterior sobrevive al reset. Un lead que vuelva a pulsar `1` después de un
+  reset generará una fila **nueva** de webhook, y `lookup` mostrará las dos.
+
+**Guarda anti-doble-marcado:** si la campaña tiene leads en
+`DIALING/RINGING/IN_CALL`, un `goivr run` puede estar activo y sostenerlos en
+memoria; devolverlos a `PENDING` provocaría marcarlos (y enviar sus webhooks) dos
+veces. El comando se niega con un mensaje que pide parar el `run` primero, y solo
+`--force` lo salta. No hay confirmación interactiva: el comando nunca pregunta.
+
+---
+
+## `set-state` — cambiar un lead concreto
+
+```bash
+goivr set-state --campaign promo-enero --phone 600111222 --state PENDING
+goivr set-state --lead-id 42 --state NO_ANSWER --dry-run
+# dry run: lead 42 (+34600111222) BUSY -> NO_ANSWER (nothing written)
+```
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--campaign` | — | ID o nombre de campaña (obligatorio con `--phone`) |
+| `--phone` | vacío | Número **exacto** del lead (o `--lead-id`) |
+| `--lead-id` | vacío | ID numérico del lead, inmune a ambigüedades |
+| `--state` | — | Estado destino (obligatorio) |
+| `--dry-run` | `false` | Imprime el cambio antes/después sin escribir |
+
+`--phone` exige una única coincidencia: un match parcial sería una escritura
+ambigua, así que usa `--lead-id` cuando el número aparezca repetido. Los estados
+transitorios (`DIALING`, `RINGING`, `IN_CALL`) **no** se pueden asignar a mano: los
+escribe solo el correlador AMI, que es quien sabe si el canal sigue vivo. Si el
+lead ya está en el estado pedido, el comando no escribe nada.
 
 ---
 

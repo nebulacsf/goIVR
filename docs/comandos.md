@@ -1,0 +1,217 @@
+# Comandos de goIVR
+
+Tabla de referencia rápida de todos los comandos. El detalle de cada flag está
+en [uso.md](uso.md); aquí tienes qué hace cada uno y un ejemplo listo para
+copiar.
+
+```bash
+goivr [--db ruta] <comando> [flags]
+```
+
+## Tabla maestra
+
+| Comando | Qué hace | Ejemplo |
+| --- | --- | --- |
+| `init` | Crea el fichero SQLite y aplica el esquema (idempotente) | `goivr init` |
+| `import` | Carga números desde un CSV en una campaña | `goivr import --campaign promo --file leads.csv --create` |
+| `run` | Marca los leads `PENDING` por AMI y entrega los webhooks | `goivr run --campaign promo --trunk PJSIP/troncal_salida --cps 5` |
+| `status` | Progreso de **una** campaña (contadores por estado) | `goivr status --campaign promo` |
+| `campaigns` | Todas las campañas con leads, llamadas, marca 1 y webhooks | `goivr campaigns` |
+| `leads` | Leads de una campaña, filtrables por estado y teléfono | `goivr leads --campaign promo --state PENDING --limit 20` |
+| `calls` | Intentos de llamada (`call_logs`), el más reciente primero | `goivr calls --phone 600111222` |
+| `lookup` | Ficha completa de un número: lead + llamadas + webhooks | `goivr lookup --phone 600111222` |
+| `reset` | Devuelve los leads de una campaña a `PENDING` para remarcar | `goivr reset --campaign promo --dry-run` |
+| `set-state` | Fuerza el estado de **un** lead | `goivr set-state --campaign promo --phone 600111222 --state PENDING` |
+| `export` | Vuelca los leads de una campaña a CSV | `goivr export --campaign promo --only-interested --out interesados.csv` |
+| `version` | Imprime la versión del binario | `goivr version` |
+
+## Flags globales
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--db` | `./goivr.db` | Ruta del fichero SQLite; todos los comandos abren la misma base |
+| `--log-level` | `info` | `debug`, `info`, `warn` o `error` |
+| `--log-format` | `text` | `text` o `json` |
+
+Los logs van a **stderr** y los datos a **stdout**, así que
+`goivr campaigns | awk '{print $2}'` funciona sin filtrar líneas de log.
+
+## Lectura vs escritura
+
+| Tipo | Comandos | Toca la base |
+| --- | --- | --- |
+| Lectura | `status`, `campaigns`, `leads`, `calls`, `lookup`, `export`, `version` | No (solo `SELECT`; `export` escribe un CSV en disco) |
+| Escritura | `init`, `import`, `run`, `reset`, `set-state` | Sí |
+
+Ninguno de los comandos de escritura **borra** filas: `call_logs` es la
+auditoría append-only y `webhook_queue` el outbox durable. Un `reset` cambia
+`leads.state` y `leads.updated_at` y deja ambas tablas intactas.
+
+Todos los comandos de lectura son seguros mientras `run` está trabajando sobre la
+misma base: SQLite se abre en WAL con `busy_timeout=5000`, así que lectores y
+escritor conviven.
+
+## Estados del lead
+
+| Estado | Significado | ¿`reset` lo devuelve a `PENDING`? |
+| --- | --- | --- |
+| `PENDING` | Nunca marcado (o devuelto a la cola) | Ya está |
+| `DIALING` | `Originate` enviado, resultado desconocido | Sí, con `--force` (guarda anti-doble-marcado) |
+| `RINGING` | Sonando | Sí, con `--force` |
+| `IN_CALL` | Contestada, en curso | Sí, con `--force` |
+| `INTERESTED_1` | Pulsó `1` | **No** por defecto; sí con `--include-interested` |
+| `ANSWERED_NO_DTMF` | Contestó y no pulsó nada | Sí |
+| `NO_ANSWER` | No contestó | Sí |
+| `BUSY` | Ocupado | Sí |
+| `FAILED` | `Originate` rechazado o canal que no subió | Sí |
+
+## `campaigns` — todas las campañas
+
+```bash
+goivr campaigns
+# ID  NAME         CREATED              LEADS  PENDING  ...  INTERESTED  ...  CALLS  HOOKS
+# 1   promo-enero  2026-01-15 09:00:00  1200   834      ...  41          ...  1200   0
+# 2   promo-feb   2026-02-01 10:00:00  800    800      ...  0           ...  0      0
+```
+
+Sin flags. `HOOKS` es la suma de webhooks pendientes y muertos de la campaña
+(`status` los cuenta sobre toda la tabla; `campaigns` los separa por campaña).
+
+## `leads` — listado de leads
+
+```bash
+goivr leads --campaign promo-enero --state BUSY
+goivr leads --campaign promo-enero --state PENDING,FAILED --limit 100
+goivr leads --campaign promo-enero --phone 600111
+```
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--campaign` | — | ID o nombre de campaña (obligatorio) |
+| `--state` | todos | Filtra por estado; repetible o separado por comas |
+| `--phone` | vacío | Coincidencia **parcial** sobre el número normalizado |
+| `--limit` | `50` | Número máximo de filas |
+
+## `calls` — historial de intentos
+
+```bash
+goivr calls --phone 600111222            # un número
+goivr calls --campaign promo-enero --outcome BUSY --limit 20
+goivr calls --since 2026-01-20 --outcome ORIGINATE_REJECTED
+```
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--campaign` | todas | Limita a una campaña |
+| `--phone` | vacío | Coincidencia parcial; repetible para auditar varios números |
+| `--outcome` | vacío | Filtra por resultado (`BUSY`, `NO_ANSWER`, `INTERESTED_1`, `ORIGINATE_REJECTED`, …) |
+| `--since` | vacío | Solo llamadas iniciadas en o después de `YYYY-MM-DD` o RFC3339 |
+| `--limit` | `100` | Número máximo de filas |
+
+## `lookup` — auditoría de un número
+
+```bash
+goivr lookup --phone 600111222
+goivr lookup --phone 600111222 --phone 600333444 --campaign promo-enero
+```
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--phone` | — | Número a auditar (obligatorio); repetible |
+| `--campaign` | todas | Limita el informe a una campaña |
+| `--limit` | `50` | Filas máximas por sección de llamadas y de webhooks |
+
+Imprime tres secciones por número: la ficha del lead (por campaña), sus filas de
+`call_logs` y sus filas de `webhook_queue`. Es la forma de responder "¿qué pasó
+con este número?" sin abrir SQLite a mano.
+
+## `reset` — volver a marcar desde cero
+
+```bash
+goivr reset --campaign promo-enero --dry-run     # 1. ver qué cambiaría
+goivr reset --campaign promo-enero               # 2. aplicar
+goivr reset --campaign promo-enero --state BUSY  # solo los ocupados
+```
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--campaign` | — | ID o nombre de campaña (obligatorio) |
+| `--include-interested` | `false` | Reinicia también los `INTERESTED_1` |
+| `--state` | todos menos `PENDING`/`INTERESTED_1` | Limita el reset a esos estados |
+| `--force` | `false` | Continúa aunque haya leads `DIALING/RINGING/IN_CALL` |
+| `--dry-run` | `false` | Imprime el desglose sin escribir nada |
+
+Qué **no** cambia:
+
+- `attempts`, `last_uniqueid` e `interested_at` se conservan; `attempts` seguirá
+  creciendo entre reinicios, así que refleja el total acumulado.
+- `call_logs` y `webhook_queue` no se tocan nunca. Un lead que vuelva a pulsar
+  `1` después de un reset generará una fila **nueva** de webhook.
+
+Guarda de consistencia: si la campaña tiene leads en `DIALING/RINGING/IN_CALL`,
+un `goivr run` puede estar activo y sostenerlos en memoria; volverlos a `PENDING`
+provocaría marcarlas (y enviar webhooks) dos veces. El comando se niega salvo
+`--force`. No es una confirmación interactiva: el comando nunca pregunta.
+
+## `set-state` — cambiar un lead concreto
+
+```bash
+goivr set-state --campaign promo-enero --phone 600111222 --state PENDING
+goivr set-state --lead-id 42 --state NO_ANSWER --dry-run
+```
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--campaign` | — | Obligatorio con `--phone` |
+| `--phone` | vacío | Número **exacto** del lead (o `--lead-id`) |
+| `--lead-id` | vacío | ID numérico del lead, inmune a ambigüedades |
+| `--state` | — | Estado destino (obligatorio) |
+| `--dry-run` | `false` | Imprime el cambio antes/después sin escribir |
+
+`--phone` exige una única coincidencia: un match parcial sería una escritura
+ambigua, así que usa `--lead-id` cuando el número aparezca repetido. Los estados
+transitorios (`DIALING`, `RINGING`, `IN_CALL`) **no** se pueden asignar a mano:
+los escribe solo el correlador AMI.
+
+## Recetas
+
+Reiniciar una campaña sin perder los interesados:
+
+```bash
+goivr status --campaign promo-enero
+goivr reset --campaign promo-enero --dry-run
+goivr reset --campaign promo-enero
+goivr export --campaign promo-enero --only-interested --out interesados-antiguos.csv
+goivr run --campaign promo-enero --trunk PJSIP/troncal_salida --cps 5
+```
+
+Los `INTERESTED_1` siguen en su estado y el siguiente `run` no los vuelve a
+marcar. Si quieres una campaña literalmente de cero, añade
+`--include-interested` **después** de exportar la lista de interesados.
+
+Devolver solo los `BUSY` a la cola:
+
+```bash
+goivr leads --campaign promo-enero --state BUSY
+goivr reset --campaign promo-enero --state BUSY
+goivr run --campaign promo-enero --trunk PJSIP/troncal_salida --cps 2
+```
+
+Segunda oportunidad para un número concreto:
+
+```bash
+goivr lookup --phone 600111222
+goivr set-state --campaign promo-enero --phone 600111222 --state PENDING --dry-run
+goivr set-state --campaign promo-enero --phone 600111222 --state PENDING
+goivr run --campaign promo-enero --trunk PJSIP/troncal_salida --cps 1
+```
+
+Auditar un número que se queja de no haber sido llamado:
+
+```bash
+goivr lookup --phone 600111222          # ¿existe el lead? ¿qué intentos hay?
+goivr calls --phone 600111222 --since 2026-01-01
+```
+
+Si `lookup` no devuelve lead, el número no está en ninguna campaña: revísalo con
+`goivr leads --campaign <campaña> --phone 600111222`, que hace búsqueda parcial.

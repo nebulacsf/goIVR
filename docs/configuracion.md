@@ -141,6 +141,31 @@ El fallo más común en la primera prueba: **la llamada contesta y no se oye nad
 | `insecure` | `port,invite` | Necesario con `type=peer` cuando el proveedor exige autenticación |
 | `qualify` | `yes` | Detecta peers caídos antes de originar |
 
+## Qué rechaza un `Originate` (y por qué aborta el `run`)
+
+Una llamada puede morir en dos momentos muy distintos, y solo uno es un resultado
+telefónico:
+
+| Momento | Qué se ve en AMI | Qué hace goivr |
+| --- | --- | --- |
+| Asterisk rechaza la acción | la respuesta al `Originate` es `Response: Error`, sin eventos | revierte el lead a `PENDING`, libera el slot y **aborta el run** con código 1 |
+| El canal existe y la llamada termina | `OriginateResponse` + `Newchannel`/`Hangup` | aplica el estado final normal (`BUSY`, `NO_ANSWER`, `ANSWERED_NO_DTMF`, `INTERESTED_1`) |
+
+El primer caso es siempre un error de configuración, nunca del teléfono marcado:
+
+- el peer del trunk no existe o no está registrado
+  (`Unable to create channel of type 'SIP' (cause 20 - Subscriber absent)`);
+- el contexto o la extensión no están cargados (`No such context/extension`);
+- el dialplan existe pero la llamada muere antes de contestar (`Originate failed`).
+
+Abortar en vez de continuar es deliberado: con el trunk roto, seguir marcando
+quemaría la lista entera en segundos. El lead afectado y el resto del lote vuelven
+a `PENDING`, y el error impreso incluye el texto literal de Asterisk.
+
+Una llamada que sí creó canal pero nunca recibe evento final (pérdida de eventos o
+correlación rota) la cierra el watchdog `--call-timeout` (por defecto `120s`),
+marcándola `FAILED`: ver [uso.md](uso.md#comportamiento-durante-la-ejecución).
+
 ## Prefijo de ruta: troncales que lo exigen
 
 Algunos switches no aceptan el número "tal cual" sino con un prefijo de ruta.

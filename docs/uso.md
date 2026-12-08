@@ -114,6 +114,7 @@ goivr run \
 | `--webhook` | campaña | URL que recibe un POST por cada lead que pulse `1` |
 | `--webhook-workers` | `4` | Entregas HTTP en paralelo |
 | `--drain-timeout` | `60s` | Espera máxima a los canales activos al apagar |
+| `--call-timeout` | `120s` | Cierra como `FAILED` una llamada que no recibe evento final en este tiempo (watchdog) |
 | `--batch-size` | `2 × max-channels` | Leads reclamados de SQLite por consulta |
 | `--originator` | vacío | Caller ID presentado (header `CallerID` del `Originate`) |
 | `--ami-host` | `127.0.0.1` | Host del manager de Asterisk |
@@ -172,6 +173,16 @@ recomendada antes de la primera llamada real.
   quedan `PENDING` y se retoman al reconectar.
 - **Progreso**: cada `15s` se emite una línea de log con `originated`, `in_flight`,
   `interested` y `completed`.
+- **Watchdog por llamada**: si una llamada no recibe evento final en
+  `--call-timeout`, se marca `FAILED`, se libera su slot y se emite un `WARN` con
+  `lead_id` y `uniqueid`. Es la señal de que Asterisk no entregó el evento
+  (`Hangup`/`OriginateResponse`) o de que la correlación falló.
+- **Rechazo de `Originate`**: si Asterisk rechaza la acción (`Response: Error`), no
+  hay canal ni eventos. El lead vuelve a `PENDING`, su slot se libera, se escribe
+  un `call_logs` con `outcome = ORIGINATE_REJECTED` y el `hangup_cause` que envía
+  Asterisk, y el `run` termina con código de salida 1 sin quemar el resto de la
+  lista: es un error de configuración (trunk, contexto, extensión o peer), no un
+  resultado telefónico.
 
 ### Cierre limpio
 

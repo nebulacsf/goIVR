@@ -41,6 +41,11 @@ type Config struct {
 	BatchSize int
 	// DrainTimeout bounds how long shutdown waits for active calls to finish.
 	DrainTimeout time.Duration
+	// CallTimeout bounds how long a single call may stay in flight without
+	// reaching a terminal state. Asterisk does not always emit the closing
+	// event (lost event, filtered subscription, correlator miss); without this
+	// watchdog such a call would hold its channel slot until the process exits.
+	CallTimeout time.Duration
 	// Originator is the AMI header used as the caller id. Empty leaves
 	// Asterisk's default.
 	Originator string
@@ -66,6 +71,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.DrainTimeout <= 0 {
 		c.DrainTimeout = 60 * time.Second
+	}
+	if c.CallTimeout <= 0 {
+		c.CallTimeout = 120 * time.Second
 	}
 	if c.ProgressInterval <= 0 {
 		c.ProgressInterval = 15 * time.Second
@@ -179,6 +187,7 @@ func (d *Dialer) Run(ctx context.Context) error {
 
 	progressCtx, stopProgress := context.WithCancel(context.Background())
 	go d.progressLoop(progressCtx)
+	go d.watchdogLoop(progressCtx)
 
 	d.log.Info("dialer: starting",
 		"campaign_id", d.cfg.CampaignID,
@@ -186,7 +195,8 @@ func (d *Dialer) Run(ctx context.Context) error {
 		"context", d.cfg.Context,
 		"exten", d.cfg.Exten,
 		"cps", d.limiter.String(),
-		"max_channels", d.cfg.MaxChannels)
+		"max_channels", d.cfg.MaxChannels,
+		"call_timeout", d.cfg.CallTimeout)
 
 	origErr := d.originateLoop(ctx)
 
@@ -279,6 +289,15 @@ func (d *Dialer) originateLoop(ctx context.Context) error {
 			}
 			if err := d.originate(ctx, lead); err != nil {
 				d.log.Error("dialer: originate failed", "lead_id", lead.ID, "phone", lead.Phone, "err", err)
+				if errors.Is(err, ErrOriginateRejected) {
+					// A refusal is a configuration failure (unknown trunk, absent
+					// context, unregistered peer), not a phone outcome: stop
+					// before it burns the rest of the lead list. originate()
+					// already reverted this lead and freed its slot; the tail
+					// never reached Asterisk.
+					d.revertLeads(remaining)
+					return fmt.Errorf("dialer: aborting run after Asterisk refused the Originate: %w", err)
+				}
 			}
 		}
 	}
@@ -292,6 +311,75 @@ func (d *Dialer) revertLeads(leads []store.Lead) {
 		if err := d.st.RevertLeadToPending(ctx, l.ID); err != nil {
 			d.log.Error("dialer: could not revert lead", "lead_id", l.ID, "err", err)
 		}
+	}
+}
+
+// ErrOriginateRejected reports that Asterisk refused the Originate action
+// itself. No channel is created and no event is ever emitted for it, so the
+// dialer has to undo the attempt on its own.
+var ErrOriginateRejected = errors.New("dialer: originate rejected by Asterisk")
+
+// outcomeOriginateRejected is the call_logs outcome written when Asterisk
+// refuses an action. It is deliberately not a LeadState: the attempt failed
+// before any call existed.
+const outcomeOriginateRejected = "ORIGINATE_REJECTED"
+
+// originateRejectedError carries the raw Asterisk reply, which is the only
+// place the real cause (unknown trunk, missing context, unregistered peer)
+// appears.
+type originateRejectedError struct {
+	channel string
+	message string
+}
+
+func (e *originateRejectedError) Error() string {
+	if e.message == "" {
+		return fmt.Sprintf("%s (channel %s)", ErrOriginateRejected, e.channel)
+	}
+	return fmt.Sprintf("%s: %s (channel %s)", ErrOriginateRejected, e.message, e.channel)
+}
+
+func (e *originateRejectedError) Unwrap() error { return ErrOriginateRejected }
+
+// checkOriginateResponse turns the AMI reply to an Originate into an error.
+// A synchronous rejection (unknown trunk, absent context/extension) is the
+// case that matters: Asterisk sends "Response: Error" and then nothing else.
+func checkOriginateResponse(resp *ami.Message, channel string) error {
+	if resp == nil {
+		return &originateRejectedError{channel: channel, message: "empty AMI response"}
+	}
+	if strings.EqualFold(resp.Get("Response"), "Success") {
+		return nil
+	}
+	return &originateRejectedError{channel: channel, message: resp.Get("Message")}
+}
+
+// releaseSlot frees one channel slot without counting the call as completed.
+// Every path where the Originate never produced a tracked call uses it.
+func (d *Dialer) releaseSlot() {
+	select {
+	case <-d.slots:
+	default:
+	}
+}
+
+// auditReject records a refused Originate in the audit trail. The lead keeps
+// its PENDING state: this is a configuration failure, not a call outcome.
+func (d *Dialer) auditReject(lead store.Lead, actionID, cause string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+	entry := store.CallLog{
+		CampaignID:  lead.CampaignID,
+		LeadID:      lead.ID,
+		ActionID:    actionID,
+		Outcome:     outcomeOriginateRejected,
+		HangupCause: cause,
+		StartedAt:   now,
+		FinishedAt:  now,
+	}
+	if err := d.st.InsertCallLog(ctx, entry); err != nil {
+		d.log.Error("dialer: could not write originate-rejected call log", "lead_id", lead.ID, "err", err)
 	}
 }
 
@@ -326,6 +414,7 @@ func (d *Dialer) originate(ctx context.Context, lead store.Lead) error {
 	if err != nil {
 		// The action never reached Asterisk: no channel, no events.
 		d.corr.Cancel(actionID)
+		d.releaseSlot()
 		ctx2, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if revertErr := d.st.RevertLeadToPending(ctx2, lead.ID); revertErr != nil {
@@ -333,10 +422,26 @@ func (d *Dialer) originate(ctx context.Context, lead store.Lead) error {
 		}
 		return err
 	}
+
+	if rejectErr := checkOriginateResponse(resp, channel); rejectErr != nil {
+		// Asterisk refused the action: no channel was created, so no event will
+		// ever arrive for this ActionID. Undo the attempt completely instead of
+		// leaving the call registered and the channel slot taken for the rest of
+		// the run.
+		d.corr.Cancel(actionID)
+		d.releaseSlot()
+		d.auditReject(lead, actionID, resp.Get("Message"))
+		ctx2, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if revertErr := d.st.RevertLeadToPending(ctx2, lead.ID); revertErr != nil {
+			d.log.Error("dialer: could not revert lead after rejected originate", "lead_id", lead.ID, "err", revertErr)
+		}
+		return rejectErr
+	}
+
 	d.originated.Add(1)
 	d.log.Debug("dialer: originate accepted",
-		"lead_id", lead.ID, "phone", lead.Phone, "channel", channel, "action_id", actionID,
-		"response", resp.Get("Response"), "message", resp.Get("Message"))
+		"lead_id", lead.ID, "phone", lead.Phone, "channel", channel, "action_id", actionID)
 	return nil
 }
 
@@ -368,6 +473,38 @@ func (d *Dialer) progressLoop(ctx context.Context) {
 				"in_flight", d.corr.InFlight(),
 				"interested", d.interested.Load(),
 				"completed", d.completed.Load())
+		}
+	}
+}
+
+// watchdogLoop closes calls that never received a final AMI event. Without it a
+// single lost event would hold a channel slot until the process exits, silently
+// shrinking --max-channels for the rest of the run.
+func (d *Dialer) watchdogLoop(ctx context.Context) {
+	interval := d.cfg.CallTimeout / 4
+	if interval > 5*time.Second {
+		interval = 5 * time.Second
+	}
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			for _, call := range d.corr.ExpireStale(time.Now().UTC().Add(-d.cfg.CallTimeout)) {
+				// Expiring a call always means Asterisk never told us how it
+				// ended: a dropped event, a filtered subscription or a missed
+				// correlation. Point at the cause instead of hiding it.
+				d.log.Warn("dialer: call expired without a final AMI event, marking it FAILED",
+					"lead_id", call.LeadID,
+					"phone", call.Phone,
+					"uniqueid", call.Uniqueid,
+					"call_timeout", d.cfg.CallTimeout)
+			}
 		}
 	}
 }

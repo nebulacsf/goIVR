@@ -202,6 +202,81 @@ func TestCorrelatorNoAnswer(t *testing.T) {
 	}
 }
 
+// A call that never receives its final event must be closed by the watchdog,
+// otherwise it holds a channel slot for the rest of the run.
+func TestCorrelatorExpireStale(t *testing.T) {
+	st, camp, lead := newCorrelatorTestStore(t)
+	c := NewCorrelator(st, testLogger())
+
+	var releases int
+	c.SetRelease(func() { releases++ })
+
+	c.Register("action-stale", lead)
+	c.Handle(ami.NewMessage("Event", "VarSet", "Variable", VarLeadID, "Value", "1", "Uniqueid", "u-stale"))
+	if got := c.InFlight(); got != 1 {
+		t.Fatalf("InFlight = %d, want 1 after registering", got)
+	}
+
+	// Nothing is old enough yet.
+	if expired := c.ExpireStale(time.Now().UTC().Add(-time.Hour)); len(expired) != 0 {
+		t.Fatalf("ExpireStale expired %d calls, want 0 for a fresh call", len(expired))
+	}
+
+	expired := c.ExpireStale(time.Now().UTC().Add(time.Second))
+	if len(expired) != 1 {
+		t.Fatalf("ExpireStale expired %d calls, want 1", len(expired))
+	}
+	if expired[0].LeadID != lead.ID || expired[0].Uniqueid != "u-stale" {
+		t.Fatalf("expired call = %+v, want lead %d with uniqueid u-stale", expired[0], lead.ID)
+	}
+	if got := c.InFlight(); got != 0 {
+		t.Fatalf("InFlight = %d, want 0 after expiry", got)
+	}
+	if releases != 1 {
+		t.Fatalf("release called %d times, want 1", releases)
+	}
+
+	row := leadRow(t, st, camp.ID, lead.ID)
+	if row.State != store.StateFailed {
+		t.Fatalf("state = %s, want FAILED", row.State)
+	}
+	if row.Attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", row.Attempts)
+	}
+
+	// A second sweep must not expire or persist the same call twice.
+	if again := c.ExpireStale(time.Now().UTC().Add(time.Hour)); len(again) != 0 {
+		t.Fatalf("second ExpireStale expired %d calls, want 0", len(again))
+	}
+	if releases != 1 {
+		t.Fatalf("release called %d times after a second sweep, want 1", releases)
+	}
+}
+
+// Cancel only forgets the registration: the dialer owns the channel semaphore
+// and frees the slot itself, so a cancel must never free (or count) a call.
+func TestCorrelatorCancelDoesNotRelease(t *testing.T) {
+	st, _, lead := newCorrelatorTestStore(t)
+	c := NewCorrelator(st, testLogger())
+
+	var releases int
+	c.SetRelease(func() { releases++ })
+
+	c.Register("action-cancel", lead)
+	if !c.Cancel("action-cancel") {
+		t.Fatal("Cancel returned false for a registered action")
+	}
+	if got := c.InFlight(); got != 0 {
+		t.Fatalf("InFlight = %d, want 0 after Cancel", got)
+	}
+	if releases != 0 {
+		t.Fatalf("release called %d times, want 0: the dialer frees the slot", releases)
+	}
+	if c.Cancel("action-cancel") {
+		t.Fatal("Cancel returned true for an unknown action")
+	}
+}
+
 func TestCPSLimiterSpacesCalls(t *testing.T) {
 	limiter, err := NewCPSLimiter(20) // one call every 50ms
 	if err != nil {

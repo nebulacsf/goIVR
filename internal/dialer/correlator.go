@@ -24,6 +24,10 @@ const (
 	VarMarkedOne = "MARCA_UNO"
 )
 
+// timeoutCause is stamped on the call log of a call the watchdog closed because
+// no final AMI event ever arrived for it.
+const timeoutCause = "goivr: call timeout, no final AMI event"
+
 // callState is the in-memory state of one in-flight Originate. It lives only
 // while the call is up: the durable truth is in SQLite.
 type callState struct {
@@ -122,11 +126,16 @@ func (c *Correlator) Register(actionID string, lead store.Lead) {
 	c.mu.Unlock()
 }
 
-// Cancel drops a registration whose Originate could not even be written (no
-// channel exists, so there is nothing to wait for). The slot is released here
-// because no event will ever arrive for it.
+// Cancel drops a registration whose Originate produced no channel (the write
+// failed or Asterisk refused the action), so there is nothing to wait for.
+//
+// The channel slot is NOT released here: the dialer owns the semaphore and
+// frees the slot itself on every path that aborts an Originate. Releasing from
+// both places would free a slot that another call already owns, and it used to
+// count calls as "completed" that were never marked.
 func (c *Correlator) Cancel(actionID string) bool {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	st, ok := c.byAction[actionID]
 	if ok {
 		delete(c.byAction, actionID)
@@ -134,12 +143,47 @@ func (c *Correlator) Cancel(actionID string) bool {
 			delete(c.byUnique, st.uniqueid)
 		}
 	}
-	release := c.release
-	c.mu.Unlock()
-	if ok && release != nil {
-		release()
-	}
 	return ok
+}
+
+// ExpiredCall identifies a call the watchdog closed because Asterisk never sent
+// its final event.
+type ExpiredCall struct {
+	LeadID   int64
+	Phone    string
+	Uniqueid string
+}
+
+// ExpireStale closes every call that has been waiting for a final event since
+// before cutoff, and returns the ones it actually closed.
+//
+// Asterisk does not always emit the closing event (lost event, filtered
+// subscription, correlator miss). Such a call would otherwise hold its channel
+// slot until the process exits, silently shrinking --max-channels. Expiring a
+// call always means an event was missed, so the caller logs each one.
+func (c *Correlator) ExpireStale(cutoff time.Time) []ExpiredCall {
+	c.mu.Lock()
+	stale := make([]*callState, 0, len(c.byAction))
+	for _, st := range c.byAction {
+		if st.startedAt.Before(cutoff) {
+			stale = append(stale, st)
+		}
+	}
+	c.mu.Unlock()
+
+	out := make([]ExpiredCall, 0, len(stale))
+	for _, st := range stale {
+		if !c.finish(st, store.StateFailed, "", timeoutCause) {
+			// Another path closed it in the meantime; not a miss.
+			continue
+		}
+		out = append(out, ExpiredCall{
+			LeadID:   st.leadID,
+			Phone:    st.phone,
+			Uniqueid: st.uniqueid,
+		})
+	}
+	return out
 }
 
 // InFlight returns how many calls are still awaiting a final state.
@@ -183,14 +227,18 @@ func (c *Correlator) Handle(ev *ami.Message) {
 // Asterisk sends variables inline (some versions do), otherwise the mapping is
 // completed by onVarSet.
 func (c *Correlator) onNewChannel(ev *ami.Message) {
-	log := c.log.With("event", "Newchannel", "uniqueid", ev.Get("Uniqueid"), "channel", ev.Get("Channel"))
+	c.log.Debug("ami: channel created",
+		"uniqueid", ev.Get("Uniqueid"),
+		"channel", ev.Get("Channel"),
+		"context", ev.Get("Context"),
+		"exten", ev.Get("Exten"))
 	for _, v := range ev.GetAll("Variable") {
 		key, val, ok := strings.Cut(v, "=")
 		if !ok {
 			continue
 		}
 		if strings.EqualFold(key, VarLeadID) {
-			log.Debug("ami: channel carries LEAD_ID", "lead_id", val)
+			c.log.Debug("ami: channel carries LEAD_ID", "lead_id", val)
 		}
 	}
 }
@@ -389,6 +437,15 @@ func (c *Correlator) onHangup(ev *ami.Message) {
 	st := c.byUnique[uniqueid]
 	c.mu.Unlock()
 	if st == nil {
+		// The channel was never bound to a lead, so this Hangup cannot close
+		// anything: the usual cause is a lost LEAD_ID VarSet (event filtered or
+		// dropped), and the call will only end via the watchdog. Log it loudly
+		// because from the outside it looks like a call that never finishes.
+		c.log.Warn("ami: Hangup for an unbound channel, no lead to update",
+			"uniqueid", uniqueid,
+			"channel", ev.Get("Channel"),
+			"cause", cause,
+			"cause_txt", causeTxt)
 		return
 	}
 
@@ -421,12 +478,13 @@ func (c *Correlator) onHangup(ev *ami.Message) {
 }
 
 // finish persists the terminal state exactly once, writes the call log and frees
-// the channel slot.
-func (c *Correlator) finish(st *callState, final store.LeadState, uniqueid, hangupCause string) {
+// the channel slot. It reports whether this caller was the one that closed the
+// call, so concurrent closers never persist twice.
+func (c *Correlator) finish(st *callState, final store.LeadState, uniqueid, hangupCause string) bool {
 	c.mu.Lock()
 	if st.finished {
 		c.mu.Unlock()
-		return
+		return false
 	}
 	st.finished = true
 	if uniqueid == "" {
@@ -465,6 +523,7 @@ func (c *Correlator) finish(st *callState, final store.LeadState, uniqueid, hang
 	if release != nil {
 		release()
 	}
+	return true
 }
 
 // FinishAll persists every still-open call as FAILED. Used on shutdown after the

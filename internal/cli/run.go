@@ -31,6 +31,7 @@ func newRunCmd(a *app) *cobra.Command {
 		webhookURL string
 		workers    int
 		drainTime  time.Duration
+		callTime   time.Duration
 
 		amiHost   string
 		amiPort   int
@@ -55,6 +56,17 @@ for the active channels, then drains the webhook queue and exits.
 
 Leads stuck in DIALING/RINGING/IN_CALL from a previous crash are reverted to
 PENDING at startup, because no AMI channel outlives the process that created it.
+
+--call-timeout closes any call that has not reached a final state after that
+long, marking it FAILED. It is the safety net for a lost AMI event, a filtered
+event subscription or a failed correlation: without it such a call would keep
+its channel slot until the process exits.
+
+If Asterisk refuses the Originate itself (unknown trunk, absent context or
+extension, peer not registered) there is no channel and no event at all. goivr
+then reverts the lead to PENDING, frees the channel slot and stops the run with
+exit code 1, printing Asterisk's own message: it is a configuration error, so
+it must not burn the rest of the lead list.
 
 --number-prefix is applied while building the dial string
 (<trunk>/<prefix><phone>) and is NOT stored in the campaign: pass it on every
@@ -166,6 +178,7 @@ run that needs it. The number kept in SQLite is always the imported one.`,
 				MaxChannels:  maxChannels,
 				BatchSize:    batchSize,
 				DrainTimeout: drainTime,
+				CallTimeout:  callTime,
 				Originator:   originator,
 			}, st, client, a.log)
 			if err != nil {
@@ -219,6 +232,7 @@ run that needs it. The number kept in SQLite is always the imported one.`,
 	cmd.Flags().StringVar(&webhookURL, "webhook", "", "URL that receives a POST for every lead that presses 1")
 	cmd.Flags().IntVar(&workers, "webhook-workers", 4, "parallel webhook deliveries")
 	cmd.Flags().DurationVar(&drainTime, "drain-timeout", 60*time.Second, "how long to wait for active calls on shutdown")
+	cmd.Flags().DurationVar(&callTime, "call-timeout", 120*time.Second, "close a call as FAILED when no final AMI event arrives within this window")
 	cmd.Flags().IntVar(&batchSize, "batch-size", 0, "leads claimed from SQLite per query (default: 2x max-channels)")
 	cmd.Flags().StringVar(&originator, "originator", "", "caller id presented on the calls, e.g. 5551234567")
 	cmd.Flags().StringVar(&numberPrefix, "number-prefix", "",

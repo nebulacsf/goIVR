@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -21,56 +23,40 @@ import (
 func newRunCmd(a *app) *cobra.Command {
 	var (
 		campaignRef string
-
-		cps         float64
-		maxChannels int
-		trunk       string
-		contextName string
-		exten       string
-
-		webhookURL string
-		workers    int
-		drainTime  time.Duration
-		callTime   time.Duration
-
-		amiHost   string
-		amiPort   int
-		amiUser   string
-		amiSecret string
-
-		batchSize    int
-		originator   string
-		numberPrefix string
-		dryRun       bool
+		yes         bool
 	)
 	cmd := &cobra.Command{
 		Use:   "run",
-		Short: "Start dialing the pending leads of a campaign",
-		Long: `Dials every PENDING lead of a campaign through Asterisk AMI.
+		Short: "Dial the pending leads of a campaign with its stored configuration",
+		Long: `Dials every PENDING lead of a campaign through Asterisk AMI using only the
+configuration stored by ` + "`goivr setup`" + `: trunk, context, exten, CPS, channel cap,
+number prefix, caller id, webhook and AMI endpoint. ` + "`run`" + ` accepts no dialing
+flags, so what you review with ` + "`goivr setup --dry-run`" + ` is exactly what runs.
 
-Flags win over the parameters stored in the campaign row: trunk, context, exten
-and webhook URL are persisted the first time you pass them, so a later run can
-repeat them from the database. The run ends when no PENDING lead is left; Ctrl-C
-(SIGINT) or SIGTERM stops originating new calls and waits up to --drain-timeout
-for the active channels, then drains the webhook queue and exits.
+Before originating anything it prints the effective configuration, the campaign
+counters and the channel it would send for one real lead, then asks for
+confirmation: answer y (or yes) to start. With --yes the report is printed but
+the prompt is skipped, which is what a systemd unit or a cron job needs. When
+stdin is not interactive and --yes was not passed, the command fails instead of
+silently doing nothing.
+
+The run ends when no PENDING lead is left; Ctrl-C (SIGINT) or SIGTERM stops
+originating new calls and waits up to the configured drain-timeout for the
+active channels, then drains the webhook queue and exits.
 
 Leads stuck in DIALING/RINGING/IN_CALL from a previous crash are reverted to
 PENDING at startup, because no AMI channel outlives the process that created it.
 
---call-timeout closes any call that has not reached a final state after that
-long, marking it FAILED. It is the safety net for a lost AMI event, a filtered
-event subscription or a failed correlation: without it such a call would keep
-its channel slot until the process exits.
+The call-timeout closes any call that has not reached a final state after the
+configured window, marking it FAILED. It is the safety net for a lost AMI event,
+a filtered event subscription or a failed correlation: without it such a call
+would keep its channel slot until the process exits.
 
 If Asterisk refuses the Originate itself (unknown trunk, absent context or
 extension, peer not registered) there is no channel and no event at all. goivr
 then reverts the lead to PENDING, frees the channel slot and stops the run with
 exit code 1, printing Asterisk's own message: it is a configuration error, so
-it must not burn the rest of the lead list.
-
---number-prefix is applied while building the dial string
-(<trunk>/<prefix><phone>) and is NOT stored in the campaign: pass it on every
-run that needs it. The number kept in SQLite is always the imported one.`,
+it must not burn the rest of the lead list.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			st, err := a.requireStore()
@@ -81,59 +67,71 @@ run that needs it. The number kept in SQLite is always the imported one.`,
 				return fmt.Errorf("--campaign is required")
 			}
 
+			camp, err := st.ResolveCampaign(commandContext(cmd), campaignRef)
+			if err != nil {
+				return fmt.Errorf("%w\nconfigure the campaign first: goivr setup --campaign %s --trunk <trunk>", err, campaignRef)
+			}
+			if strings.TrimSpace(camp.Trunk) == "" {
+				return fmt.Errorf("campaign %q has no configuration yet: run `goivr setup --campaign %s --trunk <trunk> ...` before dialing",
+					camp.Name, camp.Name)
+			}
+			// The stored secret wins; the environment variable stays as a
+			// fallback so units that already export it keep working.
+			amiSecret := camp.AMI.Secret
+			if strings.TrimSpace(amiSecret) == "" {
+				amiSecret = os.Getenv("GOIVR_AMI_SECRET")
+			}
+			if strings.TrimSpace(amiSecret) == "" {
+				return fmt.Errorf("campaign %q has no AMI secret: run `goivr setup --campaign %s --ami-secret <secret>` (or export GOIVR_AMI_SECRET)",
+					camp.Name, camp.Name)
+			}
+
+			dialCfg := dialer.Config{
+				CampaignID:   camp.ID,
+				Trunk:        camp.Trunk,
+				NumberPrefix: camp.NumberPrefix,
+				Context:      camp.Context,
+				Exten:        camp.Exten,
+				CPS:          camp.CPS,
+				MaxChannels:  camp.MaxChannels,
+				BatchSize:    camp.BatchSize,
+				DrainTimeout: camp.DrainTimeout,
+				CallTimeout:  camp.CallTimeout,
+				Originator:   camp.Originator,
+			}
+			amiCfg := ami.Config{
+				Host:     camp.AMI.Host,
+				Port:     camp.AMI.Port,
+				Username: camp.AMI.User,
+				Secret:   amiSecret,
+			}
+			hookCfg := webhook.Config{DefaultURL: camp.WebhookURL, Workers: camp.HookWorkers}
+
+			out := cmd.OutOrStdout()
+			stats, statErr := st.CampaignStats(commandContext(cmd), camp.ID)
+			printRunSummary(out, camp, stats, statErr, dialCfg, amiCfg.Addr(), maskSecret(amiSecret))
+			// Show the dial string of one real lead: it is the fastest way to
+			// confirm the trunk, the number prefix and the stored number line
+			// up before spending a real call.
+			fmt.Fprintf(out, "\nchannel sample: %s\n", reportDialString(st, camp.ID, dialCfg))
+
+			if !yes {
+				ok, err := confirmRun(cmd.InOrStdin(), out)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					fmt.Fprintln(out, "aborted: nothing dialed")
+					return nil
+				}
+			}
+
 			// The CLI manages its own lifecycle here: the signal context is
 			// what drives the graceful shutdown, so the root context (which is
 			// cancelled by cobra on nothing) is not used for the run itself.
 			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
 
-			camp, err := st.ResolveCampaign(ctx, campaignRef)
-			if err != nil {
-				return err
-			}
-			// Stored parameters act as defaults; explicit flags override them.
-			trunk = firstNonEmpty(trunk, camp.Trunk)
-			// The prefix ends up inside the dial string, so normalise it once
-			// here: the dry-run report then matches the real Originate.
-			numberPrefix = strings.TrimSpace(numberPrefix)
-			contextName = firstNonEmpty(contextName, camp.Context, "ivr-marca1")
-			exten = firstNonEmpty(exten, camp.Exten, "s")
-			webhookURL = firstNonEmpty(webhookURL, camp.WebhookURL)
-
-			if trunk == "" {
-				return fmt.Errorf("--trunk is required (e.g. PJSIP/troncal_salida)")
-			}
-			// The dry run only inspects the effective configuration, so it is
-			// allowed without credentials.
-			if dryRun {
-				// Show the dial string of one real lead: it is the fastest way
-				// to confirm the trunk, the number prefix and the stored number
-				// line up before spending a real call.
-				sample := dryRunDialString(st, camp.ID, dialer.Config{Trunk: trunk, NumberPrefix: numberPrefix})
-				fmt.Fprintf(cmd.OutOrStdout(),
-					"dry run: campaign=%s trunk=%s number-prefix=%q originator=%q context=%s exten=%s cps=%.2f max-channels=%d webhook=%q ami=%s@%s:%d\n",
-					camp.Name, trunk, numberPrefix, originator, contextName, exten, cps, maxChannels, webhookURL, amiUser, amiHost, amiPort)
-				fmt.Fprintf(cmd.OutOrStdout(), "dry run: channel sample %s\n", sample)
-				return nil
-			}
-			if amiUser == "" {
-				return fmt.Errorf("--ami-user is required")
-			}
-			if amiSecret == "" {
-				return fmt.Errorf("--ami-secret is required (or set GOIVR_AMI_SECRET)")
-			}
-			// Without an explicit caller id Asterisk presents whatever the peer
-			// default is, which is often "Anonymous"; many carriers challenge
-			// that INVITE with 401/407 and the call never leaves the PBX. It is
-			// only a warning: some peers set callerid= and never need the flag.
-			if originator == "" {
-				a.log.Warn("no --originator: calls are presented with Asterisk's default caller id (often Anonymous) and carriers may reject the INVITE with 401/407",
-					"hint", `pass --originator <number> or '--originator "Name" <number>'`)
-			}
-
-			if err := st.SaveCampaignParams(ctx, camp.ID, trunk, contextName, exten, webhookURL); err != nil {
-				a.log.Warn("could not persist campaign parameters", "err", err)
-			}
 			reverted, err := st.RevertTransientStates(ctx, camp.ID)
 			if err != nil {
 				return err
@@ -148,19 +146,14 @@ run that needs it. The number kept in SQLite is always the imported one.`,
 			// Webhook dispatcher: independent context so it keeps delivering
 			// while the dialer drains, and is stopped explicitly at the end.
 			hookCtx, stopHooks := context.WithCancel(context.Background())
-			dispatcher, err := webhook.New(st, webhook.Config{DefaultURL: webhookURL, Workers: workers}, a.log)
+			dispatcher, err := webhook.New(st, hookCfg, a.log)
 			if err != nil {
 				stopHooks()
 				return err
 			}
 			dispatcher.Start(hookCtx)
 
-			client := ami.New(ami.Config{
-				Host:     amiHost,
-				Port:     amiPort,
-				Username: amiUser,
-				Secret:   amiSecret,
-			}, a.log)
+			client := ami.New(amiCfg, a.log)
 
 			connCtx, stopConn := context.WithCancel(context.Background())
 			connErr := make(chan error, 1)
@@ -176,30 +169,17 @@ run that needs it. The number kept in SQLite is always the imported one.`,
 				return fmt.Errorf("could not reach AMI at %s: %w", client.Addr(), err)
 			}
 
-			d, err := dialer.New(dialer.Config{
-				CampaignID:   camp.ID,
-				Trunk:        trunk,
-				NumberPrefix: numberPrefix,
-				Context:      contextName,
-				Exten:        exten,
-				CPS:          cps,
-				MaxChannels:  maxChannels,
-				BatchSize:    batchSize,
-				DrainTimeout: drainTime,
-				CallTimeout:  callTime,
-				Originator:   originator,
-			}, st, client, a.log)
+			d, err := dialer.New(dialCfg, st, client, a.log)
 			if err != nil {
 				stopConn()
 				stopHooks()
 				dispatcher.Wait()
 				return err
 			}
-			d.SetWebhookURL(webhookURL)
+			d.SetWebhookURL(camp.WebhookURL)
 
-			fmt.Fprintf(cmd.OutOrStdout(),
-				"dialing campaign %s (id %d) via %s at %.2f cps, max %d channels\n",
-				camp.Name, camp.ID, client.Addr(), cps, maxChannels)
+			fmt.Fprintf(out, "dialing campaign %s (id %d) via %s at %.2f cps, max %d channels\n",
+				camp.Name, camp.ID, client.Addr(), dialCfg.CPS, dialCfg.MaxChannels)
 
 			runErr := d.Run(ctx)
 
@@ -217,12 +197,11 @@ run that needs it. The number kept in SQLite is always the imported one.`,
 			dispatcher.Wait()
 			dispatcher.Drain(30 * time.Second)
 
-			stats, statErr := st.CampaignStats(context.Background(), camp.ID)
+			final, statErr := st.CampaignStats(context.Background(), camp.ID)
 			if statErr == nil {
-				fmt.Fprintf(cmd.OutOrStdout(),
-					"finished: total=%d pending=%d in_progress=%d pressed1=%d no_answer=%d busy=%d failed=%d\n",
-					stats.Total, stats.Pending, stats.InProgress, stats.Interested,
-					stats.NoAnswer, stats.Busy, stats.Failed)
+				fmt.Fprintf(out, "finished: total=%d pending=%d in_progress=%d pressed1=%d no_answer=%d busy=%d failed=%d\n",
+					final.Total, final.Pending, final.InProgress, final.Interested,
+					final.NoAnswer, final.Busy, final.Failed)
 			}
 			if runErr != nil {
 				return runErr
@@ -232,33 +211,52 @@ run that needs it. The number kept in SQLite is always the imported one.`,
 	}
 
 	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (required)")
-	cmd.Flags().Float64Var(&cps, "cps", 1, "maximum calls per second (0 disables the limit)")
-	cmd.Flags().IntVar(&maxChannels, "max-channels", 10, "maximum simultaneous channels")
-	cmd.Flags().StringVar(&trunk, "trunk", "", "outbound trunk, e.g. PJSIP/troncal_salida")
-	cmd.Flags().StringVar(&contextName, "context", "", "dialplan context (default: campaign value or ivr-marca1)")
-	cmd.Flags().StringVar(&exten, "exten", "", "dialplan extension (default: campaign value or s)")
-	cmd.Flags().StringVar(&webhookURL, "webhook", "", "URL that receives a POST for every lead that presses 1")
-	cmd.Flags().IntVar(&workers, "webhook-workers", 4, "parallel webhook deliveries")
-	cmd.Flags().DurationVar(&drainTime, "drain-timeout", 60*time.Second, "how long to wait for active calls on shutdown")
-	cmd.Flags().DurationVar(&callTime, "call-timeout", 120*time.Second, "close a call as FAILED when no final AMI event arrives within this window")
-	cmd.Flags().IntVar(&batchSize, "batch-size", 0, "leads claimed from SQLite per query (default: 2x max-channels)")
-	cmd.Flags().StringVar(&originator, "originator", "", "caller id presented on the calls, e.g. 5551234567")
-	cmd.Flags().StringVar(&numberPrefix, "number-prefix", "",
-		`literal prepended to each phone when building the dial string, e.g. "69" for Vicidial's SIP/Concentratrunk3/69... route (not persisted)`)
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the effective configuration and exit")
-	cmd.Flags().StringVar(&amiHost, "ami-host", "127.0.0.1", "Asterisk manager host")
-	cmd.Flags().IntVar(&amiPort, "ami-port", 5038, "Asterisk manager port")
-	cmd.Flags().StringVar(&amiUser, "ami-user", "goivr", "Asterisk manager user")
-	cmd.Flags().StringVar(&amiSecret, "ami-secret", os.Getenv("GOIVR_AMI_SECRET"),
-		"Asterisk manager secret (defaults to $GOIVR_AMI_SECRET)")
+	cmd.Flags().BoolVar(&yes, "yes", false, "start without asking for confirmation (for systemd and cron)")
 
 	return cmd
 }
 
-// dryRunDialString renders the channel goivr would send for the first lead of
-// the campaign, so --dry-run proves that trunk, number prefix and stored number
-// line up before a real call is spent.
-func dryRunDialString(st *store.Store, campaignID int64, cfg dialer.Config) string {
+// printRunSummary renders the stored configuration plus the campaign counters.
+// It is the review step that replaces the old --dry-run flag.
+func printRunSummary(out io.Writer, c *store.Campaign, stats store.Stats, statErr error, cfg dialer.Config, amiAddr, secretState string) {
+	printCampaignConfig(out, c, "stored by setup")
+	fmt.Fprintf(out, "  ami address:     %s\n", amiAddr)
+	fmt.Fprintf(out, "  ami secret:      %s\n", secretState)
+	if statErr != nil {
+		fmt.Fprintf(out, "  leads:           unavailable: %v\n", statErr)
+		return
+	}
+	fmt.Fprintf(out, "  leads:           total=%d pending=%d in_progress=%d pressed1=%d no_answer=%d busy=%d failed=%d\n",
+		stats.Total, stats.Pending, stats.InProgress, stats.Interested,
+		stats.NoAnswer, stats.Busy, stats.Failed)
+}
+
+// confirmRun asks for the start confirmation. It accepts y/yes in any
+// capitalisation, treats anything else as "no", and returns an error on EOF or
+// on a non-interactive stdin so a systemd unit without --yes fails loudly
+// instead of printing "aborted" and exiting 0.
+func confirmRun(in io.Reader, out io.Writer) (bool, error) {
+	fmt.Fprint(out, "start dialing? [y/N]: ")
+	scanner := bufio.NewScanner(in)
+	if !scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			return false, fmt.Errorf("could not read the confirmation: %w", err)
+		}
+		fmt.Fprintln(out)
+		return false, errors.New("no confirmation read from stdin: pass --yes to run without a prompt")
+	}
+	switch strings.ToLower(strings.TrimSpace(scanner.Text())) {
+	case "y", "yes":
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+// reportDialString renders the channel goivr would send for the first lead of
+// the campaign, so the review before dialing proves that trunk, number prefix
+// and stored number line up before a real call is spent.
+func reportDialString(st *store.Store, campaignID int64, cfg dialer.Config) string {
 	rows, err := st.ExportRows(context.Background(), campaignID, false)
 	if err != nil {
 		return "<unavailable: " + err.Error() + ">"
@@ -267,13 +265,4 @@ func dryRunDialString(st *store.Store, campaignID int64, cfg dialer.Config) stri
 		return "no leads imported yet, would be " + cfg.Channel("<phone>")
 	}
 	return rows[0].Phone + " -> " + cfg.Channel(rows[0].Phone)
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }

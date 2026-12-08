@@ -118,14 +118,17 @@ imposibles de entregar.
 
 ## Secretos
 
-- Prefiere `GOIVR_AMI_SECRET` (variable de entorno o `EnvironmentFile` de systemd)
-  antes que `--ami-secret`: el flag queda en el historial del shell y en
-  `ps`/`/proc/<pid>/cmdline`.
-- Con `EnvironmentFile=/etc/goivr.env` y `chmod 600`, el secreto no aparece en el
-  fichero de unidad. Ver [instalacion.md](instalacion.md#despliegue-con-systemd).
-- Rotación: cambia el `secret` en `manager.conf` y en la unidad, `manager reload`,
-  reinicia el servicio. El `run` reconecta y re-hace `Login` con el secreto nuevo;
-  no hace falta reiniciar Asterisk.
+- El secreto AMI vive en la fila de la campaña (`goivr setup --ami-secret`). Escribe
+  `--ami-secret` con el prompt del shell o con `read -s`, porque el flag queda en
+  el historial y en `ps`/`/proc/<pid>/cmdline` mientras corre.
+- La base guarda el secreto en texto plano: mantén `/var/lib/goivr/goivr.db` en
+  `0600` y propietario `goivr`. El comando solo imprime `set`/`unset`, nunca el
+  valor. `GOIVR_AMI_SECRET` sigue valiendo como respaldo cuando la columna está
+  vacía (útil con `EnvironmentFile=/etc/goivr.env` y `chmod 600`).
+- Rotación: cambia el `secret` en `manager.conf`, `manager reload` y
+  `goivr setup --campaign <x> --ami-secret '<nuevo>'`; reinicia el servicio. El
+  `run` reconecta y re-hace `Login` con el secreto nuevo; no hace falta reiniciar
+  Asterisk.
 - El socket AMI viaja en texto plano: si `goivr` no corre en el mismo host, usa un
   túnel. Ver [configuracion.md](configuracion.md#managerconf--el-usuario-ami).
 
@@ -139,8 +142,9 @@ Hay dos formas de usar `goivr` sobre un Asterisk que ya opera Vicidial:
 contestada a su propio contexto de IVR:
 
 ```bash
-goivr run --campaign promo --trunk SIP/Concentratrunk3 --number-prefix 69 \
+goivr setup --campaign promo --trunk SIP/Concentratrunk3 --number-prefix 69 \
   --context ivr-marca1 --exten s --cps 1 --max-channels 5
+goivr run --campaign promo --yes
 ```
 
 Consecuencias que hay que tener presentes:

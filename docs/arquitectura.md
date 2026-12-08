@@ -55,7 +55,11 @@ CSV ──import──▶ SQLite(leads) ──run──▶ Dialer ──Originat
 
 1. **`import`** normaliza y deduplica los teléfonos (`UNIQUE(campaign_id, phone)`)
    y los inserta como `PENDING`.
-2. **`run`** revierte a `PENDING` lo que quedó en `DIALING`/`RINGING`/`IN_CALL`
+2. **`setup`** escribe la configuración completa de la campaña en la fila de
+   `campaigns` (incluido el secreto AMI) y no origina nada: la campaña queda
+   preparada sin gastar una llamada.
+3. **`run`** solo lee esa fila, imprime el resumen y espera confirmación (`--yes`
+   la salta), revierte a `PENDING` lo que quedó en `DIALING`/`RINGING`/`IN_CALL`
    (ningún canal AMI sobrevive al proceso que lo creó) y va reclamando lotes.
 3. Cada lead pasa por el **semáforo de canales** (`--max-channels`) y por el
    **limitador de CPS** antes de enviar el `Originate`.
@@ -186,7 +190,11 @@ es la garantía de que reiniciar no duplica llamadas.
 ## Esquema SQLite
 
 ```sql
-campaigns(id, name UNIQUE, trunk, context, exten, webhook_url, created_at)
+campaigns(id, name UNIQUE, trunk, context, exten, webhook_url,
+          cps, max_channels, number_prefix, originator, batch_size,
+          drain_timeout_s, call_timeout_s, webhook_workers,
+          ami_host, ami_port, ami_user, ami_secret,
+          configured_at, created_at)
 leads(id, campaign_id → campaigns, phone, name, state, attempts,
       last_uniqueid, interested_at, updated_at, UNIQUE(campaign_id, phone))
 call_logs(id, campaign_id, lead_id, action_id, uniqueid, outcome,

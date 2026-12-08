@@ -22,6 +22,9 @@ type CampaignSummary struct {
 	Calls        int
 	HooksPending int
 	HooksDead    int
+	// Configured is true once `goivr setup` has written a trunk, i.e. the
+	// campaign is runnable. A campaign created by `import --create` is false.
+	Configured bool
 }
 
 // LeadRow is a lead joined with the name of its campaign, so a report can show
@@ -107,6 +110,7 @@ type ResetResult struct {
 func (s *Store) ListCampaigns(ctx context.Context) ([]CampaignSummary, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT c.id, c.name, c.trunk, c.context, c.exten, c.webhook_url, c.created_at,
+		        c.trunk <> '',
 		        COUNT(l.id),
 		        COALESCE(SUM(l.state = ?), 0),
 		        COALESCE(SUM(l.state IN (?, ?, ?)), 0),
@@ -139,6 +143,7 @@ func (s *Store) ListCampaigns(ctx context.Context) ([]CampaignSummary, error) {
 			ts string
 		)
 		if err := rows.Scan(&c.ID, &c.Name, &c.Trunk, &c.Context, &c.Exten, &c.WebhookURL, &ts,
+			&c.Configured,
 			&c.Total, &c.Pending, &c.InProgress, &c.Interested, &c.AnsweredNoDtm,
 			&c.NoAnswer, &c.Busy, &c.Failed, &c.Calls, &c.HooksPending, &c.HooksDead); err != nil {
 			return nil, err

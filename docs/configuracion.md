@@ -71,10 +71,11 @@ en el host. La equivalencia con los flags de `goivr` es directa:
 | **Dialplan Entry** (`Dial(SIP/BAJOCOSTO/52${EXTEN:…})`) | `extensions.conf` | `--trunk SIP/BAJOCOSTO` + `--number-prefix 52` |
 | **Caller ID** de la campaña / el que sella el AGI | canal Asterisk, antes del `Dial()` | `--originator` |
 
-El dial string que se envía es `<--trunk>/<--number-prefix><teléfono>`, así que un
+El dial string que se envía es `<trunk>/<number-prefix><teléfono>`, así que un
 `Dial(SIP/BAJOCOSTO/52XXXXXXXXXX)` de Vicidial se replica con
-`--trunk SIP/BAJOCOSTO --number-prefix 52` y los números guardados **sin** el
-prefijo. Verifica el armado con `run --dry-run`.
+`goivr setup --campaign promo --trunk SIP/BAJOCOSTO --number-prefix 52` y los
+números guardados **sin** el prefijo. Verifica el armado con `setup --dry-run` o
+en el resumen que `run` imprime antes de pedir confirmación.
 
 ### Autenticación: por IP o por credenciales
 
@@ -221,16 +222,17 @@ quita 3 dígitos y antepone `69` → `695551234567`.
 el del CSV; el prefijo se añade solo al construir el canal:
 
 ```bash
-goivr run --campaign promo --trunk SIP/Concentratrunk3 --number-prefix 69 \
+goivr setup --campaign promo --trunk SIP/Concentratrunk3 --number-prefix 69 \
   --cps 1 --max-channels 1
+goivr run --campaign promo
 # Channel: SIP/Concentratrunk3/695551234567   (lead 5551234567)
 ```
 
 Verifícalo sin gastar llamadas:
 
 ```bash
-goivr run --campaign promo --trunk SIP/Concentratrunk3 --number-prefix 69 --dry-run
-# dry run: channel sample 5551234567 -> SIP/Concentratrunk3/695551234567
+goivr setup --campaign promo --trunk SIP/Concentratrunk3 --number-prefix 69 --dry-run
+# channel sample: 5551234567 -> SIP/Concentratrunk3/695551234567   (lo imprime `run` antes de confirmar)
 ```
 
 Qué implica el modo directo:

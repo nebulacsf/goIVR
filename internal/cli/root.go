@@ -47,10 +47,15 @@ strict CPS limit and a hard cap on simultaneous channels, detects when the
 callee presses 1, persists every lead state in SQLite and delivers an
 asynchronous webhook for each interested lead.
 
+Configuration and execution are separate: setup stores the whole campaign in
+SQLite and run only reads that row.
+
 Typical flow:
   goivr init
   goivr import --campaign promo --file leads.csv --create
-  goivr run --campaign promo --trunk PJSIP/troncal --cps 5 --max-channels 10
+  goivr setup --campaign promo --trunk PJSIP/troncal --cps 5 --max-channels 10
+  goivr run --campaign promo            # prints the config and asks for y
+  goivr run --campaign promo --yes      # no prompt (systemd, cron)
   goivr status --campaign promo
   goivr export --campaign promo --only-interested --out interested.csv
 
@@ -85,6 +90,7 @@ Inspect and re-run:
 	root.AddCommand(
 		newInitCmd(a),
 		newImportCmd(a),
+		newSetupCmd(a),
 		newRunCmd(a),
 		newStatusCmd(a),
 		newCampaignsCmd(a),

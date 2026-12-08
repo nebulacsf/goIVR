@@ -82,11 +82,7 @@ Environment=GOIVR_AMI_SECRET=<secreto>
 ExecStart=/usr/local/bin/goivr \
     --db /var/lib/goivr/goivr.db \
     --log-format json \
-    run --campaign promo-enero \
-    --trunk SIP/Concentratrunk3 \
-    --number-prefix 69 \
-    --cps 5 --max-channels 20 \
-    --webhook https://n8n.example.com/webhook/leads
+    run --campaign promo-enero --yes
 
 # SIGTERM dispara el cierre limpio: deja de originar, drena canales activos
 # (--drain-timeout), entrega los webhooks pendientes y cierra la BD.
@@ -118,9 +114,12 @@ que cierren los canales vivos. `TimeoutStopSec` debe ser mayor que ese valor (el
 valor por defecto de `--drain-timeout` es `60s`, más 30 s de drenaje de webhooks,
 más margen).
 
-> **El secreto en la unidad.** `Environment=GOIVR_AMI_SECRET=...` queda legible
-> para cualquiera con acceso de lectura al fichero de unidad. Si eso no es
-> aceptable, usa `EnvironmentFile=/etc/goivr.env` con `chmod 600` y propietario
+> **El secreto en la unidad.** La unidad solo lleva `run --campaign ... --yes`:
+> toda la configuración, incluido el secreto AMI, vive en la base de datos desde
+> `goivr setup`. Mantén `/var/lib/goivr/goivr.db` en `0600` y con propietario
+> `goivr` porque contiene el secreto en texto plano. `Environment=GOIVR_AMI_SECRET=...`
+> queda legible para quien pueda leer la unidad de sistema: si lo usas como
+> respaldo, prefiere `EnvironmentFile=/etc/goivr.env` con `chmod 600` y propietario
 > `root:root`; systemd lo lee como root y el proceso recibe la variable sin que el
 > secreto esté en la unidad.
 
@@ -133,7 +132,8 @@ más margen).
 | Ficheros WAL | `/var/lib/goivr/goivr.db-wal`, `-shm` | Los crea SQLite; no borrar con el proceso activo |
 
 `chmod 600 goivr.db` es obligatorio en la práctica: la base contiene teléfonos
-(normalmente datos personales) y los payloads de los webhooks.
+(normalmente datos personales) y los payloads de los webhooks, y desde la versión
+con `setup` también el secreto AMI en texto plano.
 
 **Un solo `run` por campaña.** El claim de leads es atómico y protege contra
 duplicados puntuales, pero dos procesos sobre la misma campaña duplican la
@@ -144,8 +144,12 @@ presión sobre el trunk sin ningún beneficio. Ver [operacion.md](operacion.md).
 ```bash
 sudo -u goivr goivr --db /var/lib/goivr/goivr.db init
 sudo -u goivr goivr --db /var/lib/goivr/goivr.db import --campaign promo-enero --file /tmp/leads.csv --create
-sudo -u goivr goivr --db /var/lib/goivr/goivr.db run --campaign promo-enero --trunk SIP/Concentratrunk3 --number-prefix 69 --cps 1 --max-channels 1 --dry-run
+sudo -u goivr goivr --db /var/lib/goivr/goivr.db setup --campaign promo-enero \
+  --trunk SIP/Concentratrunk3 --number-prefix 69 --cps 1 --max-channels 1 \
+  --webhook https://n8n.example.com/webhook/leads --ami-secret '...' --dry-run
 ```
 
-El `--dry-run` imprime la configuración efectiva y el canal que se enviaría para
-el primer lead: hazlo siempre antes de la primera llamada real.
+El `--dry-run` imprime la configuración que se guardaría: quítalo para
+persistirla y luego lanza `goivr run --campaign promo-enero --yes`. El resumen de
+`run` incluye el canal que se enviaría para el primer lead, así que la
+comprobación previa sigue disponible sin gastar una llamada.

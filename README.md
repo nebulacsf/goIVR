@@ -31,13 +31,20 @@ go build -o goivr ./cmd/goivr                  # 0. Compilar (Go 1.22+)
 
 goivr init                                     # 1. Crear la base de datos
 goivr import --campaign promo --file leads.csv --create   # 2. Cargar el CSV
-goivr run --campaign promo --trunk PJSIP/troncal_salida \
-  --cps 5 --max-channels 20 --webhook https://n8n.example.com/webhook/leads
-                                               # 3. Marcar (Ctrl-C para parar)
-goivr status --campaign promo                  # 4. Progreso
+goivr setup --campaign promo \                 # 3. Configurar (no marca nada)
+  --trunk PJSIP/troncal_salida --cps 5 --max-channels 20 \
+  --webhook https://n8n.example.com/webhook/leads \
+  --ami-secret '...'
+goivr run --campaign promo                      # 4. Marcar (pide confirmación `y`)
+goivr status --campaign promo                   # 5. Progreso
 goivr export --campaign promo --only-interested --out interesados.csv
-                                               # 5. Leads que pulsaron 1
+                                               # 6. Leads que pulsaron 1
 ```
+
+Configurar y ejecutar son dos fases distintas: `setup` escribe **toda** la
+configuración en SQLite y no origina ninguna llamada, y `run` solo lee esa fila,
+te enseña lo que va a hacer y arranca cuando escribes `y` (o directamente con
+`--yes`, pensado para `systemd`/`cron`).
 
 Inspección y reinicio de campañas:
 
@@ -48,12 +55,14 @@ goivr lookup --phone 600111222                 # ficha, llamadas y webhooks de u
 goivr reset --campaign promo --dry-run         # volver a PENDING; INTERESTED_1 se conserva
 ```
 
-Antes de la primera llamada real, valida la configuración sin gastar minutos:
+Antes de la primera llamada real, revisa lo que se guardaría sin gastar minutos:
 
 ```bash
-export GOIVR_AMI_SECRET='...'
-goivr run --campaign promo --trunk PJSIP/troncal_salida --dry-run
+goivr setup --campaign promo --trunk PJSIP/troncal_salida --dry-run
 ```
+
+`run` sin `--yes` imprime la misma configuración, los contadores de la campaña y
+el canal de ejemplo antes de pedir la confirmación.
 
 ## Requisitos
 

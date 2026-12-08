@@ -22,7 +22,7 @@ var schemaSQL string
 
 // schemaVersion is tracked in PRAGMA user_version so future releases can run
 // incremental migrations without guessing what the file already contains.
-const schemaVersion = 1
+const schemaVersion = 2
 
 // ErrNotFound is returned when a campaign or lead lookup fails.
 var ErrNotFound = errors.New("store: not found")
@@ -38,17 +38,36 @@ type Store struct {
 	path string
 }
 
-// Campaign holds the persisted defaults for a dialing campaign. `run` uses
-// them as flag defaults so a campaign can be repeated without retyping the
-// trunk or the webhook URL.
+// Campaign holds the whole configuration of a dialing campaign: `setup` writes
+// it and `run` only reads it, so a campaign can be prepared without dialing.
 type Campaign struct {
-	ID         int64
-	Name       string
-	Trunk      string
-	Context    string
-	Exten      string
-	WebhookURL string
-	CreatedAt  time.Time
+	ID           int64
+	Name         string
+	Trunk        string
+	Context      string
+	Exten        string
+	WebhookURL   string
+	CPS          float64
+	MaxChannels  int
+	NumberPrefix string
+	Originator   string
+	BatchSize    int
+	DrainTimeout time.Duration
+	CallTimeout  time.Duration
+	HookWorkers  int
+	AMI          AMIConfig
+	ConfiguredAt *time.Time
+	CreatedAt    time.Time
+}
+
+// AMIConfig is the Asterisk manager endpoint stored with the campaign. Secret
+// is kept in plain text inside the SQLite file: goivr is a single-host tool and
+// the file must be 0600, which the docs state explicitly.
+type AMIConfig struct {
+	Host   string
+	Port   int
+	User   string
+	Secret string
 }
 
 // Lead is one phone number inside a campaign.
@@ -176,9 +195,79 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("store: apply schema: %w\nstatement: %s", err, stmt)
 		}
 	}
+	// CREATE TABLE IF NOT EXISTS is a no-op on a v1 file, so the columns added
+	// in v2 have to be appended explicitly. The step is idempotent: it only
+	// issues the ALTERs for columns that are actually missing.
+	if err := s.ensureCampaignColumns(ctx); err != nil {
+		return err
+	}
 	if version < schemaVersion {
 		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
 			return fmt.Errorf("store: set user_version: %w", err)
+		}
+	}
+	return nil
+}
+
+// campaignColumn is one column added after schema v1. The default is the SQL
+// literal used by ALTER TABLE, so an upgraded database behaves exactly like a
+// freshly created one until `goivr setup` fills the real values in.
+type campaignColumn struct {
+	name string
+	ddl  string
+}
+
+// campaignV2Columns are the columns schemaVersion 2 adds to `campaigns`. Keep
+// them in sync with the DDL in schema.sql.
+var campaignV2Columns = []campaignColumn{
+	{"cps", "REAL NOT NULL DEFAULT 1"},
+	{"max_channels", "INTEGER NOT NULL DEFAULT 10"},
+	{"number_prefix", "TEXT NOT NULL DEFAULT ''"},
+	{"originator", "TEXT NOT NULL DEFAULT ''"},
+	{"batch_size", "INTEGER NOT NULL DEFAULT 0"},
+	{"drain_timeout_s", "INTEGER NOT NULL DEFAULT 60"},
+	{"call_timeout_s", "INTEGER NOT NULL DEFAULT 120"},
+	{"webhook_workers", "INTEGER NOT NULL DEFAULT 4"},
+	{"ami_host", "TEXT NOT NULL DEFAULT '127.0.0.1'"},
+	{"ami_port", "INTEGER NOT NULL DEFAULT 5038"},
+	{"ami_user", "TEXT NOT NULL DEFAULT 'goivr'"},
+	{"ami_secret", "TEXT NOT NULL DEFAULT ''"},
+	{"configured_at", "TEXT"},
+}
+
+// ensureCampaignColumns brings a pre-v2 `campaigns` table up to date without
+// touching the rows it already holds.
+func (s *Store) ensureCampaignColumns(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, "PRAGMA table_info(campaigns)")
+	if err != nil {
+		return fmt.Errorf("store: inspect campaigns columns: %w", err)
+	}
+	existing := make(map[string]struct{}, len(campaignV2Columns)+8)
+	for rows.Next() {
+		var (
+			cid        int
+			name, typ  string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultVal, &pk); err != nil {
+			rows.Close()
+			return fmt.Errorf("store: read campaigns columns: %w", err)
+		}
+		existing[name] = struct{}{}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store: read campaigns columns: %w", err)
+	}
+	for _, col := range campaignV2Columns {
+		if _, ok := existing[col.name]; ok {
+			continue
+		}
+		stmt := fmt.Sprintf("ALTER TABLE campaigns ADD COLUMN %s %s", col.name, col.ddl)
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("store: add campaigns.%s: %w", col.name, err)
 		}
 	}
 	return nil
@@ -254,31 +343,52 @@ func (s *Store) EnsureCampaign(ctx context.Context, name string) (*Campaign, err
 	return s.CampaignByName(ctx, name)
 }
 
+// campaignColumns is the column list every campaign SELECT and UPDATE shares,
+// so adding a field cannot silently leave one of them behind.
+const campaignColumns = `id, name, trunk, context, exten, webhook_url,
+	cps, max_channels, number_prefix, originator, batch_size,
+	drain_timeout_s, call_timeout_s, webhook_workers,
+	ami_host, ami_port, ami_user, ami_secret, configured_at, created_at`
+
 // CampaignByID loads a campaign by primary key.
 func (s *Store) CampaignByID(ctx context.Context, id int64) (*Campaign, error) {
-	return s.queryCampaign(ctx, `SELECT id, name, trunk, context, exten, webhook_url, created_at FROM campaigns WHERE id = ?`, id)
+	return s.queryCampaign(ctx, `SELECT `+campaignColumns+` FROM campaigns WHERE id = ?`, id)
 }
 
 // CampaignByName loads a campaign by its unique name.
 func (s *Store) CampaignByName(ctx context.Context, name string) (*Campaign, error) {
-	return s.queryCampaign(ctx, `SELECT id, name, trunk, context, exten, webhook_url, created_at FROM campaigns WHERE name = ?`, name)
+	return s.queryCampaign(ctx, `SELECT `+campaignColumns+` FROM campaigns WHERE name = ?`, name)
 }
 
 func (s *Store) queryCampaign(ctx context.Context, query string, arg any) (*Campaign, error) {
 	var (
-		c   Campaign
-		ts  string
-		err error
+		c            Campaign
+		drainSecs    int64
+		callSecs     int64
+		configuredAt sql.NullString
+		createdAt    string
+		err          error
 	)
 	row := s.db.QueryRowContext(ctx, query, arg)
-	err = row.Scan(&c.ID, &c.Name, &c.Trunk, &c.Context, &c.Exten, &c.WebhookURL, &ts)
+	err = row.Scan(&c.ID, &c.Name, &c.Trunk, &c.Context, &c.Exten, &c.WebhookURL,
+		&c.CPS, &c.MaxChannels, &c.NumberPrefix, &c.Originator, &c.BatchSize,
+		&drainSecs, &callSecs, &c.HookWorkers,
+		&c.AMI.Host, &c.AMI.Port, &c.AMI.User, &c.AMI.Secret, &configuredAt, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	c.CreatedAt, _ = time.Parse(timeLayout, ts)
+	// Durations live in SQLite as integer seconds and are rebuilt here.
+	c.DrainTimeout = time.Duration(drainSecs) * time.Second
+	c.CallTimeout = time.Duration(callSecs) * time.Second
+	if configuredAt.Valid && configuredAt.String != "" {
+		if ts, perr := time.Parse(timeLayout, configuredAt.String); perr == nil {
+			c.ConfiguredAt = &ts
+		}
+	}
+	c.CreatedAt, _ = time.Parse(timeLayout, createdAt)
 	return &c, nil
 }
 
@@ -305,16 +415,69 @@ func (s *Store) ResolveCampaign(ctx context.Context, ref string) (*Campaign, err
 	return c, err
 }
 
-// SaveCampaignParams persists the dialing parameters so the next `run` can
-// reuse them as flag defaults.
-func (s *Store) SaveCampaignParams(ctx context.Context, id int64, trunk, contextName, exten, webhookURL string) error {
+// SaveCampaignConfig writes the whole configuration of an existing campaign and
+// stamps configured_at, which is what makes the row runnable by `run`.
+func (s *Store) SaveCampaignConfig(ctx context.Context, c *Campaign) error {
+	if c == nil {
+		return errors.New("store: nil campaign")
+	}
+	if c.ID <= 0 {
+		return errors.New("store: campaign id is required")
+	}
+	now := nowStr()
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE campaigns SET trunk = ?, context = ?, exten = ?, webhook_url = ? WHERE id = ?`,
-		trunk, contextName, exten, webhookURL, id)
+		`UPDATE campaigns SET trunk = ?, context = ?, exten = ?, webhook_url = ?,
+		        cps = ?, max_channels = ?, number_prefix = ?, originator = ?, batch_size = ?,
+		        drain_timeout_s = ?, call_timeout_s = ?, webhook_workers = ?,
+		        ami_host = ?, ami_port = ?, ami_user = ?, ami_secret = ?, configured_at = ?
+		 WHERE id = ?`,
+		c.Trunk, c.Context, c.Exten, c.WebhookURL,
+		c.CPS, c.MaxChannels, c.NumberPrefix, c.Originator, c.BatchSize,
+		int64(c.DrainTimeout/time.Second), int64(c.CallTimeout/time.Second), c.HookWorkers,
+		c.AMI.Host, c.AMI.Port, c.AMI.User, c.AMI.Secret, now,
+		c.ID)
 	if err != nil {
-		return fmt.Errorf("store: save campaign params: %w", err)
+		return fmt.Errorf("store: save campaign config: %w", err)
+	}
+	if ts, perr := time.Parse(timeLayout, now); perr == nil {
+		c.ConfiguredAt = &ts
 	}
 	return nil
+}
+
+// UpsertCampaignConfig is SaveCampaignConfig for a campaign that may not exist
+// yet: `goivr setup` creates the row and fills it in a single step.
+func (s *Store) UpsertCampaignConfig(ctx context.Context, c *Campaign) (*Campaign, error) {
+	if c == nil || strings.TrimSpace(c.Name) == "" {
+		return nil, errors.New("store: campaign name is required")
+	}
+	name := strings.TrimSpace(c.Name)
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO campaigns (name, created_at) VALUES (?, ?) ON CONFLICT (name) DO NOTHING`,
+		name, nowStr()); err != nil {
+		return nil, fmt.Errorf("store: upsert campaign %q: %w", name, err)
+	}
+	existing, err := s.CampaignByName(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	existing.Trunk = c.Trunk
+	existing.Context = c.Context
+	existing.Exten = c.Exten
+	existing.WebhookURL = c.WebhookURL
+	existing.CPS = c.CPS
+	existing.MaxChannels = c.MaxChannels
+	existing.NumberPrefix = c.NumberPrefix
+	existing.Originator = c.Originator
+	existing.BatchSize = c.BatchSize
+	existing.DrainTimeout = c.DrainTimeout
+	existing.CallTimeout = c.CallTimeout
+	existing.HookWorkers = c.HookWorkers
+	existing.AMI = c.AMI
+	if err := s.SaveCampaignConfig(ctx, existing); err != nil {
+		return nil, err
+	}
+	return s.CampaignByID(ctx, existing.ID)
 }
 
 // ---------------------------------------------------------------------------

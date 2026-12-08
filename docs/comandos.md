@@ -14,7 +14,8 @@ goivr [--db ruta] <comando> [flags]
 | --- | --- | --- |
 | `init` | Crea el fichero SQLite y aplica el esquema (idempotente) | `goivr init` |
 | `import` | Carga números desde un CSV en una campaña | `goivr import --campaign promo --file leads.csv --create` |
-| `run` | Marca los leads `PENDING` por AMI y entrega los webhooks | `goivr run --campaign promo --trunk PJSIP/troncal_salida --cps 5` |
+| `setup` | Guarda **toda** la configuración de la campaña sin marcar | `goivr setup --campaign promo --trunk PJSIP/troncal_salida --cps 5` |
+| `run` | Marca los leads `PENDING` con la configuración guardada y entrega los webhooks | `goivr run --campaign promo --yes` |
 | `status` | Progreso de **una** campaña (contadores por estado) | `goivr status --campaign promo` |
 | `campaigns` | Todas las campañas con leads, llamadas, marca 1 y webhooks | `goivr campaigns` |
 | `leads` | Leads de una campaña, filtrables por estado y teléfono | `goivr leads --campaign promo --state PENDING --limit 20` |
@@ -41,7 +42,7 @@ Los logs van a **stderr** y los datos a **stdout**, así que
 | Tipo | Comandos | Toca la base |
 | --- | --- | --- |
 | Lectura | `status`, `campaigns`, `leads`, `calls`, `lookup`, `export`, `version` | No (solo `SELECT`; `export` escribe un CSV en disco) |
-| Escritura | `init`, `import`, `run`, `reset`, `set-state` | Sí |
+| Escritura | `init`, `import`, `setup`, `run`, `reset`, `set-state` | Sí |
 
 Ninguno de los comandos de escritura **borra** filas: `call_logs` es la
 auditoría append-only y `webhook_queue` el outbox durable. Un `reset` cambia
@@ -182,7 +183,7 @@ goivr status --campaign promo-enero
 goivr reset --campaign promo-enero --dry-run
 goivr reset --campaign promo-enero
 goivr export --campaign promo-enero --only-interested --out interesados-antiguos.csv
-goivr run --campaign promo-enero --trunk PJSIP/troncal_salida --cps 5
+goivr run --campaign promo-enero --yes
 ```
 
 Los `INTERESTED_1` siguen en su estado y el siguiente `run` no los vuelve a
@@ -194,7 +195,8 @@ Devolver solo los `BUSY` a la cola:
 ```bash
 goivr leads --campaign promo-enero --state BUSY
 goivr reset --campaign promo-enero --state BUSY
-goivr run --campaign promo-enero --trunk PJSIP/troncal_salida --cps 2
+goivr setup --campaign promo-enero --cps 2      # si quieres bajar el ritmo
+goivr run --campaign promo-enero --yes
 ```
 
 Segunda oportunidad para un número concreto:
@@ -203,7 +205,7 @@ Segunda oportunidad para un número concreto:
 goivr lookup --phone 600111222
 goivr set-state --campaign promo-enero --phone 600111222 --state PENDING --dry-run
 goivr set-state --campaign promo-enero --phone 600111222 --state PENDING
-goivr run --campaign promo-enero --trunk PJSIP/troncal_salida --cps 1
+goivr run --campaign promo-enero --yes
 ```
 
 Auditar un número que se queja de no haber sido llamado:

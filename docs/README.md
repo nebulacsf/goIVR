@@ -6,7 +6,7 @@ aquí está el detalle.
 | Documento | Para quién | Qué contiene |
 | --- | --- | --- |
 | [instalacion.md](instalacion.md) | Quien despliega | Compilación, cross-compilación, `systemd`, permisos, ubicación de la base de datos |
-| [comandos.md](comandos.md) | Quien opera la CLI | Tabla maestra de los 12 comandos, lectura vs escritura y recetas |
+| [comandos.md](comandos.md) | Quien opera la CLI | Tabla maestra de los 13 comandos, lectura vs escritura y recetas |
 | [uso.md](uso.md) | Quien opera la CLI | Flags globales y de cada comando, formatos CSV de entrada y salida |
 | [configuracion.md](configuracion.md) | Quien administra Asterisk | `manager.conf`, `extensions.conf`, códecs, prefijo de ruta, payload del webhook |
 | [arquitectura.md](arquitectura.md) | Quien mantiene el código | Paquetes, correlador AMI, estados del lead, esquema SQLite, cola durable |

@@ -82,16 +82,20 @@ Reglas de parseo:
   *duplicates skipped*.
 
 El teléfono se guarda **tal cual se importó**. Cualquier prefijo de ruta se aplica
-solo al marcar (`--number-prefix` de `run`), nunca en la base: `export` devuelve
+solo al marcar (el `--number-prefix` guardado por `setup`), nunca en la base: `export` devuelve
 siempre el número original.
 
 ---
 
-## `run` — lanzar la campaña
+## `setup` — guardar la configuración de la campaña
+
+`setup` escribe **toda** la configuración en SQLite y no origina ninguna llamada:
+no abre AMI, no toca los leads. Crea la campaña si no existe (así puedes
+configurarla antes de importar el CSV) y la actualiza en el sitio si ya existe.
+Los flags que no pases conservan el valor guardado.
 
 ```bash
-export GOIVR_AMI_SECRET='...'          # evita el secreto en el historial de shell
-goivr run \
+goivr setup \
   --campaign promo-enero \
   --trunk PJSIP/troncal_salida \
   --context ivr-marca1 \
@@ -99,42 +103,84 @@ goivr run \
   --cps 5 \
   --max-channels 20 \
   --webhook https://n8n.example.com/webhook/leads \
-  --ami-host 10.0.0.10 --ami-port 5038 --ami-user goivr
+  --ami-host 10.0.0.10 --ami-port 5038 --ami-user goivr \
+  --ami-secret '...'
 ```
 
 | Flag | Default | Descripción |
 | --- | --- | --- |
-| `--campaign` | — | ID o nombre de campaña (obligatorio) |
-| `--trunk` | campaña | Trunk de salida: `<tecnología>/<peer>`, ej. `PJSIP/troncal_salida` o `SIP/Concentratrunk3` |
-| `--number-prefix` | vacío | Prefijo literal antepuesto al teléfono **solo al marcar** (no se persiste) |
-| `--context` | campaña / `ivr-marca1` | Contexto del dialplan donde entra la llamada contestada |
-| `--exten` | campaña / `s` | Extensión del dialplan |
+| `--campaign` | — | ID o nombre de campaña; se crea si no existe (obligatorio) |
+| `--trunk` | — | Trunk de salida: `<tecnología>/<peer>`, ej. `PJSIP/troncal_salida`. Obligatorio |
+| `--number-prefix` | vacío | Prefijo literal antepuesto al teléfono **solo al marcar**; nunca se escribe en el número guardado |
+| `--context` | `ivr-marca1` | Contexto del dialplan donde entra la llamada contestada |
+| `--exten` | `s` | Extensión del dialplan |
 | `--cps` | `1` | Llamadas por segundo máximas (`0` desactiva el límite) |
 | `--max-channels` | `10` | Canales simultáneos máximos |
-| `--webhook` | campaña | URL que recibe un POST por cada lead que pulse `1` |
+| `--webhook` | vacío | URL que recibe un POST por cada lead que pulse `1` |
 | `--webhook-workers` | `4` | Entregas HTTP en paralelo |
 | `--drain-timeout` | `60s` | Espera máxima a los canales activos al apagar |
 | `--call-timeout` | `120s` | Cierra como `FAILED` una llamada que no recibe evento final en este tiempo (watchdog) |
-| `--batch-size` | `2 × max-channels` | Leads reclamados de SQLite por consulta |
-| `--originator` | vacío | Caller ID presentado (header `CallerID` del `Originate`). Sin él el INVITE sale con el CallerID por defecto de Asterisk (a menudo anónimo) y muchos carriers lo desafían con 401/407: `run` avisa con un `WARN` |
+| `--batch-size` | `0` → `2 × max-channels` | Leads reclamados de SQLite por consulta |
+| `--originator` | vacío | Caller ID presentado (header `CallerID` del `Originate`). Sin él el INVITE sale con el CallerID por defecto de Asterisk (a menudo anónimo) y muchos carriers lo desafían con 401/407: `setup` avisa con un `WARN` |
 | `--ami-host` | `127.0.0.1` | Host del manager de Asterisk |
 | `--ami-port` | `5038` | Puerto del manager |
 | `--ami-user` | `goivr` | Usuario AMI |
-| `--ami-secret` | `$GOIVR_AMI_SECRET` | Secreto AMI |
-| `--dry-run` | `false` | Muestra la configuración efectiva y el canal del primer lead, y sale |
+| `--ami-secret` | `$GOIVR_AMI_SECRET` | Secreto AMI; se guarda en la base y **nunca se imprime** (`set`/`unset`) |
+| `--dry-run` | `false` | Imprime la configuración que se guardaría y no escribe nada |
 
 ### Precedencia de parámetros
 
-`trunk`, `context`, `exten` y `webhook` **se persisten** en la fila de la campaña.
-Los flags tienen precedencia sobre lo guardado, así que las siguientes
-ejecuciones pueden ser mínimas:
+Todo se persiste en la fila de la campaña: no hay parámetros "de ejecución" que
+haya que repetir. Un cambio puntual es un `setup` nuevo sobre la misma campaña:
 
 ```bash
-goivr run --campaign promo-enero --cps 8
+goivr setup --campaign promo-enero --cps 8
 ```
 
-`--number-prefix`, `--cps` y `--max-channels` **no** se persisten: son parámetros
-de ejecución y hay que pasarlos cada vez.
+> **El secreto en la base.** `ami_secret` se guarda en texto plano dentro del
+> fichero SQLite. Mantén el fichero en `0600` y limita quién lo puede leer; el
+> comando solo imprime `set` o `unset`, nunca el valor. Si la columna está vacía,
+> `run` cae a `$GOIVR_AMI_SECRET` para no romper unidades `systemd` ya
+> desplegadas.
+
+### Migración de bases antiguas
+
+Al abrir una base creada con la versión anterior (esquema v1), `init`, `run` y el
+resto de comandos ejecutan `ALTER TABLE campaigns ADD COLUMN ...` para las
+columnas que falten, sin tocar los leads, `call_logs` ni `webhook_queue`. Mientras
+no ejecutes `setup` sobre esas campañas heredadas, `run` las rechaza pidiendo la
+configuración.
+
+## `run` — lanzar la campaña
+
+`run` **solo** acepta `--campaign` y `--yes`: el resto de la configuración sale de
+la base. Antes de originar nada imprime la configuración guardada, los contadores
+de la campaña y el canal que enviaría para un lead real, y pide confirmación:
+
+```bash
+goivr run --campaign promo-enero
+#   trunk:           PJSIP/troncal_salida
+#   cps:             5.00
+#   max-channels:    20
+#   ...
+#   ami secret:      set
+#   channel sample: 600111222 -> PJSIP/troncal_salida/600111222
+# start dialing? [y/N]:
+```
+
+Escribe `y` (o `yes`, en cualquier capitalización) para arrancar; cualquier otra
+respuesta cancela sin marcar. Con `--yes` se salta el prompt, que es lo que
+necesita una unidad `systemd` o un `cron`. Si `stdin` no es interactivo y no
+pasaste `--yes`, el comando falla con un mensaje explícito en lugar de abortar en
+silencio.
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--campaign` | — | ID o nombre de campaña (obligatorio) |
+| `--yes` | `false` | No pedir confirmación (para `systemd`/`cron`) |
+
+`run` rechaza una campaña sin configurar (`trunk` vacío) o sin secreto AMI (ni en
+la base ni en `$GOIVR_AMI_SECRET`) con un mensaje que remite a `setup`.
 
 ### Cómo se construye el canal
 
@@ -150,16 +196,21 @@ Channel: <trunk>/<number-prefix><teléfono>
 El prefijo se normaliza (`" 69 "` → `"69"`). Ver el caso de Vicidial en
 [configuracion.md](configuracion.md#prefijo-de-ruta-troncales-que-lo-exigen).
 
-Comprueba la traducción sin gastar llamadas:
+Comprueba la traducción sin gastar llamadas. El resumen de `run` ya incluye el
+canal de ejemplo, así que basta con cancelar el prompt:
 
 ```bash
-goivr run --campaign promo-enero --trunk SIP/Concentratrunk3 --number-prefix 69 --dry-run
-# dry run: campaign=promo-enero trunk=SIP/Concentratrunk3 number-prefix="69" context=ivr-marca1 exten=s cps=1.00 max-channels=10 webhook="" ami=goivr@127.0.0.1:5038
-# dry run: channel sample 5551234567 -> SIP/Concentratrunk3/695551234567
+goivr setup --campaign promo-enero --trunk SIP/Concentratrunk3 --number-prefix 69 --dry-run
+goivr run --campaign promo-enero
+#   trunk:          SIP/Concentratrunk3
+#   number-prefix:  69
+#   ...
+# channel sample: 5551234567 -> SIP/Concentratrunk3/695551234567
+# start dialing? [y/N]: n
 ```
 
-`--dry-run` no necesita credenciales AMI ni conexión: es la comprobación previa
-recomendada antes de la primera llamada real.
+`setup --dry-run` no escribe nada y el resumen de `run` no abre AMI hasta que
+confirmas: es la comprobación previa recomendada antes de la primera llamada real.
 
 ### Comportamiento durante la ejecución
 

@@ -4,14 +4,32 @@
 -- lexicographic ordering equals chronological ordering and comparisons in
 -- WHERE clauses need no date parsing.
 
+-- One row per campaign holds the whole `setup` configuration: the dialing
+-- parameters, the webhook wiring and the AMI credentials. `run` only reads this
+-- row, so a campaign can be prepared without originating a single call.
+-- Durations are stored as integer seconds and rebuilt on read; configured_at is
+-- NULL until `goivr setup` writes the row for the first time.
 CREATE TABLE IF NOT EXISTS campaigns (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    name        TEXT    NOT NULL UNIQUE,
-    trunk       TEXT    NOT NULL DEFAULT '',
-    context     TEXT    NOT NULL DEFAULT 'ivr-marca1',
-    exten       TEXT    NOT NULL DEFAULT 's',
-    webhook_url TEXT    NOT NULL DEFAULT '',
-    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    name            TEXT    NOT NULL UNIQUE,
+    trunk           TEXT    NOT NULL DEFAULT '',
+    context         TEXT    NOT NULL DEFAULT 'ivr-marca1',
+    exten           TEXT    NOT NULL DEFAULT 's',
+    webhook_url     TEXT    NOT NULL DEFAULT '',
+    cps             REAL    NOT NULL DEFAULT 1,
+    max_channels    INTEGER NOT NULL DEFAULT 10,
+    number_prefix   TEXT    NOT NULL DEFAULT '',
+    originator      TEXT    NOT NULL DEFAULT '',
+    batch_size      INTEGER NOT NULL DEFAULT 0,
+    drain_timeout_s INTEGER NOT NULL DEFAULT 60,
+    call_timeout_s  INTEGER NOT NULL DEFAULT 120,
+    webhook_workers INTEGER NOT NULL DEFAULT 4,
+    ami_host        TEXT    NOT NULL DEFAULT '127.0.0.1',
+    ami_port        INTEGER NOT NULL DEFAULT 5038,
+    ami_user        TEXT    NOT NULL DEFAULT 'goivr',
+    ami_secret      TEXT    NOT NULL DEFAULT '',
+    configured_at   TEXT,
+    created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
 -- One row per phone number inside a campaign. UNIQUE(campaign_id, phone) is

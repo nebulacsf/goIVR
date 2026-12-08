@@ -12,7 +12,8 @@ printf 'phone,name\n+34 600 111 222,Ana\n+34 600 111 333,Bob\n600111444,Carol\nb
 ./goivr import --campaign promo --file leads.csv   # 0 insertados: dedupe
 ./goivr status --campaign promo
 ./goivr export --campaign promo --out /tmp/all.csv
-./goivr run --campaign promo --trunk PJSIP/troncal --cps 5 --dry-run
+./goivr setup --campaign promo --trunk PJSIP/troncal --cps 5
+./goivr campaigns                                  # CONFIGURED=yes
 ```
 
 Verifica la persistencia directamente, que es donde se ve si el esquema y los índices están bien:
@@ -70,8 +71,7 @@ HTTPServer(("127.0.0.1", 8080), H).serve_forever()'
 **3.3 Prueba end-to-end real** (trunk real + tu móvil)
 
 ```bash
-export GOIVR_AMI_SECRET='cambialo'
-./goivr run \
+./goivr setup \
   --campaign promo-test1 \
   --trunk SIP/Concentratrunk3 \
   --context ivr-marca1 \
@@ -80,7 +80,10 @@ export GOIVR_AMI_SECRET='cambialo'
   --max-channels 1 \
   --webhook http://127.0.0.1:8080/leads \
   --number-prefix 69 \
-  --ami-host 127.0.0.1 --ami-port 5038 --ami-user goivr
+  --ami-host 127.0.0.1 --ami-port 5038 --ami-user goivr \
+  --ami-secret 'cambialo'
+
+./goivr run --campaign promo-test1      # revisa el resumen y escribe y
 ```
 
 Contesta y pulsa `1`. En los logs debes ver `ami: logged in`, `originate accepted`, `lead pressed 1`, `webhook: delivered`; en el listener, el JSON `{"campaign_id":1,"lead_id":1,"phone":"+34600111222","state":"INTERESTED_1",...}`. Cierra con Ctrl-C y comprueba `./goivr status --campaign prueba`.

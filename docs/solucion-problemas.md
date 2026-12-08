@@ -12,7 +12,10 @@ detalle de configuración, ver [configuracion.md](configuracion.md); para el dis
 | `ami: login rejected: Authentication failed` | `secret` o usuario inexistente en `manager.conf` | `asterisk -rx "manager show user goivr"`; revisar que Vicidial no regeneró el fichero |
 | `ami: login rejected` con credenciales correctas | falta el permiso de lectura o el usuario está en otro `manager.conf` incluido | revisar los `#include` de `manager.conf`; `manager show user goivr` |
 | Leads `FAILED` en bloque | trunk mal escrito (`PJSIP/…` vs `SIP/…`) o peer caído | `asterisk -rx "pjsip show endpoints"` / `sip show peers`; `core show channels` |
-| `Originate` rechazado con `CHANUNAVAIL` | trunk sin registrar, o prefijo de ruta ausente | `sip show peer Concentratrunk3`; probar `--number-prefix`; comparar con `--dry-run` |
+| `Originate` rechazado con `CHANUNAVAIL` | trunk sin registrar, o prefijo de ruta ausente | `sip show peer Concentratrunk3`; corregir con `setup --number-prefix`; comparar con `setup --dry-run` |
+| `campaign "x" has no configuration yet` | la campaña se creó con `import --create` pero nunca se configuró | `goivr setup --campaign x --trunk ...` (ver `campaigns`, columna `CONFIGURED`) |
+| `no AMI secret` al lanzar `run` | ni la fila de la campaña ni `$GOIVR_AMI_SECRET` tienen secreto | `goivr setup --campaign x --ami-secret '...'` |
+| `no confirmation read from stdin` | `run` sin `--yes` en un `systemd`/`cron` sin terminal | añadir `--yes` a la unidad o al `cron` |
 | `Failed to authenticate on INVITE` + `circuit-busy`, leads `FAILED` en bloque | el carrier desafía el INVITE: From anónimo (falta `--originator`) o IP de origen no autorizada / sin credenciales digest en el peer | `sip set debug peer XXX`: si el From sale `anonymous@anonymous.invalid`, pasar `--originator`; si el carrier responde `401`/`407` con el From correcto, arreglar IP o `secret` en el peer (ver [configuracion.md](configuracion.md#la-troncal-del-carrier-sipconf--pjsipconf--iaxconf)) |
 | Todos los leads `FAILED` con causa `shutdown` | se cerró el proceso con canales vivos y venció `--drain-timeout` | subir `--drain-timeout` o `TimeoutStopSec` de systemd |
 | `originated=1` y `in_flight=1` congelado, `pending` intacto | Asterisk rechazó el `Originate`: no hay canal ni eventos | ver [Originate rechazado](#originate-rechazado-sin-canal-ni-eventos) |
@@ -24,7 +27,7 @@ detalle de configuración, ver [configuracion.md](configuracion.md); para el dis
 | Leads atascados en `DIALING`/`IN_CALL` con el proceso muerto | `kill -9` o caída de la máquina: no hubo cierre limpio | relanzar `run`: la reversión de transitorios los devuelve a `PENDING` |
 | `campaign "x" does not exist` | falta `--create` en el primer import | `goivr import --campaign x --file leads.csv --create` |
 | `no usable phone numbers found` | CSV con cabecera rara o números por debajo de `--min-digits` | `goivr import … --dry-run --min-digits 3` para ver qué se descarta |
-| Prefijo con espacios en el canal | `--number-prefix ' 69 '` en versiones antiguas | ya se normaliza; comprueba con `run --dry-run` |
+| Prefijo con espacios en el canal | `--number-prefix ' 69 '` en versiones anteriores a `setup` | ya se normaliza; comprueba con `setup --dry-run` |
 | Webhooks en `DEAD` | endpoint caído más de 5 intentos | revisar `last_error`; reencolar con el `UPDATE` de abajo |
 | `database is locked` | dos procesos escribiendo en la misma base sin WAL | asegurar `journal_mode=WAL`; un solo `run` por campaña |
 

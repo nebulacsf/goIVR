@@ -101,10 +101,14 @@ It is the multi-campaign view: use it to pick the campaign you then pass to
 				return nil
 			}
 			w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(w, "ID\tNAME\tCREATED\tLEADS\tPENDING\tIN_PROGRESS\tINTERESTED\tANSWERED\tNO_ANSWER\tBUSY\tFAILED\tCALLS\tHOOKS")
+			fmt.Fprintln(w, "ID\tNAME\tCREATED\tCONFIGURED\tLEADS\tPENDING\tIN_PROGRESS\tINTERESTED\tANSWERED\tNO_ANSWER\tBUSY\tFAILED\tCALLS\tHOOKS")
 			for _, c := range rows {
-				fmt.Fprintf(w, "%d\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
-					c.ID, c.Name, formatTime(c.CreatedAt), c.Total, c.Pending, c.InProgress,
+				configured := "no"
+				if c.Configured {
+					configured = "yes"
+				}
+				fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
+					c.ID, c.Name, formatTime(c.CreatedAt), configured, c.Total, c.Pending, c.InProgress,
 					c.Interested, c.AnsweredNoDtm, c.NoAnswer, c.Busy, c.Failed, c.Calls,
 					c.HooksPending+c.HooksDead)
 			}

@@ -40,13 +40,17 @@ printf 'phone,name\n+34 600 111 222,Ana\n600111333,Bob\nbad,Dave\n' > leads.csv
 ./goivr --db /tmp/t.db import --campaign promo --file leads.csv     # 0 insertados (dedupe)
 ./goivr --db /tmp/t.db status --campaign promo
 ./goivr --db /tmp/t.db export --campaign promo --out /tmp/all.csv
-./goivr --db /tmp/t.db run --campaign promo --trunk SIP/Concentratrunk3 --number-prefix 69 --dry-run
+./goivr --db /tmp/t.db setup --campaign promo --trunk SIP/Concentratrunk3 --number-prefix 69
+./goivr --db /tmp/t.db campaigns                        # CONFIGURED=yes
 ```
 
-El último comando debe imprimir el canal que se enviaría para el primer lead:
+`setup --dry-run` imprime la configuración que se guardaría, y `run` (sin `--yes`)
+imprime el canal que se enviaría para el primer lead justo antes de pedir
+confirmación:
 
 ```
-dry run: channel sample +34600111222 -> SIP/Concentratrunk3/69+34600111222
+channel sample: +34600111222 -> SIP/Concentratrunk3/69+34600111222
+start dialing? [y/N]:
 ```
 
 Y `export` debe devolver el número **sin** el prefijo, confirmando que el prefijo
@@ -88,10 +92,11 @@ printf 'phone,name\n+34600111222,Yo\n' > yo.csv
 export GOIVR_AMI_SECRET='...'
 ./goivr --db ./goivr.db init
 ./goivr --db ./goivr.db import --campaign prueba --file yo.csv --create
-./goivr --db ./goivr.db run --campaign prueba \
+./goivr --db ./goivr.db setup --campaign prueba \
   --trunk PJSIP/troncal_salida --context ivr-marca1 --exten s \
   --cps 1 --max-channels 1 \
-  --webhook http://127.0.0.1:8080/leads --log-level debug
+  --webhook http://127.0.0.1:8080/leads
+./goivr --db ./goivr.db --log-level debug run --campaign prueba
 ```
 
 ### 4. Qué debe verse
@@ -134,9 +139,10 @@ exten => s,1,Answer()
 ```bash
 printf 'phone\n100\n101\n102\n' > lab.csv
 ./goivr --db /tmp/lab.db import --campaign lab --file lab.csv --create --min-digits 3
-./goivr --db /tmp/lab.db run --campaign lab --trunk Local \
+./goivr --db /tmp/lab.db setup --campaign lab --trunk Local \
   --context ivr-selftest --exten s --cps 2 --max-channels 2 \
-  --webhook http://127.0.0.1:8080/leads --log-level debug
+  --webhook http://127.0.0.1:8080/leads
+./goivr --db /tmp/lab.db --log-level debug run --campaign lab --yes
 ```
 
 Los tres leads deben acabar en `INTERESTED_1` y generar tres POST.
@@ -177,7 +183,8 @@ se pierden.
 ### Webhook muerto
 
 ```bash
-./goivr --db ./goivr.db run --campaign prueba --webhook http://127.0.0.1:9/nadie ...
+./goivr --db ./goivr.db setup --campaign prueba --webhook http://127.0.0.1:9/nadie
+./goivr --db ./goivr.db run --campaign prueba --yes
 sqlite3 ./goivr.db "SELECT state, attempts, last_error FROM webhook_queue;"
 ```
 
@@ -188,7 +195,8 @@ Esperado: `PENDING` con `attempts` creciente y `next_attempt_at` en el futuro
 ### Credenciales malas
 
 ```bash
-GOIVR_AMI_SECRET=incorrecto ./goivr --db ./goivr.db run --campaign prueba --trunk SIP/t ...
+./goivr --db ./goivr.db setup --campaign prueba --ami-secret incorrecto
+./goivr --db ./goivr.db run --campaign prueba --yes
 ```
 
 Esperado: fallo rápido y explícito (`ami: login rejected: ...` o

@@ -176,10 +176,32 @@ goivr run \
 | `--drain-timeout` | `60s` | Espera máxima a los canales activos al apagar |
 | `--batch-size` | `2 × max-channels` | Leads reclamados por consulta |
 | `--originator` | vacío | Caller ID presentado |
+| `--number-prefix` | vacío | Prefijo literal antepuesto al teléfono **solo al marcar** (ej. `69` para `SIP/Concentratrunk3/69…`) |
 | `--ami-host/--ami-port/--ami-user/--ami-secret` | `127.0.0.1`/`5038`/`goivr`/`$GOIVR_AMI_SECRET` | Credenciales AMI |
-| `--dry-run` | `false` | Muestra la configuración efectiva y sale |
+| `--dry-run` | `false` | Muestra la configuración efectiva, el canal del primer lead, y sale |
 
 `trunk`, `context`, `exten` y `webhook` se **persisten** en la fila de la campaña; los flags tienen precedencia sobre los valores guardados, así que la segunda ejecución puede ser solo `goivr run --campaign promo-enero --cps 8`.
+
+`--number-prefix` **no se persiste** (es configuración de la ejecución, no del dato): hay que pasarlo en cada `run` que lo necesite. El número guardado en `leads` y el que devuelve `export` son siempre los importados.
+
+### Prefijo de número: troncales que exigen prefijo de ruta
+
+Algunos switches —el caso típico es Vicidial con `Dial(SIP/Concentratrunk3/69${EXTEN:3})`— no aceptan el número "tal cual", sino con un prefijo de ruta delante. En vez de "ensuciar" el CSV o la base de datos, indícalo al marcar:
+
+```bash
+goivr run --campaign promo --trunk SIP/Concentratrunk3 --number-prefix 69 --cps 1 --max-channels 1
+# con un lead 5551234567, el Originate sale como: Channel: SIP/Concentratrunk3/695551234567
+```
+
+Comprueba la traducción sin gastar llamadas: `--dry-run` imprime el canal que se enviaría para el primer lead del CSV (y `no leads imported yet` si aún no has importado).
+
+```bash
+goivr run --campaign promo --trunk SIP/Concentratrunk3 --number-prefix 69 --dry-run
+# dry run: campaign=promo trunk=SIP/Concentratrunk3 number-prefix="69" context=ivr-marca1 ...
+# dry run: channel sample 5551234567 -> SIP/Concentratrunk3/695551234567
+```
+
+El prefijo se normaliza (`" 69 "` → `"69"`), se aplica **después** del `/` del trunk y **antes** del teléfono, y `--trunk` sigue siendo obligatorio. Ojo: al marcar directo contra el peer te saltas cualquier `AGI(...)`/transformación de tu dialplan de Vicidial; si necesitas eso, el camino es `--trunk Local` con correlación por `Linkedid`, que esta versión no soporta.
 
 **Cierre limpio:** `SIGINT`/`SIGTERM` (Ctrl-C) detiene el origen de nuevas llamadas, espera hasta `--drain-timeout` a que cierren los canales activos (los que sigan abiertos se persisten como `FAILED`), drena la cola de webhooks hasta 30s y cierra la BD. El proceso imprime un resumen final.
 

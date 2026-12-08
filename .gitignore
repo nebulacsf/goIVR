@@ -3,3 +3,4 @@ goivr
 /goivr
 *.db-wal
 *.db-shm
+*.csv

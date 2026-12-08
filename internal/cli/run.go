@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 
 	"goivr/internal/ami"
 	"goivr/internal/dialer"
+	"goivr/internal/store"
 	"goivr/internal/webhook"
 )
 
@@ -35,9 +37,10 @@ func newRunCmd(a *app) *cobra.Command {
 		amiUser   string
 		amiSecret string
 
-		batchSize  int
-		originator string
-		dryRun     bool
+		batchSize    int
+		originator   string
+		numberPrefix string
+		dryRun       bool
 	)
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -51,7 +54,11 @@ repeat them from the database. The run ends when no PENDING lead is left; Ctrl-C
 for the active channels, then drains the webhook queue and exits.
 
 Leads stuck in DIALING/RINGING/IN_CALL from a previous crash are reverted to
-PENDING at startup, because no AMI channel outlives the process that created it.`,
+PENDING at startup, because no AMI channel outlives the process that created it.
+
+--number-prefix is applied while building the dial string
+(<trunk>/<prefix><phone>) and is NOT stored in the campaign: pass it on every
+run that needs it. The number kept in SQLite is always the imported one.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			st, err := a.requireStore()
@@ -74,6 +81,9 @@ PENDING at startup, because no AMI channel outlives the process that created it.
 			}
 			// Stored parameters act as defaults; explicit flags override them.
 			trunk = firstNonEmpty(trunk, camp.Trunk)
+			// The prefix ends up inside the dial string, so normalise it once
+			// here: the dry-run report then matches the real Originate.
+			numberPrefix = strings.TrimSpace(numberPrefix)
 			contextName = firstNonEmpty(contextName, camp.Context, "ivr-marca1")
 			exten = firstNonEmpty(exten, camp.Exten, "s")
 			webhookURL = firstNonEmpty(webhookURL, camp.WebhookURL)
@@ -84,9 +94,14 @@ PENDING at startup, because no AMI channel outlives the process that created it.
 			// The dry run only inspects the effective configuration, so it is
 			// allowed without credentials.
 			if dryRun {
+				// Show the dial string of one real lead: it is the fastest way
+				// to confirm the trunk, the number prefix and the stored number
+				// line up before spending a real call.
+				sample := dryRunDialString(st, camp.ID, dialer.Config{Trunk: trunk, NumberPrefix: numberPrefix})
 				fmt.Fprintf(cmd.OutOrStdout(),
-					"dry run: campaign=%s trunk=%s context=%s exten=%s cps=%.2f max-channels=%d webhook=%q ami=%s@%s:%d\n",
-					camp.Name, trunk, contextName, exten, cps, maxChannels, webhookURL, amiUser, amiHost, amiPort)
+					"dry run: campaign=%s trunk=%s number-prefix=%q context=%s exten=%s cps=%.2f max-channels=%d webhook=%q ami=%s@%s:%d\n",
+					camp.Name, trunk, numberPrefix, contextName, exten, cps, maxChannels, webhookURL, amiUser, amiHost, amiPort)
+				fmt.Fprintf(cmd.OutOrStdout(), "dry run: channel sample %s\n", sample)
 				return nil
 			}
 			if amiUser == "" {
@@ -144,6 +159,7 @@ PENDING at startup, because no AMI channel outlives the process that created it.
 			d, err := dialer.New(dialer.Config{
 				CampaignID:   camp.ID,
 				Trunk:        trunk,
+				NumberPrefix: numberPrefix,
 				Context:      contextName,
 				Exten:        exten,
 				CPS:          cps,
@@ -205,6 +221,8 @@ PENDING at startup, because no AMI channel outlives the process that created it.
 	cmd.Flags().DurationVar(&drainTime, "drain-timeout", 60*time.Second, "how long to wait for active calls on shutdown")
 	cmd.Flags().IntVar(&batchSize, "batch-size", 0, "leads claimed from SQLite per query (default: 2x max-channels)")
 	cmd.Flags().StringVar(&originator, "originator", "", "caller id presented on the calls, e.g. 5551234567")
+	cmd.Flags().StringVar(&numberPrefix, "number-prefix", "",
+		`literal prepended to each phone when building the dial string, e.g. "69" for Vicidial's SIP/Concentratrunk3/69... route (not persisted)`)
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the effective configuration and exit")
 	cmd.Flags().StringVar(&amiHost, "ami-host", "127.0.0.1", "Asterisk manager host")
 	cmd.Flags().IntVar(&amiPort, "ami-port", 5038, "Asterisk manager port")
@@ -213,6 +231,20 @@ PENDING at startup, because no AMI channel outlives the process that created it.
 		"Asterisk manager secret (defaults to $GOIVR_AMI_SECRET)")
 
 	return cmd
+}
+
+// dryRunDialString renders the channel goivr would send for the first lead of
+// the campaign, so --dry-run proves that trunk, number prefix and stored number
+// line up before a real call is spent.
+func dryRunDialString(st *store.Store, campaignID int64, cfg dialer.Config) string {
+	rows, err := st.ExportRows(context.Background(), campaignID, false)
+	if err != nil {
+		return "<unavailable: " + err.Error() + ">"
+	}
+	if len(rows) == 0 {
+		return "no leads imported yet, would be " + cfg.Channel("<phone>")
+	}
+	return rows[0].Phone + " -> " + cfg.Channel(rows[0].Phone)
 }
 
 func firstNonEmpty(values ...string) string {

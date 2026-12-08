@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -21,10 +22,15 @@ type Config struct {
 	CampaignID int64
 	// Trunk is the Asterisk channel technology plus trunk, e.g.
 	// "PJSIP/troncal_salida". The phone number is appended with a slash.
-	Trunk    string
-	Context  string
-	Exten    string
-	Priority int
+	Trunk string
+	// NumberPrefix is a literal prepended to the phone number when the channel
+	// string is built, never to the number stored in SQLite. It exists for
+	// switches whose trunk requires a route prefix, e.g. Vicidial dialing
+	// Dial(SIP/Concentratrunk3/69${EXTEN:3}) needs "69".
+	NumberPrefix string
+	Context      string
+	Exten        string
+	Priority     int
 
 	// CPS caps the originate rate; 0 disables the cap.
 	CPS float64
@@ -46,6 +52,9 @@ func (c *Config) applyDefaults() {
 	if c.Priority <= 0 {
 		c.Priority = 1
 	}
+	// A whitespace-only prefix would otherwise end up inside the channel
+	// string and make Asterisk reject the Originate.
+	c.NumberPrefix = strings.TrimSpace(c.NumberPrefix)
 	if c.MaxChannels <= 0 {
 		c.MaxChannels = 10
 	}
@@ -134,6 +143,16 @@ func New(cfg Config, st *store.Store, client *ami.Client, log *slog.Logger) (*Di
 // when a callee presses 1. Without it, interest is still persisted but no job
 // is queued.
 func (d *Dialer) SetWebhookURL(url string) { d.corr.SetWebhookURL(url) }
+
+// Channel builds the Asterisk channel string for one phone number:
+// "<trunk>/<number-prefix><phone>". It is the single place that knows how the
+// dial string is assembled, so the route prefix never leaks into the stored
+// number. The prefix is trimmed here as well as in applyDefaults, so callers
+// that build a channel from a bare Config (the --dry-run report) get exactly the
+// dial string a real run would send.
+func (c Config) Channel(phone string) string {
+	return c.Trunk + "/" + strings.TrimSpace(c.NumberPrefix) + phone
+}
 
 // Run dials until every PENDING lead is done or ctx is cancelled. Cancelling
 // ctx stops originating immediately and then waits up to DrainTimeout for the
@@ -283,10 +302,11 @@ func (d *Dialer) originate(ctx context.Context, lead store.Lead) error {
 	actionID := ami.NextActionID()
 	d.corr.Register(actionID, lead)
 
+	channel := d.cfg.Channel(lead.Phone)
 	action := ami.NewMessage(
 		"Action", "Originate",
 		"ActionID", actionID,
-		"Channel", d.cfg.Trunk+"/"+lead.Phone,
+		"Channel", channel,
 		"Context", d.cfg.Context,
 		"Exten", d.cfg.Exten,
 		"Priority", strconv.Itoa(d.cfg.Priority),
@@ -315,7 +335,7 @@ func (d *Dialer) originate(ctx context.Context, lead store.Lead) error {
 	}
 	d.originated.Add(1)
 	d.log.Debug("dialer: originate accepted",
-		"lead_id", lead.ID, "phone", lead.Phone, "action_id", actionID,
+		"lead_id", lead.ID, "phone", lead.Phone, "channel", channel, "action_id", actionID,
 		"response", resp.Get("Response"), "message", resp.Get("Message"))
 	return nil
 }

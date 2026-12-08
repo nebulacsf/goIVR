@@ -201,13 +201,24 @@ call_logs(id, campaign_id, lead_id, action_id, uniqueid, outcome,
           hangup_cause, started_at, finished_at)
 webhook_queue(id, lead_id, campaign_id, phone, url, payload, attempts,
               state, next_attempt_at, sent_at, last_error, created_at)
+run_state(campaign_id, pid, started_at, heartbeat_at, originated, interested,
+          completed, in_flight, slots_used, max_channels,
+          PRIMARY KEY (campaign_id, pid))
 
-CREATE INDEX idx_leads_campaign_state ON leads (campaign_id, state);
-CREATE INDEX idx_call_logs_lead       ON call_logs (lead_id);
-CREATE INDEX idx_call_logs_uniqueid   ON call_logs (uniqueid);
-CREATE INDEX idx_webhook_queue_due    ON webhook_queue (state, next_attempt_at);
-CREATE INDEX idx_webhook_queue_lead   ON webhook_queue (lead_id);
+CREATE INDEX idx_leads_campaign_state      ON leads (campaign_id, state);
+CREATE INDEX idx_call_logs_lead            ON call_logs (lead_id);
+CREATE INDEX idx_call_logs_uniqueid        ON call_logs (uniqueid);
+CREATE INDEX idx_call_logs_campaign_started ON call_logs (campaign_id, started_at);
+CREATE INDEX idx_webhook_queue_due         ON webhook_queue (state, next_attempt_at);
+CREATE INDEX idx_webhook_queue_lead        ON webhook_queue (lead_id);
+CREATE INDEX idx_run_state_heartbeat       ON run_state (heartbeat_at);
 ```
+
+`run_state` es el latido que cada proceso `run` reescribe cada 5 s y borra al
+salir: es la única forma de que `status` vea el ocupado del semáforo y el CPS
+real de un proceso del que no forma parte. Una fila por `(campaign_id, pid)`, así
+que dos `run` sobre la misma campaña son dos filas y `status` puede avisar del
+doble marcado.
 
 El DDL completo y comentado, fuente de verdad del esquema, es
 [`../internal/store/schema.sql`](../internal/store/schema.sql). Se embebe en el

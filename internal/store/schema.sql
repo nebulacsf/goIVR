@@ -80,8 +80,30 @@ CREATE TABLE IF NOT EXISTS webhook_queue (
     created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
+-- Live heartbeat of every `goivr run` process. One row per (campaign, pid),
+-- rewritten every few seconds with the counters that only exist inside the
+-- process: the channel semaphore occupancy and the originated calls. `status`
+-- reads it to tell "lead claimed from SQLite" apart from "channel actually in
+-- flight", and to notice a dead or duplicated run. The row is deleted on a
+-- clean exit, so a stale heartbeat always means a process that died.
+CREATE TABLE IF NOT EXISTS run_state (
+    campaign_id  INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
+    pid          INTEGER NOT NULL,
+    started_at   TEXT    NOT NULL,
+    heartbeat_at TEXT    NOT NULL,
+    originated   INTEGER NOT NULL DEFAULT 0,
+    interested   INTEGER NOT NULL DEFAULT 0,
+    completed    INTEGER NOT NULL DEFAULT 0,
+    in_flight    INTEGER NOT NULL DEFAULT 0,
+    slots_used   INTEGER NOT NULL DEFAULT 0,
+    max_channels INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (campaign_id, pid)
+);
+
 CREATE INDEX IF NOT EXISTS idx_leads_campaign_state ON leads (campaign_id, state);
 CREATE INDEX IF NOT EXISTS idx_call_logs_lead       ON call_logs (lead_id);
 CREATE INDEX IF NOT EXISTS idx_call_logs_uniqueid   ON call_logs (uniqueid);
+CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_started ON call_logs (campaign_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_due    ON webhook_queue (state, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_lead   ON webhook_queue (lead_id);
+CREATE INDEX IF NOT EXISTS idx_run_state_heartbeat  ON run_state (heartbeat_at);

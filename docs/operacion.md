@@ -9,8 +9,17 @@ Los dos límites son independientes y responden a preguntas distintas:
 
 | Flag | Limita | Qué protege |
 | --- | --- | --- |
-| `--max-channels` | Llamadas simultáneas en vuelo | La RAM del proceso, la CPU de Asterisk y la capacidad del trunk |
+| `--max-channels` | Llamadas simultáneas en vuelo **por proceso** | La RAM del proceso, la CPU de Asterisk y la capacidad del trunk |
 | `--cps` | Llamadas originadas por segundo | Al proveedor y al propio Asterisk (ráfagas de `Originate`) |
+
+`--max-channels` no es un contador global: es el tamaño de un semáforo en memoria,
+así que dos `run` sobre la misma campaña permiten el doble de canales reales
+([Un solo `run` por campaña](#un-solo-run-por-campaña)). Tampoco es lo mismo que
+los leads "en curso": el dialer reclama `--batch-size` leads de golpe y los marca
+`DIALING` antes de que exista canal, así que `DIALING` puede superar
+`--max-channels` sin ninguna llamada de más. Los canales vivos son
+`RINGING + IN_CALL`, y eso es lo que muestra `goivr status --watch`
+([uso.md](uso.md#status--progreso-y-canales-vivos)).
 
 Regla práctica para no encolar canales en Asterisk ni saturar el trunk:
 
@@ -53,8 +62,15 @@ descartes se cuentan (`events_dropped` en el log final).
 El claim de leads es atómico (`UPDATE … WHERE state = 'PENDING'`), lo que evita
 que dos procesos reclamen el mismo lead. Pero eso **no** convierte la ejecución en
 segura: dos `run` sobre la misma campaña duplican la presión sobre el trunk, cada
-uno con su propio limitador de CPS, y ninguno de los dos ve los canales del otro.
-Configura `Restart=on-failure` y un único servicio, no varios.
+uno con su propio limitador de CPS y su propio semáforo de `--max-channels`, y
+ninguno de los dos ve los canales del otro. Además, el segundo `run` revierte a
+`PENDING` los leads transitorios del primero al arrancar. Configura
+`Restart=on-failure` y un único servicio, no varios.
+
+Ambos procesos se delatan a sí mismos: cada `run` publica su latido en
+`run_state`. `goivr status --campaign X` lista un `PID` vivo por proceso y avisa
+en `warnings` cuando hay más de uno, y el arranque del segundo `run` deja un
+`WARN` en el log (`another goivr run is already dialing this campaign`).
 
 Para escalar en volumen, la vía es una campaña por instancia (o varias bases y
 trunks separados), no varios procesos sobre la misma campaña.
@@ -171,7 +187,8 @@ correlación por `Linkedid`, porque la pata interna del canal `Local` tiene otro
 
 - Panel web/API sobre la misma base de datos.
 - Reintentos de leads `BUSY`/`NO_ANSWER` con límite configurable de intentos.
-- Métricas Prometheus (`/metrics`) del dialer y de la cola de webhooks.
+- Exportador Prometheus (`/metrics`): hoy el latido de `run_state` y
+  `status --watch` cubren el CPS y los canales vivos sin dependencias externas.
 - Firma HMAC de los webhooks.
 - Correlación por `Linkedid` para soportar canales `Local` y dialplans con `Dial()`.
 - `--channel-template` para trunks cuyo formato de canal no sea `<trunk>/<phone>`.

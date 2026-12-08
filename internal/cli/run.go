@@ -98,6 +98,9 @@ it must not burn the rest of the lead list.`,
 				DrainTimeout: camp.DrainTimeout,
 				CallTimeout:  camp.CallTimeout,
 				Originator:   camp.Originator,
+				// status --watch polls every 5 s, so the heartbeat has to be at
+				// least as fresh as the view.
+				HeartbeatInterval: 5 * time.Second,
 			}
 			amiCfg := ami.Config{
 				Host:     camp.AMI.Host,
@@ -141,6 +144,12 @@ it must not burn the rest of the lead list.`,
 			}
 			if _, err := st.ResetStaleWebhooks(ctx); err != nil {
 				a.log.Warn("could not reset stale webhook jobs", "err", err)
+			}
+			// A second `run` on the same campaign doubles the real channel count
+			// (the semaphore is per process) and reverts the first one's
+			// transient leads. Say so in the log, not only in `status`.
+			if err := warnDuplicateRuns(ctx, st, a.log, camp.ID); err != nil {
+				a.log.Debug("could not read run heartbeats", "err", err)
 			}
 
 			// Webhook dispatcher: independent context so it keeps delivering

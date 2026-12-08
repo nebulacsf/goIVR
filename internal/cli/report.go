@@ -3,6 +3,8 @@ package cli
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"os"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -17,6 +19,54 @@ import (
 // `calls` and `lookup`. All of them print a tab-aligned table on stdout and use
 // no AMI connection, so they are safe while a dialer is writing to the same
 // database (WAL mode).
+
+// runHeartbeatTTL is how long a run_state row is still believed to belong to a
+// live process. The dialer refreshes it every 5 s, so three missed beats mean
+// the process was killed.
+const runHeartbeatTTL = 15 * time.Second
+
+// liveRunStates returns the heartbeats of one campaign, freshest first, and
+// reports how many of them are fresh. Stale rows belong to killed processes and
+// are never shown as a live run.
+func liveRunStates(ctx context.Context, st *store.Store, campaignID int64, now time.Time) (all []store.RunState, fresh int, err error) {
+	rows, err := st.ListRunStates(ctx, campaignID)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, r := range rows {
+		if now.Sub(r.HeartbeatAt) <= runHeartbeatTTL {
+			fresh++
+		}
+	}
+	return rows, fresh, nil
+}
+
+// warnDuplicateRuns logs a warning when another fresh heartbeat exists for the
+// campaign: two dialers mean up to 2 x --max-channels real channels, because
+// the semaphore lives inside each process. Stale rows are pruned here, at
+// startup, which is also how the previous crash's ghost disappears.
+func warnDuplicateRuns(ctx context.Context, st *store.Store, log *slog.Logger, campaignID int64) error {
+	now := time.Now().UTC()
+	rows, err := st.ListRunStates(ctx, campaignID)
+	if err != nil {
+		return err
+	}
+	self := os.Getpid()
+	for _, r := range rows {
+		if r.PID == self {
+			continue
+		}
+		if now.Sub(r.HeartbeatAt) <= runHeartbeatTTL {
+			log.Warn("another goivr run is already dialing this campaign: each process has its own --max-channels semaphore",
+				"other_pid", r.PID, "heartbeat_at", r.HeartbeatAt.Format("2006-01-02 15:04:05Z"),
+				"their_channels", r.SlotsUsed)
+		}
+	}
+	if _, err := st.PruneRunStates(ctx, campaignID, now.Add(-runHeartbeatTTL)); err != nil {
+		return err
+	}
+	return nil
+}
 
 // commandContext returns cmd.Context() or, when cobra was driven without one,
 // the root background context.

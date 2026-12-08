@@ -25,6 +25,8 @@ detalle de configuración, ver [configuracion.md](configuracion.md); para el dis
 | Nunca aparece `pressed 1` | audio con `Playback` en vez de `Background`, o falta `Set(MARCA_UNO=1)` | revisar `extensions.conf`; `--log-level debug` muestra los `VarSet` |
 | Se oye silencio al contestar | prompt en codec no soportado (`.gsm` sin `codec_gsm`, o `g729`) | usar `.ulaw`/`.alaw`/`.wav` 8 kHz; `core show channel <canal>` |
 | Leads atascados en `DIALING`/`IN_CALL` con el proceso muerto | `kill -9` o caída de la máquina: no hubo cierre limpio | relanzar `run`: la reversión de transitorios los devuelve a `PENDING` |
+| `in progress` mucho mayor que `--max-channels` | `DIALING` incluye el lote reclamado antes de tener canal, o hay dos `run` sobre la campaña | `goivr status --campaign x --watch`: ver [in progress vs max-channels](#in-progress-vs-max-channels) |
+| `status` enseña un `run` con latido `STALE` | el proceso murió sin limpiar `run_state` | el siguiente `run` lo purga al arrancar; comprueba con `ps -p <pid>` |
 | `campaign "x" does not exist` | falta `--create` en el primer import | `goivr import --campaign x --file leads.csv --create` |
 | `no usable phone numbers found` | CSV con cabecera rara o números por debajo de `--min-digits` | `goivr import … --dry-run --min-digits 3` para ver qué se descarta |
 | Prefijo con espacios en el canal | `--number-prefix ' 69 '` en versiones anteriores a `setup` | ya se normaliza; comprueba con `setup --dry-run` |
@@ -125,6 +127,52 @@ Son dos fallos distintos que en el log se parecen, y el diagnóstico los separa:
 Si aparece el `WARN` del watchdog pero el audio sí se reprodujo, el problema está
 en la suscripción AMI, no en el dialplan. Compara con `--log-level debug`, que
 muestra cada `Newchannel`, `VarSet`, `DTMFEnd` y `Hangup` recibido.
+
+## In progress vs max-channels
+
+Síntoma: `goivr status` muestra `in progress` muy por encima de
+`--max-channels` (260 con `--max-channels 100`) y parece que hay 260 llamadas.
+
+No las hay. `in progress` suma tres estados que significan cosas distintas:
+
+| Estado | Qué demuestra | ¿Canal vivo? |
+| --- | --- | --- |
+| `DIALING` | el lead se reclamó de SQLite en un lote | **No necesariamente** |
+| `RINGING` | Asterisk creó el canal | Sí |
+| `IN_CALL` | el destinatario contestó | Sí |
+
+El dialer reclama `--batch-size` leads de golpe (200 por defecto, 2 ×
+`--max-channels`) y los marca `DIALING` en una sola transacción **antes** de
+pasarlos por el semáforo de canales. Un run sano con `--max-channels 100` se ve
+como `RINGING+IN_CALL ≈ 100` y `DIALING ≈ 100`, es decir ~200 "in progress".
+
+Causas por orden de probabilidad, y cómo confirmarlas:
+
+1. **`--batch-size` mayor de lo esperado** (p. ej. 300): todo el lote aparece
+   como `DIALING` de golpe. Confírmalo con `goivr setup --campaign X --dry-run`,
+   que imprime `batch-size`, o en el bloque `configuration` de `status`.
+2. **Dos `run` sobre la misma campaña**: el semáforo es por proceso, así que dos
+   procesos permiten hasta el doble de canales reales y reclaman el doble de
+   `DIALING`. `status` lista un `PID` por proceso y avisa en `warnings`. El
+   arranque del segundo deja el `WARN` `another goivr run is already dialing this
+   campaign`.
+3. **AMI sin `read=all`**: si faltan eventos, los leads se quedan en `DIALING`
+   teniendo canal, no se liberan slots hasta `--call-timeout` y el bloque
+   `run processes` muestra `CHANNELS` pegado al máximo con `live calls` bajo.
+   Busca `call expired without a final AMI event` en el log.
+4. **Restos de un run matado**: `DIALING` huérfano que solo se limpia al arrancar
+   el siguiente `run`; `status` lo delata con un latido `STALE`.
+
+El comando que resuelve la duda en cualquier momento:
+
+```bash
+goivr status --campaign promo --watch          # refresco cada 5 s
+goivr status --campaign promo --interval 2s    # más fino, más carga de lectura
+```
+
+Compara `live calls (RINGING+IN_CALL)` con los `CHANNELS` del proceso: si ambos
+están en el máximo y `DIALING` es el resto, no hay nada roto. Para ver los canales
+reales desde Asterisk, `asterisk -rx "core show channels count"`.
 
 ## Consultas SQLite de inspección
 

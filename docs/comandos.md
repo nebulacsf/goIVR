@@ -16,7 +16,7 @@ goivr [--db ruta] <comando> [flags]
 | `import` | Carga números desde un CSV en una campaña | `goivr import --campaign promo --file leads.csv --create` |
 | `setup` | Guarda **toda** la configuración de la campaña sin marcar | `goivr setup --campaign promo --trunk PJSIP/troncal_salida --cps 5` |
 | `run` | Marca los leads `PENDING` con la configuración guardada y entrega los webhooks | `goivr run --campaign promo --yes` |
-| `status` | Progreso de **una** campaña (contadores por estado) | `goivr status --campaign promo` |
+| `status` | Progreso de **una** campaña (contadores por estado) y canales vivos; `--watch` lo refresca | `goivr status --campaign promo --watch` |
 | `campaigns` | Todas las campañas con leads, llamadas, marca 1 y webhooks | `goivr campaigns` |
 | `leads` | Leads de una campaña, filtrables por estado y teléfono | `goivr leads --campaign promo --state PENDING --limit 20` |
 | `calls` | Intentos de llamada (`call_logs`), el más reciente primero | `goivr calls --phone 600111222` |
@@ -77,6 +77,10 @@ goivr campaigns
 
 Sin flags. `HOOKS` es la suma de webhooks pendientes y muertos de la campaña
 (`status` los cuenta sobre toda la tabla; `campaigns` los separa por campaña).
+
+`IN_PROGRESS` es la suma de `DIALING + RINGING + IN_CALL`. Para el desglose y para
+los canales realmente ocupados usa `status`: ver
+[uso.md](uso.md#status--progreso-y-canales-vivos).
 
 ## `leads` — listado de leads
 

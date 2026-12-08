@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -51,6 +52,11 @@ type Config struct {
 	Originator string
 	// ProgressInterval controls the periodic progress log.
 	ProgressInterval time.Duration
+	// HeartbeatInterval controls how often the run publishes its live counters
+	// in SQLite (`goivr status` reads them). It is separate from
+	// ProgressInterval because the log is for a human reading stderr while the
+	// heartbeat is for another process polling every few seconds.
+	HeartbeatInterval time.Duration
 }
 
 func (c *Config) applyDefaults() {
@@ -78,6 +84,9 @@ func (c *Config) applyDefaults() {
 	if c.ProgressInterval <= 0 {
 		c.ProgressInterval = 15 * time.Second
 	}
+	if c.HeartbeatInterval <= 0 {
+		c.HeartbeatInterval = 5 * time.Second
+	}
 }
 
 // Dialer originates calls for a campaign while respecting CPS and concurrency.
@@ -98,6 +107,10 @@ type Dialer struct {
 	originated atomic.Int64
 	interested atomic.Int64
 	completed  atomic.Int64
+
+	// pid and startedAt identify this run in the run_state heartbeat.
+	pid       int
+	startedAt time.Time
 
 	// eventSub is consumed by a single goroutine that feeds the correlator.
 	eventSub *ami.Subscription
@@ -126,13 +139,15 @@ func New(cfg Config, st *store.Store, client *ami.Client, log *slog.Logger) (*Di
 		log = slog.Default()
 	}
 	d := &Dialer{
-		cfg:     cfg,
-		st:      st,
-		client:  client,
-		log:     log,
-		corr:    NewCorrelator(st, log),
-		limiter: limiter,
-		slots:   make(chan struct{}, cfg.MaxChannels),
+		cfg:       cfg,
+		st:        st,
+		client:    client,
+		log:       log,
+		corr:      NewCorrelator(st, log),
+		limiter:   limiter,
+		slots:     make(chan struct{}, cfg.MaxChannels),
+		pid:       os.Getpid(),
+		startedAt: time.Now().UTC(),
 	}
 	// The correlator frees the semaphore slot when a call reaches a terminal
 	// state; that is the only place that knows a channel is really gone.
@@ -188,6 +203,22 @@ func (d *Dialer) Run(ctx context.Context) error {
 	progressCtx, stopProgress := context.WithCancel(context.Background())
 	go d.progressLoop(progressCtx)
 	go d.watchdogLoop(progressCtx)
+
+	// The heartbeat is what `goivr status --watch` reads to show the channel
+	// occupancy and the live call rate: neither value exists in SQLite
+	// otherwise. The row is removed on every exit path, so a heartbeat left
+	// behind always means a process that was killed.
+	heartbeatCtx, stopHeartbeat := context.WithCancel(context.Background())
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		d.heartbeatLoop(heartbeatCtx)
+	}()
+	defer func() {
+		stopHeartbeat()
+		<-heartbeatDone
+		d.clearHeartbeat()
+	}()
 
 	d.log.Info("dialer: starting",
 		"campaign_id", d.cfg.CampaignID,
@@ -507,6 +538,81 @@ func (d *Dialer) watchdogLoop(ctx context.Context) {
 					"call_timeout", d.cfg.CallTimeout)
 			}
 		}
+	}
+}
+
+// Snapshot is the live state of one run: the counters that only exist in
+// memory. It is what the heartbeat publishes so `goivr status` can show the
+// channel occupancy of a process it is not part of.
+type Snapshot struct {
+	Originated  int64
+	Interested  int64
+	Completed   int64
+	InFlight    int
+	SlotsUsed   int
+	MaxChannels int
+	CPS         float64
+}
+
+// Snapshot reads the current counters. It is safe to call from any goroutine.
+// SlotsUsed is the real channel occupancy: a slot is taken before the Originate
+// and released only when the correlator sees the call end, so it is never lower
+// than InFlight while the run is healthy.
+func (d *Dialer) Snapshot() Snapshot {
+	return Snapshot{
+		Originated:  d.originated.Load(),
+		Interested:  d.interested.Load(),
+		Completed:   d.completed.Load(),
+		InFlight:    d.corr.InFlight(),
+		SlotsUsed:   len(d.slots),
+		MaxChannels: d.cfg.MaxChannels,
+		CPS:         d.cfg.CPS,
+	}
+}
+
+// heartbeatLoop persists the snapshot of this run on a timer. A failure is
+// logged once per attempt but never aborts the run: the heartbeat is
+// observability, not part of the dialing path.
+func (d *Dialer) heartbeatLoop(ctx context.Context) {
+	ticker := time.NewTicker(d.cfg.HeartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.publishHeartbeat(ctx)
+		}
+	}
+}
+
+// publishHeartbeat writes the current snapshot to run_state.
+func (d *Dialer) publishHeartbeat(ctx context.Context) {
+	snap := d.Snapshot()
+	err := d.st.UpsertRunState(ctx, store.RunState{
+		CampaignID:  d.cfg.CampaignID,
+		PID:         d.pid,
+		StartedAt:   d.startedAt,
+		HeartbeatAt: time.Now().UTC(),
+		Originated:  int(snap.Originated),
+		Interested:  int(snap.Interested),
+		Completed:   int(snap.Completed),
+		InFlight:    snap.InFlight,
+		SlotsUsed:   snap.SlotsUsed,
+		MaxChannels: snap.MaxChannels,
+	})
+	if err != nil {
+		d.log.Debug("dialer: could not write run heartbeat", "err", err)
+	}
+}
+
+// clearHeartbeat removes this run's row. It uses a background context because
+// Run calls it after its own context may already be cancelled.
+func (d *Dialer) clearHeartbeat() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := d.st.ClearRunState(ctx, d.cfg.CampaignID, d.pid); err != nil {
+		d.log.Debug("dialer: could not clear run heartbeat", "err", err)
 	}
 }
 

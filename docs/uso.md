@@ -248,32 +248,97 @@ confirmas: es la comprobación previa recomendada antes de la primera llamada re
 
 ---
 
-## `status` — progreso de la campaña
+## `status` — progreso y canales vivos
 
 ```bash
 goivr status --campaign promo-enero
 # campaign: promo-enero (id 1)
 # created:  2026-01-15 09:00:00Z
+# sampled:  2026-01-20 12:00:00Z
 #
-# METRIC           COUNT  SHARE
-# total            1200   100.0%
-# pending          834    69.5%
-# in progress      5      0.4%
-# pressed 1        41     3.4%
-# answered, no 1   120    10.0%
-# no answer        180    15.0%
-# busy             15     1.3%
-# failed           5      0.4%
-# webhooks queued  0
-# webhooks dead    0
+# configuration
+#   cps:           5.00
+#   max-channels:  100 (per process)
+#   batch-size:    200 (claims ahead of the channel semaphore)
+#   call-timeout:  2m0s
+#
+# LEADS                                       COUNT  SHARE
+# total                                       1200   100.0%
+# pending                                     700    58.3%
+# in progress (DIALING+RINGING+IN_CALL)       260    21.7%
+#   in queue, no channel yet (DIALING)        160    13.3%
+#   ringing (RINGING)                         60     5.0%
+#   answered (IN_CALL)                        40     3.3%
+# pressed 1                                   41     3.4%
+# answered, no 1                              120    10.0%
+# no answer                                   180    15.0%
+# busy                                        15     1.3%
+# failed                                      5      0.4%
+# webhooks queued (all campaigns)             0
+# webhooks dead (all campaigns)               0
+#
+# live calls (RINGING+IN_CALL): 100 of 100 channels
+# claims waiting for a channel (DIALING): 160
+#   (160 > 100 is normal: the batch is claimed before the channel is free)
+#
+# run processes
+#   PID    STATE  AGE  CHANNELS  IN_FLIGHT  ORIGINATED  INTERESTED  COMPLETED
+#   4242   live   2s   100/100   100        500         12          400
+#
+# rate
+#   cps configured:   5.00
+#   cps observed:     4.98 (originated between refreshes)
+#   attempts in last 5m0s: 300
+#     INTERESTED_1=12  NO_ANSWER=200  BUSY=88
 ```
 
 | Flag | Default | Descripción |
 | --- | --- | --- |
 | `--campaign` | — | ID o nombre de campaña (obligatorio) |
+| `--watch` | `false` | Refresca la vista hasta Ctrl-C |
+| `--interval` | `5s` | Periodo de refresco de `--watch` |
 
 No necesita AMI: es un snapshot de SQLite, seguro de ejecutar mientras `run`
 trabaja sobre la misma base.
+
+### `in progress` no son llamadas
+
+Los tres estados transitorios significan cosas distintas:
+
+| Estado | Qué demuestra | ¿Es un canal? |
+| --- | --- | --- |
+| `DIALING` | el lead se reclamó de SQLite en un lote | **No necesariamente** |
+| `RINGING` | Asterisk creó el canal y está sonando | Sí |
+| `IN_CALL` | el destinatario contestó | Sí |
+
+El dialer reclama `--batch-size` leads de golpe (200 por defecto, 2 ×
+`--max-channels`) y los marca `DIALING` en una sola transacción, **antes** de
+pasarlos por el semáforo de canales. Por eso `DIALING` puede duplicar
+`--max-channels` sin que exista una sola llamada de más. La verdad de canales
+vivos es `RINGING + IN_CALL`, que es la línea `live calls` del informe.
+
+`--max-channels` es **por proceso**: dos `run` sobre la misma campaña permiten el
+doble de canales reales. El bloque `run processes` lo delata (dos `PID` en
+estado `live`) y la sección `warnings` lo dice explícitamente.
+
+### `--watch` y las métricas en vivo
+
+`--watch` refresca la vista cada `--interval` (5 s por defecto) y añade los
+contadores que solo existen **dentro** del proceso `run`, publicados en la tabla
+`run_state` cada 5 s:
+
+| Dato | Origen | Significado |
+| --- | --- | --- |
+| `CHANNELS` | semáforo del dialer | canales ocupados ahora mismo |
+| `IN_FLIGHT` | correlador AMI | llamadas esperando su evento final |
+| `ORIGINATED` | contador del dialer | `Originate` aceptados por Asterisk |
+| `cps observed` | Δ`ORIGINATED`/Δt entre refrescos | ritmo real de marcación |
+| `attempts in last 5m` | `call_logs` | intentos **terminados** en la ventana |
+
+Un latido con más de 15 s de antigüedad se marca `STALE`: el proceso murió sin
+cerrar y su fila la limpia el siguiente `run`. En una terminal la pantalla se
+redibuja; si rediriges la salida (`> status.log`) se imprimen bloques
+consecutivos con marca `sampled:`.
 
 `webhooks queued` y `webhooks dead` cuentan la tabla `webhook_queue` **completa**,
 no filtrada por campaña; en un despliegue con una sola campaña activa coinciden.

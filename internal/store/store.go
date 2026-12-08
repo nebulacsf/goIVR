@@ -22,7 +22,7 @@ var schemaSQL string
 
 // schemaVersion is tracked in PRAGMA user_version so future releases can run
 // incremental migrations without guessing what the file already contains.
-const schemaVersion = 2
+const schemaVersion = 3
 
 // ErrNotFound is returned when a campaign or lead lookup fails.
 var ErrNotFound = errors.New("store: not found")
@@ -114,10 +114,19 @@ type WebhookItem struct {
 }
 
 // Stats is the summary printed by `goivr status`.
+//
+// InProgress is the sum of the three transient states and is kept for every
+// caller that only wants "how many leads are in flight". The breakdown matters
+// because a lead claimed from SQLite is DIALING before it owns a channel: only
+// RINGING and IN_CALL prove that Asterisk created (and answered) the channel,
+// so only those are real live calls.
 type Stats struct {
 	Total         int
 	Pending       int
 	InProgress    int
+	Dialing       int
+	Ringing       int
+	InCall        int
 	Interested    int
 	AnsweredNoDtm int
 	NoAnswer      int
@@ -751,6 +760,9 @@ func (s *Store) CampaignStats(ctx context.Context, campaignID int64) (Stats, err
 	err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*),
 		        COALESCE(SUM(state = 'PENDING'), 0),
+		        COALESCE(SUM(state = 'DIALING'), 0),
+		        COALESCE(SUM(state = 'RINGING'), 0),
+		        COALESCE(SUM(state = 'IN_CALL'), 0),
 		        COALESCE(SUM(state IN ('DIALING','RINGING','IN_CALL')), 0),
 		        COALESCE(SUM(state = 'INTERESTED_1'), 0),
 		        COALESCE(SUM(state = 'ANSWERED_NO_DTMF'), 0),
@@ -758,7 +770,8 @@ func (s *Store) CampaignStats(ctx context.Context, campaignID int64) (Stats, err
 		        COALESCE(SUM(state = 'BUSY'), 0),
 		        COALESCE(SUM(state = 'FAILED'), 0)
 		 FROM leads WHERE campaign_id = ?`, campaignID).
-		Scan(&st.Total, &st.Pending, &st.InProgress, &st.Interested, &st.AnsweredNoDtm, &st.NoAnswer, &st.Busy, &st.Failed)
+		Scan(&st.Total, &st.Pending, &st.Dialing, &st.Ringing, &st.InCall, &st.InProgress,
+			&st.Interested, &st.AnsweredNoDtm, &st.NoAnswer, &st.Busy, &st.Failed)
 	if err != nil {
 		return st, fmt.Errorf("store: campaign stats: %w", err)
 	}

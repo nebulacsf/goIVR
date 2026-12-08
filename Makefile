@@ -84,6 +84,9 @@ verify:
 clean:
 	rm -f $(BINARY)
 
+deploy:
+	scp ./goivr oceanocc-vicidial2:/root/goivr/goivr
+
 ## help: list available targets
 help:
 	@echo "goIVR make targets:"

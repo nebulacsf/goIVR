@@ -87,6 +87,9 @@ clean:
 deploy:
 	scp ./goivr oceanocc-vicidial2:/root/goivr/goivr
 
+deploy-audio:
+	scp ./audios/* oceanocc-vicidial2:/var/lib/asterisk/sounds
+
 ## help: list available targets
 help:
 	@echo "goIVR make targets:"

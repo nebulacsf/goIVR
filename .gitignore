@@ -4,3 +4,4 @@ goivr
 *.db-wal
 *.db-shm
 *.csv
+audios/

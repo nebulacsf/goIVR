@@ -201,3 +201,69 @@ func TestCampaignStatsSplitsTransientStates(t *testing.T) {
 		t.Fatalf("InProgress = %d, want the sum of the breakdown", stats.InProgress)
 	}
 }
+
+// The cause ranking is what tells a dirty lead list apart from a saturated
+// trunk, so it has to survive empty causes and stay inside one campaign.
+func TestTopHangupCauses(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	c, err := st.EnsureCampaign(ctx, "causes")
+	if err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	other, err := st.EnsureCampaign(ctx, "other")
+	if err != nil {
+		t.Fatalf("EnsureCampaign other: %v", err)
+	}
+	if _, _, err := st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "5551000001"}}); err != nil {
+		t.Fatalf("ImportLeads: %v", err)
+	}
+	claimed, err := st.ClaimPendingLeads(ctx, c.ID, 1)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("ClaimPendingLeads = %+v, err=%v", claimed, err)
+	}
+	leadID := claimed[0].ID
+	now := time.Now().UTC()
+	entries := []CallLog{
+		{CampaignID: c.ID, LeadID: leadID, Outcome: string(StateFailed), HangupCause: "Call rejected", StartedAt: now},
+		{CampaignID: c.ID, LeadID: leadID, Outcome: string(StateFailed), HangupCause: "Call rejected", StartedAt: now},
+		{CampaignID: c.ID, LeadID: leadID, Outcome: string(StateFailed), HangupCause: "Normal Congestion", StartedAt: now},
+		// A final state without a Hangup (rejected Originate, watchdog) must be
+		// counted instead of silently dropped.
+		{CampaignID: c.ID, LeadID: leadID, Outcome: string(StateBusy), HangupCause: "", StartedAt: now},
+		// Another campaign must not leak into the ranking.
+		{CampaignID: other.ID, LeadID: leadID, Outcome: string(StateFailed), HangupCause: "Call rejected", StartedAt: now},
+	}
+	for _, e := range entries {
+		if err := st.InsertCallLog(ctx, e); err != nil {
+			t.Fatalf("InsertCallLog: %v", err)
+		}
+	}
+
+	causes, err := st.TopHangupCauses(ctx, c.ID, 3)
+	if err != nil {
+		t.Fatalf("TopHangupCauses: %v", err)
+	}
+	if len(causes) != 3 {
+		t.Fatalf("causes = %+v, want 3 rows", causes)
+	}
+	if causes[0].Value != "Call rejected" || causes[0].Count != 2 {
+		t.Fatalf("first cause = %+v, want the most frequent one", causes[0])
+	}
+	// (none) and Normal Congestion tie at 1; the label must be readable.
+	var sawNone bool
+	for _, c := range causes {
+		if c.Value == "(none)" {
+			sawNone = true
+		}
+	}
+	if !sawNone {
+		t.Fatalf("causes = %+v, want an empty cause labelled (none)", causes)
+	}
+
+	// A limit of one keeps the ranking cheap for the dashboard.
+	top, err := st.TopHangupCauses(ctx, c.ID, 1)
+	if err != nil || len(top) != 1 || top[0].Value != "Call rejected" {
+		t.Fatalf("TopHangupCauses(limit 1) = %+v, err=%v", top, err)
+	}
+}

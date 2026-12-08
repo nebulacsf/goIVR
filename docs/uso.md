@@ -252,54 +252,91 @@ confirmas: es la comprobación previa recomendada antes de la primera llamada re
 
 ```bash
 goivr status --campaign promo-enero
-# campaign: promo-enero (id 1)
-# created:  2026-01-15 09:00:00Z
-# sampled:  2026-01-20 12:00:00Z
+# GOIVR MONITOR │ promo-enero (id: 1) │ Created: 09:00:00Z │ Sampled: 12:00:00Z
+# Config: CPS=5.0 (obs: 4.9) │ MaxCh=100 │ Batch=200 │ Timeout=2m0s │ PID=4242 (up 12m3s)
 #
-# configuration
-#   cps:           5.00
-#   max-channels:  100 (per process)
-#   batch-size:    200 (claims ahead of the channel semaphore)
-#   call-timeout:  2m0s
+# PROGRESS  [████████████████████░░░░░░░░░░░░░░░░░░░] 52.0%  (1,040 / 2,000 finalized │ ETA ~15m 52s)
 #
-# LEADS                                       COUNT  SHARE
-# total                                       1200   100.0%
-# pending                                     700    58.3%
-# in progress (DIALING+RINGING+IN_CALL)       260    21.7%
-#   in queue, no channel yet (DIALING)        160    13.3%
-#   ringing (RINGING)                         60     5.0%
-#   answered (IN_CALL)                        40     3.3%
-# pressed 1                                   41     3.4%
-# answered, no 1                              120    10.0%
-# no answer                                   180    15.0%
-# busy                                        15     1.3%
-# failed                                      5      0.4%
-# webhooks queued (all campaigns)             0
-# webhooks dead (all campaigns)               0
+# LIVE PIPELINE (260 active claims)
+#   Channels: [███████████████████████████████████████] 100/100 (100.0%)   Queue waiting channel: 160
+#   Ringing:  60   │  In IVR (Answered): 40
+#   Queue ahead of the semaphore: 160 claims vs 100 channels (normal: the batch is claimed first)
 #
-# live calls (RINGING+IN_CALL): 100 of 100 channels
-# claims waiting for a channel (DIALING): 160
-#   (160 > 100 is normal: the batch is claimed before the channel is free)
-#
-# run processes
-#   PID    STATE  AGE  CHANNELS  IN_FLIGHT  ORIGINATED  INTERESTED  COMPLETED
-#   4242   live   2s   100/100   100        500         12          400
-#
-# rate
-#   cps configured:   5.00
-#   cps observed:     4.98 (originated between refreshes)
-#   attempts in last 5m0s: 300
-#     INTERESTED_1=12  NO_ANSWER=200  BUSY=88
+# OUTCOMES (Finalized: 1,040)                       HEALTH & RATES (Last 5m: 300)
+#   [★] Pressed 1:       15 (11.1% ans / 0.8% tot)  ASR (Answer Rate):   13.0%
+#   [·] Answered (no 1): 120 (6.0%)                 Conversion (of ans): 11.1%
+#   [·] No Answer:       20 (1.0%)                  Observed CPS:        4.90 / 5.00
+#   [·] Busy:            5 (0.2%)                   Webhooks Queued:     0
+#   [!] Failed:          900 (86.5% fin)            Webhooks Dead:       2
+#   Top Causes: Call rejected(66.7%) Normal Congestion(22.2%) (none)(11.1%)
 ```
+
+La cabecera son dos líneas: identidad de la campaña y su configuración efectiva
+más el `PID` del proceso que está marcando (con su antigüedad). Si no hay ningún
+`run` vivo, la segunda línea lo dice (`PID=— (no live run)` o cuántos latidos
+`stale` quedaron).
 
 | Flag | Default | Descripción |
 | --- | --- | --- |
 | `--campaign` | — | ID o nombre de campaña (obligatorio) |
-| `--watch` | `false` | Refresca la vista hasta Ctrl-C |
+| `--watch` | `false` | Redibuja el panel hasta Ctrl-C, como `top` |
 | `--interval` | `5s` | Periodo de refresco de `--watch` |
 
 No necesita AMI: es un snapshot de SQLite, seguro de ejecutar mientras `run`
 trabaja sobre la misma base.
+
+### Los cinco bloques
+
+| Bloque | Qué responde |
+| --- | --- |
+| `PROGRESS` | cuánto lleva terminado (`finalized/total`), porcentaje y ETA |
+| `LIVE PIPELINE` | qué está pasando **ahora**: canales ocupados, cola y estados transitorios |
+| `OUTCOMES` | qué ha terminado ya, con su ratio sobre el total y sobre lo finalizado |
+| `HEALTH & RATES` | ASR, conversión real, CPS observado vs configurado, webhooks |
+| `⚠` | solo aparece cuando algún contador engaña (ver más abajo) |
+
+`finalized` se deriva de la tabla `leads` (`Total - Pending - InProgress`), no es
+una columna nueva: equivale a interesados + contestados + no contesta + ocupado +
+fallidos.
+
+### Ratios: ASR y conversión real
+
+Dos denominadores distintos, porque el total de la lista engaña:
+
+| Métrica | Fórmula | Para qué sirve |
+| --- | --- | --- |
+| **ASR** (Answer Seizure Ratio) | `(pressed 1 + answered sin 1) / finalized` | calidad de la ruta y del trunk: cuántos intentos terminados fueron contestados |
+| **Conversión real** | `pressed 1 / (pressed 1 + answered sin 1)` | calidad del audio y del listado: cuántos de los que contestaron pulsaron `1` |
+| Conversión global | `pressed 1 / finalized` | la cifra "de folleto"; siempre parece pequeña porque incluye no contesta y ocupados |
+
+En una campaña de 20 000 leads, `pressed 1 = 20` es un 0.1% del total y sin
+embargo un 0.35% de las 5 739 contestadas: por eso el bloque `OUTCOMES` muestra
+los dos ratios en la misma línea y `pressed 1` va primero.
+
+### Top Causes: lista sucia o troncal saturada
+
+`Top Causes` agrupa `call_logs.hangup_cause` de toda la campaña (las tres más
+frecuentes, con su porcentaje sobre los fallidos) y es la línea que decide qué
+arreglar:
+
+| Patrón | Lectura | Acción |
+| --- | --- | --- |
+| domina `Unallocated number` / `No route to destination` (CAUSE 1/3) | la lista está sucia: números inexistentes o mal formados | limpiar el CSV; revisar `--number-prefix` |
+| domina `Normal Congestion` (CAUSE 34) | el trunk está saturado o el carrier rechaza por capacidad | bajar `--cps`/`--max-channels`, revisar el peer |
+| domina `Call rejected` (CAUSE 21) | el carrier rechaza la llamada: bloqueo, política o From no autorizado | revisar `--originator` y el acuerdo con el carrier |
+| domina `(none)` | cierres sin `Hangup` en Asterisk: `Originate` rechazado o watchdog | buscar `call expired without a final AMI event` en el log |
+
+El ranking se recalcula como mucho cada 30 s (o cuando cambia el contador de
+fallidos), no en cada refresco: un `GROUP BY` sobre 20 000 intentos a 5 s no
+aportaría información nueva.
+
+### ETA
+
+El tiempo restante se extrapola con el ritmo de finalización: en `--watch` con el
+delta de `finalized` entre dos refrescos (lo más fiel, porque incluye los cierres
+que no generan fila en `call_logs`), y en modo one-shot con los intentos
+terminados en los últimos 5 minutos según `call_logs`. Sin tasa calculable
+imprime `ETA unknown`; con `pending = 0`, `done`.
 
 ### `in progress` no son llamadas
 
@@ -315,11 +352,13 @@ El dialer reclama `--batch-size` leads de golpe (200 por defecto, 2 ×
 `--max-channels`) y los marca `DIALING` en una sola transacción, **antes** de
 pasarlos por el semáforo de canales. Por eso `DIALING` puede duplicar
 `--max-channels` sin que exista una sola llamada de más. La verdad de canales
-vivos es `RINGING + IN_CALL`, que es la línea `live calls` del informe.
+vivos es `RINGING + IN_CALL`, que es lo que mide la barra de `LIVE PIPELINE`
+(`Channels: [████] 100/100`), y `Queue waiting channel` es el `DIALING` que aún
+no tiene canal.
 
 `--max-channels` es **por proceso**: dos `run` sobre la misma campaña permiten el
-doble de canales reales. El bloque `run processes` lo delata (dos `PID` en
-estado `live`) y la sección `warnings` lo dice explícitamente.
+doble de canales reales. La cabecera lo delata (`PID=… +1 more (!)`) y la línea
+`⚠` lo dice explícitamente con el total de canales posible.
 
 ### `--watch` y las métricas en vivo
 
@@ -329,16 +368,25 @@ contadores que solo existen **dentro** del proceso `run`, publicados en la tabla
 
 | Dato | Origen | Significado |
 | --- | --- | --- |
-| `CHANNELS` | semáforo del dialer | canales ocupados ahora mismo |
-| `IN_FLIGHT` | correlador AMI | llamadas esperando su evento final |
-| `ORIGINATED` | contador del dialer | `Originate` aceptados por Asterisk |
-| `cps observed` | Δ`ORIGINATED`/Δt entre refrescos | ritmo real de marcación |
-| `attempts in last 5m` | `call_logs` | intentos **terminados** en la ventana |
+| `Channels` | semáforo del dialer | canales ocupados ahora mismo |
+| `In IVR (Answered)` | correlador AMI | llamadas contestadas en curso |
+| `PID (up …)` | `run_state` | proceso que marca y desde cuándo |
+| `cps obs` / `Observed CPS` | Δ`originated`/Δt entre refrescos | ritmo real de marcación |
+| `HEALTH & RATES (Last 5m)` | `call_logs` | intentos **terminados** en la ventana |
 
-Un latido con más de 15 s de antigüedad se marca `STALE`: el proceso murió sin
-cerrar y su fila la limpia el siguiente `run`. En una terminal la pantalla se
-redibuja; si rediriges la salida (`> status.log`) se imprimen bloques
-consecutivos con marca `sampled:`.
+Un latido con más de 15 s de antigüedad se presenta como `stale heartbeat`: el
+proceso murió sin cerrar y su fila la limpia el siguiente `run`.
+
+En una terminal el panel se redibuja **en el sitio** (el cursor vuelve al origen
+y cada línea se borra antes de escribirse, así que la cabecera no se repite ni el
+fotograma anterior deja restos cuando encoge). Si la salida no es una terminal
+—`> status.log`, un pipe, CI o `TERM=dumb`— no se emite ni un solo carácter de
+control: `--watch` escribe **una línea compacta por muestra** y el panel completo
+una sola vez, al salir:
+
+```
+2026-01-20T12:09:55Z campaign=promo-enero finalized=1,040/2,000 live=100/100 cps=4.90 asr=13.0% eta=15m 52s
+```
 
 `webhooks queued` y `webhooks dead` cuentan la tabla `webhook_queue` **completa**,
 no filtrada por campaña; en un despliegue con una sola campaña activa coinciden.

@@ -3,11 +3,9 @@ package cli
 import (
 	"fmt"
 	"io"
-	"os"
 	"os/signal"
-	"sort"
+	"strings"
 	"syscall"
-	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -20,26 +18,50 @@ import (
 // even when no `run` is active.
 const statusRateWindow = 5 * time.Minute
 
-// statusView is everything printStatus needs. It is a value so the render can be
+// causesCacheTTL bounds how often the hangup-cause ranking is recomputed. The
+// frame is redrawn every few seconds; a GROUP BY over the whole campaign does
+// not need to run that often on a 20 000 lead campaign.
+const causesCacheTTL = 30 * time.Second
+
+// statusView is everything the renderer needs. It is a value so a frame can be
 // exercised by a test without a terminal, a store or a dialer.
 type statusView struct {
 	Campaign *store.Campaign
 	Stats    store.Stats
+
 	// Runs holds every run_state row of the campaign, freshest first; Fresh is
 	// how many of them have a heartbeat young enough to belong to a live
 	// process.
 	Runs  []store.RunState
 	Fresh int
 
+	// Finalized is Total - Pending - InProgress: every lead that reached a
+	// terminal state. Answered is the subset the callee actually picked up.
+	Finalized int
+	Answered  int
+
 	// Rate is the call_logs aggregate of the lookback window.
 	Rate   store.CallRate
 	Window time.Duration
 
-	// Observed is the CPS measured between two refreshes of --watch (delta of
-	// the originated counter). ObservedSet is false on the first sample and in
-	// the one-shot mode, where there is no previous sample to subtract.
-	Observed    float64
-	ObservedSet bool
+	// Observed is the CPS measured between two refreshes (delta of the
+	// originated counter); FinalizedPerSec is the delta of Finalized, which is
+	// the honest throughput because it also counts closes without a call_logs
+	// row. Both need a previous sample and are unset in one-shot mode.
+	Observed         float64
+	ObservedSet      bool
+	FinalizedPerSec  float64
+	FinalizedRateSet bool
+
+	// Eta is the remaining time at the current finalization rate. EtaSet is
+	// false when there is nothing to extrapolate from.
+	Eta    time.Duration
+	EtaSet bool
+
+	// Causes is the hangup-cause ranking, refreshed at most every
+	// causesCacheTTL. CausesAt is when it was computed.
+	Causes   []store.HangupCauseStat
+	CausesAt time.Time
 
 	// Hooks are the webhook_queue depths. They are global counters: the queue is
 	// not filtered by campaign here.
@@ -57,30 +79,32 @@ func newStatusCmd(a *app) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show the progress of a campaign and its live channel usage",
-		Long: `Prints a snapshot of the campaign taken from SQLite. It needs no AMI
-connection, so it is safe to run while a dialer is working on the same
-database (WAL mode lets readers and writers coexist).
+		Short: "Show the progress of a campaign, its live channels and its rates",
+		Long: `Prints a dashboard of one campaign. It needs no AMI connection, so it is safe
+to run while a dialer is working on the same database (WAL mode lets readers and
+writers coexist).
 
-The lead counters are split into the three transient states, because they mean
-different things:
+The lead counters are split into what is happening now and what already ended:
 
-  DIALING    claimed from SQLite, may not own a channel yet
-  RINGING    Asterisk created the channel and it is ringing
-  IN_CALL    the callee answered
+  LIVE      DIALING (claimed, may not own a channel yet), RINGING, IN_CALL
+  OUTCOMES  pressed 1, answered without 1, no answer, busy, failed
 
 Only RINGING + IN_CALL are real live calls. The dialer claims a whole batch
 (--batch-size, 2x max-channels by default) and marks it DIALING before pushing
-each lead through the channel semaphore, so DIALING can be higher than
+each lead through the channel semaphore, so DIALING can be far higher than
 --max-channels without a single extra call being made.
 
---watch refreshes the view every --interval and adds the counters that only
-exist inside the ` + "`run`" + ` process: channels actually occupied, in-flight calls,
-CPS configured and CPS observed (measured between two refreshes). Those come
-from the run_state heartbeat the dialer persists every 5 s. A heartbeat older
-than 15 s marks a dead process, and more than one fresh heartbeat means several
-` + "`run`" + ` processes are dialing the same campaign: --max-channels is per process,
-so the real channel count doubles.`,
+--watch redraws the same frame in place every --interval, like top: the header
+never scrolls away. It also adds the counters that only exist inside the ` + "`run`" + `
+process (channels actually occupied, in-flight calls, CPS observed) read from the
+run_state heartbeat the dialer persists every 5 s. A heartbeat older than 15 s
+marks a dead process, and more than one fresh heartbeat means several ` + "`run`" + `
+processes are dialing the same campaign, which doubles the real channel count
+because --max-channels is per process.
+
+When stdout is not a terminal (a pipe, a log file, CI) the screen is not
+redrawn: --watch appends one compact line per sample and prints the full frame
+once, on exit.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			st, err := a.requireStore()
@@ -94,77 +118,138 @@ so the real channel count doubles.`,
 				return fmt.Errorf("--interval must be > 0")
 			}
 			out := cmd.OutOrStdout()
-			ctx := commandContext(cmd)
+			width := terminalWidth()
 
-			render := func(prev *statusSample) (*statusSample, error) {
+			// causes is cached across refreshes: the ranking changes far more
+			// slowly than the counters around it.
+			var (
+				causes       []store.HangupCauseStat
+				causesAt     time.Time
+				causesFailed int
+				causesInit   bool
+			)
+
+			collect := func(prev *statusSample) (statusView, *statusSample, error) {
 				now := time.Now().UTC()
-				c, err := st.ResolveCampaign(ctx, campaignRef)
+				c, err := st.ResolveCampaign(commandContext(cmd), campaignRef)
 				if err != nil {
-					return nil, err
+					return statusView{}, nil, err
 				}
-				stats, err := st.CampaignStats(ctx, c.ID)
+				stats, err := st.CampaignStats(commandContext(cmd), c.ID)
 				if err != nil {
-					return nil, err
+					return statusView{}, nil, err
 				}
-				runs, fresh, err := liveRunStates(ctx, st, c.ID, now)
+				runs, fresh, err := liveRunStates(commandContext(cmd), st, c.ID, now)
 				if err != nil {
-					return nil, err
+					return statusView{}, nil, err
 				}
-				rate, err := st.CallRateSince(ctx, c.ID, now.Add(-statusRateWindow))
+				rate, err := st.CallRateSince(commandContext(cmd), c.ID, now.Add(-statusRateWindow))
 				if err != nil {
-					return nil, err
+					return statusView{}, nil, err
 				}
-				pendingHooks, deadHooks, err := st.WebhookQueueDepth(ctx)
+				pendingHooks, deadHooks, err := st.WebhookQueueDepth(commandContext(cmd))
 				if err != nil {
-					return nil, err
+					return statusView{}, nil, err
+				}
+				if !causesInit || stats.Failed != causesFailed || now.Sub(causesAt) >= causesCacheTTL {
+					causes, err = st.TopHangupCauses(commandContext(cmd), c.ID, 3)
+					if err != nil {
+						return statusView{}, nil, err
+					}
+					causesAt, causesFailed, causesInit = now, stats.Failed, true
 				}
 
+				finalized := stats.Total - stats.Pending - stats.InProgress
+				if finalized < 0 {
+					finalized = 0
+				}
 				v := statusView{
 					Campaign:     c,
 					Stats:        stats,
 					Runs:         runs,
 					Fresh:        fresh,
+					Finalized:    finalized,
+					Answered:     stats.Interested + stats.AnsweredNoDtm,
 					Rate:         rate,
 					Window:       statusRateWindow,
+					Causes:       causes,
+					CausesAt:     causesAt,
 					HooksPending: pendingHooks,
 					HooksDead:    deadHooks,
 					Now:          now,
 				}
-				next := &statusSample{at: now, originated: freshOriginated(runs, now)}
+				next := &statusSample{at: now, originated: freshOriginated(runs, now), finalized: finalized}
 				if prev != nil {
 					if dt := now.Sub(prev.at).Seconds(); dt > 0.5 {
 						v.Observed = float64(next.originated-prev.originated) / dt
 						v.ObservedSet = true
+						if delta := next.finalized - prev.finalized; delta >= 0 {
+							v.FinalizedPerSec = float64(delta) / dt
+							v.FinalizedRateSet = true
+						}
 					}
 				}
-				if watch && isTerminal(out) {
-					fmt.Fprint(out, "\x1b[H\x1b[2J")
+				if !v.FinalizedRateSet && v.Window > 0 {
+					// One-shot mode has no previous sample: fall back to the
+					// call_logs window, which is the best available estimate.
+					v.FinalizedPerSec = float64(v.Rate.Total) / v.Window.Seconds()
+					v.FinalizedRateSet = v.FinalizedPerSec > 0
 				}
-				printStatus(out, v)
-				return next, nil
+				if stats.Pending == 0 {
+					v.Eta, v.EtaSet = 0, true
+				} else if v.FinalizedRateSet && v.FinalizedPerSec > 0 {
+					seconds := float64(stats.Pending) / v.FinalizedPerSec
+					v.Eta, v.EtaSet = time.Duration(seconds*float64(time.Second)), true
+				}
+				return v, next, nil
 			}
 
 			if !watch {
-				_, err := render(nil)
-				return err
+				v, _, err := collect(nil)
+				if err != nil {
+					return err
+				}
+				printStatus(out, v, width)
+				return nil
 			}
 
 			// Copied from `run`: Ctrl-C must stop the watch loop cleanly instead
 			// of printing a stack trace.
-			ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+			ctx, stop := signal.NotifyContext(commandContext(cmd), syscall.SIGINT, syscall.SIGTERM)
 			defer stop()
 
+			interactive := isInteractive(out)
+			f := newFrame(out, width)
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
-			var prev *statusSample
+
+			var (
+				prev    *statusSample
+				last    statusView
+				hasLast bool
+			)
 			for {
-				next, err := render(prev)
+				v, next, err := collect(prev)
 				if err != nil {
+					if interactive {
+						f.finish()
+					}
 					return err
 				}
-				prev = next
+				prev, last, hasLast = next, v, true
+				if interactive {
+					f.draw(buildStatusLines(v, width))
+				} else {
+					fmt.Fprintln(out, compactStatusLine(v))
+				}
 				select {
 				case <-ctx.Done():
+					if interactive {
+						f.finish()
+					} else if hasLast {
+						// Keep the whole report in the log, once.
+						printStatus(out, last, width)
+					}
 					return nil
 				case <-ticker.C:
 				}
@@ -172,16 +257,17 @@ so the real channel count doubles.`,
 		},
 	}
 	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (required)")
-	cmd.Flags().BoolVar(&watch, "watch", false, "refresh the view until Ctrl-C")
+	cmd.Flags().BoolVar(&watch, "watch", false, "redraw the dashboard until Ctrl-C")
 	cmd.Flags().DurationVar(&interval, "interval", 5*time.Second, "refresh interval for --watch")
 	return cmd
 }
 
-// statusSample is the previous refresh, kept only to derive the observed CPS from
-// the delta of the originated counter.
+// statusSample is the previous refresh, kept to derive the observed CPS and the
+// finalization rate from the delta of two counters.
 type statusSample struct {
 	at         time.Time
 	originated int
+	finalized  int
 }
 
 // freshOriginated sums the originated counter of the live runs only: a stale row
@@ -194,21 +280,6 @@ func freshOriginated(runs []store.RunState, now time.Time) int {
 		}
 	}
 	return total
-}
-
-// isTerminal reports whether out is a character device. Screen clearing is only
-// safe there; a redirected output or a test buffer gets appended blocks instead
-// of an escape sequence.
-func isTerminal(out io.Writer) bool {
-	f, ok := out.(*os.File)
-	if !ok {
-		return false
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
 }
 
 // channelCap is the channel ceiling to compare the live calls against: the
@@ -233,174 +304,290 @@ func liveCap(r store.RunState, c *store.Campaign) int {
 	return c.MaxChannels
 }
 
-// printStatus renders the whole view. Every block is derived from the store
-// snapshot except the run block, which needs the heartbeat.
-func printStatus(out io.Writer, v statusView) {
-	c := v.Campaign
+// asr is the Answer Seizure Ratio of the finalized attempts: how many of the
+// calls that ended were actually picked up.
+func (v statusView) asr() float64 {
+	if v.Finalized == 0 {
+		return 0
+	}
+	return float64(v.Answered) / float64(v.Finalized)
+}
+
+// conversion is the share of answered calls that pressed 1, which is the only
+// useful denominator for a lead: over the whole list it always looks tiny.
+func (v statusView) conversion() float64 {
+	if v.Answered == 0 {
+		return 0
+	}
+	return float64(v.Stats.Interested) / float64(v.Answered)
+}
+
+// printStatus writes the whole frame as plain lines, which is what a redirected
+// output, a test or the last sample of a compact watch gets.
+func printStatus(out io.Writer, v statusView, width int) {
+	if width <= 0 {
+		width = defaultWidth
+	}
+	for _, line := range buildStatusLines(v, width) {
+		fmt.Fprintln(out, line)
+	}
+}
+
+// compactStatusLine is the one-line form used by --watch when stdout is not a
+// terminal: it keeps the file grep-able instead of repeating a 15-line block.
+func compactStatusLine(v statusView) string {
+	eta := "unknown"
+	if v.EtaSet {
+		if v.Stats.Pending == 0 {
+			eta = "done"
+		} else {
+			eta = formatETA(v.Eta)
+		}
+	}
+	cps := "n/a"
+	if v.ObservedSet {
+		cps = fmt.Sprintf("%.2f", v.Observed)
+	}
+	return fmt.Sprintf("%s campaign=%s finalized=%s/%s live=%d/%d cps=%s asr=%s eta=%s",
+		v.Now.Format("2006-01-02T15:04:05Z"), v.Campaign.Name,
+		humanCount(v.Finalized), humanCount(v.Stats.Total),
+		v.Stats.Ringing+v.Stats.InCall, v.channelCap(),
+		cps, percent(v.asr()), eta)
+}
+
+// buildStatusLines lays the view out as a fixed frame: a two-line header, the
+// progress bar, the live pipeline, the outcomes and the health block with the
+// actionable ratios.
+func buildStatusLines(v statusView, width int) []string {
 	if v.Now.IsZero() {
 		v.Now = time.Now().UTC()
 	}
-	fmt.Fprintf(out, "campaign: %s (id %d)\n", c.Name, c.ID)
-	fmt.Fprintf(out, "created:  %s\n", c.CreatedAt.Format("2006-01-02 15:04:05Z"))
-	fmt.Fprintf(out, "sampled:  %s\n\n", v.Now.Format("2006-01-02 15:04:05Z"))
+	c := v.Campaign
+	lines := make([]string, 0, 24)
 
-	batch := c.BatchSize
-	if batch <= 0 {
-		batch = c.MaxChannels * 2
+	// --- header (2 lines) -------------------------------------------------
+	name := c.Name
+	if runeLen(name) > 32 {
+		name = truncate(name, 32)
 	}
-	fmt.Fprintln(out, "configuration")
-	fmt.Fprintf(out, "  cps:           %s\n", formatCPS(c.CPS))
-	fmt.Fprintf(out, "  max-channels:  %d (per process)\n", c.MaxChannels)
-	fmt.Fprintf(out, "  batch-size:    %d (claims ahead of the channel semaphore)\n", batch)
-	fmt.Fprintf(out, "  call-timeout:  %s\n\n", formatSeconds(c.CallTimeout))
+	lines = append(lines, truncate(fmt.Sprintf("GOIVR MONITOR │ %s (id: %d) │ Created: %s │ Sampled: %s",
+		name, c.ID, c.CreatedAt.Format("15:04:05Z"), v.Now.Format("15:04:05Z")), width))
+	lines = append(lines, truncate(fmt.Sprintf("Config: CPS=%.1f (obs: %s) │ MaxCh=%d │ Batch=%d │ Timeout=%s │ %s",
+		c.CPS, observedCPS(v), c.MaxChannels, batchSize(c), formatSeconds(c.CallTimeout), runSummary(v)), width))
+	lines = append(lines, "")
 
-	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "LEADS\tCOUNT\tSHARE")
-	row := func(label string, count int) {
-		share := 0.0
-		if v.Stats.Total > 0 {
-			share = float64(count) / float64(v.Stats.Total) * 100
-		}
-		fmt.Fprintf(w, "%s\t%d\t%.1f%%\n", label, count, share)
+	// --- progress ---------------------------------------------------------
+	done := 0.0
+	if v.Stats.Total > 0 {
+		done = float64(v.Finalized) / float64(v.Stats.Total)
 	}
-	row("total", v.Stats.Total)
-	row("pending", v.Stats.Pending)
-	row("in progress (DIALING+RINGING+IN_CALL)", v.Stats.InProgress)
-	row("  in queue, no channel yet (DIALING)", v.Stats.Dialing)
-	row("  ringing (RINGING)", v.Stats.Ringing)
-	row("  answered (IN_CALL)", v.Stats.InCall)
-	row("pressed 1", v.Stats.Interested)
-	row("answered, no 1", v.Stats.AnsweredNoDtm)
-	row("no answer", v.Stats.NoAnswer)
-	row("busy", v.Stats.Busy)
-	row("failed", v.Stats.Failed)
-	fmt.Fprintf(w, "webhooks queued (all campaigns)\t%d\t\n", v.HooksPending)
-	fmt.Fprintf(w, "webhooks dead (all campaigns)\t%d\t\n", v.HooksDead)
-	if err := w.Flush(); err != nil {
-		return
+	eta := "ETA unknown"
+	switch {
+	case v.Stats.Pending == 0 && v.Stats.Total > 0:
+		eta = "done"
+	case v.EtaSet:
+		eta = "ETA ~" + formatETA(v.Eta)
 	}
+	progressPrefix := "PROGRESS  ["
+	progressSuffix := fmt.Sprintf("] %s  (%s / %s finalized │ %s)",
+		percent(done), humanCount(v.Finalized), humanCount(v.Stats.Total), eta)
+	lines = append(lines, barLine(progressPrefix, progressSuffix, done, width))
+	lines = append(lines, "")
 
+	// --- live pipeline ----------------------------------------------------
 	live := v.Stats.Ringing + v.Stats.InCall
 	cap := v.channelCap()
-	fmt.Fprintf(out, "\nlive calls (RINGING+IN_CALL): %d of %d channels\n", live, cap)
-	fmt.Fprintf(out, "claims waiting for a channel (DIALING): %d\n", v.Stats.Dialing)
+	occ := 0.0
+	if cap > 0 {
+		occ = float64(live) / float64(cap)
+	}
+	lines = append(lines, fmt.Sprintf("LIVE PIPELINE (%s active claims)", humanCount(v.Stats.InProgress)))
+	lines = append(lines, barLine("  Channels: [",
+		fmt.Sprintf("] %d/%d (%s)   Queue waiting channel: %s",
+			live, cap, percent(occ), humanCount(v.Stats.Dialing)), occ, width))
+	lines = append(lines, fmt.Sprintf("  Ringing:  %s   │  In IVR (Answered): %s",
+		humanCount(v.Stats.Ringing), humanCount(v.Stats.InCall)))
 	if v.Stats.Dialing > cap {
-		// Expected, not a problem: the batch is claimed ahead of the semaphore.
-		fmt.Fprintf(out, "  (%d > %d is normal: the batch is claimed before the channel is free)\n",
-			v.Stats.Dialing, cap)
+		// Expected, not a problem: the batch is claimed before a slot is free.
+		lines = append(lines, truncate(fmt.Sprintf(
+			"  Queue ahead of the semaphore: %s claims vs %d channels (normal: the batch is claimed first)",
+			humanCount(v.Stats.Dialing), cap), width))
 	}
+	lines = append(lines, "")
 
-	printRuns(out, v)
-	printRate(out, v)
-	printWarnings(out, v, live, cap)
-}
+	// --- outcomes + health (two columns) ----------------------------------
+	// Labels stay short on purpose: the two columns share one row, and a long
+	// label on the left is what pushes the actionable ratios off the screen.
+	health := []string{
+		fmt.Sprintf("ASR (Answer Rate):   %s", percent(v.asr())),
+		fmt.Sprintf("Conversion (of ans): %s", percent(v.conversion())),
+		fmt.Sprintf("Observed CPS:        %s", strings.TrimSpace(cpsLine(v))),
+		fmt.Sprintf("Webhooks Queued:     %s", humanCount(v.HooksPending)),
+		fmt.Sprintf("Webhooks Dead:       %s", humanCount(v.HooksDead)),
+	}
+	outcomes := []string{
+		fmt.Sprintf("[★] Pressed 1:       %s (%s ans / %s tot)",
+			humanCount(v.Stats.Interested), percent(v.conversion()), percent(share(v.Stats.Interested, v.Stats.Total))),
+		fmt.Sprintf("[·] Answered (no 1): %s (%s)",
+			humanCount(v.Stats.AnsweredNoDtm), percent(share(v.Stats.AnsweredNoDtm, v.Stats.Total))),
+		fmt.Sprintf("[·] No Answer:       %s (%s)",
+			humanCount(v.Stats.NoAnswer), percent(share(v.Stats.NoAnswer, v.Stats.Total))),
+		fmt.Sprintf("[·] Busy:            %s (%s)",
+			humanCount(v.Stats.Busy), percent(share(v.Stats.Busy, v.Stats.Total))),
+		fmt.Sprintf("[!] Failed:          %s (%s fin)",
+			humanCount(v.Stats.Failed), percent(share(v.Stats.Failed, v.Finalized))),
+	}
+	leftWidth := width * 48 / 100
+	if leftWidth < 34 {
+		leftWidth = 34
+	}
+	if leftWidth > 50 {
+		leftWidth = 50
+	}
+	const gap = "  "
+	rightWidth := width - leftWidth - len(gap)
+	headLine := pad(fmt.Sprintf("OUTCOMES (Finalized: %s)", humanCount(v.Finalized)), leftWidth) +
+		gap + fmt.Sprintf("HEALTH & RATES (Last %s: %s)", shortWindow(v.Window), humanCount(v.Rate.Total))
+	lines = append(lines, truncate(headLine, width))
+	for i := 0; i < len(outcomes) || i < len(health); i++ {
+		left, right := "", ""
+		if i < len(outcomes) {
+			left = outcomes[i]
+		}
+		if i < len(health) {
+			right = health[i]
+		}
+		// Truncate each column before joining so the right one is never cut
+		// mid-number by the frame width.
+		lines = append(lines, pad(truncate("  "+left, leftWidth), leftWidth)+gap+truncate(right, rightWidth))
+	}
+	// The cause ranking needs the whole width: three causes with their share do
+	// not fit in a half column, and it is the line that decides whether the
+	// problem is the data or the carrier.
+	lines = append(lines, truncate("  Top Causes: "+causeSummary(v.Causes, v.Stats.Failed), width))
 
-// printRuns renders the run_state heartbeats, marking the dead ones.
-func printRuns(out io.Writer, v statusView) {
-	fmt.Fprintln(out, "\nrun processes")
-	if len(v.Runs) == 0 {
-		fmt.Fprintln(out, "  none: no `goivr run` has published a heartbeat (never started, or finished cleanly)")
-		return
-	}
-	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "  PID\tSTATE\tAGE\tCHANNELS\tIN_FLIGHT\tORIGINATED\tINTERESTED\tCOMPLETED")
-	for _, r := range v.Runs {
-		age := v.Now.Sub(r.HeartbeatAt)
-		state := "live"
-		if age > runHeartbeatTTL {
-			state = "STALE"
+	if warnings := statusWarnings(v, live, cap); len(warnings) > 0 {
+		lines = append(lines, "")
+		for _, w := range warnings {
+			lines = append(lines, truncate("⚠ "+w, width))
 		}
-		fmt.Fprintf(w, "  %d\t%s\t%s\t%d/%d\t%d\t%d\t%d\t%d\n",
-			r.PID, state, age.Round(time.Second), r.SlotsUsed, liveCap(r, v.Campaign),
-			r.InFlight, r.Originated, r.Interested, r.Completed)
-	}
-	_ = w.Flush()
-}
-
-// printRate shows the CPS the campaign is configured with, the one measured
-// between two refreshes and the attempts that finished inside the window.
-func printRate(out io.Writer, v statusView) {
-	fmt.Fprintln(out, "\nrate")
-	fmt.Fprintf(out, "  cps configured:   %s\n", formatCPS(v.Campaign.CPS))
-	if v.ObservedSet {
-		fmt.Fprintf(out, "  cps observed:     %.2f (originated between refreshes)\n", v.Observed)
-	} else if v.Fresh > 0 {
-		fmt.Fprintln(out, "  cps observed:     measuring (needs a second refresh: use --watch)")
-	} else {
-		fmt.Fprintln(out, "  cps observed:     no live run to measure")
-	}
-	fmt.Fprintf(out, "  attempts in last %s: %d\n", formatSeconds(v.Window), v.Rate.Total)
-	if len(v.Rate.ByOutcome) > 0 {
-		outcomes := make([]string, 0, len(v.Rate.ByOutcome))
-		for outcome := range v.Rate.ByOutcome {
-			outcomes = append(outcomes, outcome)
-		}
-		sort.Strings(outcomes)
-		parts := make([]string, 0, len(outcomes))
-		for _, outcome := range outcomes {
-			label := outcome
-			if label == "" {
-				label = "(empty)"
-			}
-			parts = append(parts, fmt.Sprintf("%s=%d", label, v.Rate.ByOutcome[outcome]))
-		}
-		for _, line := range wrapParts(parts, 72) {
-			fmt.Fprintf(out, "    %s\n", line)
-		}
-	}
-}
-
-// printWarnings states the three situations where the counters above lie about
-// the real concurrency.
-func printWarnings(out io.Writer, v statusView, live, cap int) {
-	var warnings []string
-	if v.Fresh == 0 && len(v.Runs) > 0 {
-		warnings = append(warnings, fmt.Sprintf("no live run: %d stale heartbeat(s) from a killed process, cleaned by the next `run`", len(v.Runs)))
-	}
-	if v.Fresh > 1 {
-		warnings = append(warnings, fmt.Sprintf("%d run processes on this campaign: --max-channels is per process, so up to %d real channels", v.Fresh, v.Fresh*cap))
-	}
-	if live > cap {
-		warnings = append(warnings, fmt.Sprintf("live calls (%d) exceed max-channels (%d): another process may be dialing, or AMI events are missing (check read=all)", live, cap))
-	}
-	if len(warnings) == 0 {
-		return
-	}
-	fmt.Fprintln(out, "\nwarnings")
-	for _, w := range warnings {
-		fmt.Fprintf(out, "  - %s\n", w)
-	}
-}
-
-// wrapParts joins key=value fragments into lines of at most width bytes.
-func wrapParts(parts []string, width int) []string {
-	var (
-		lines []string
-		line  string
-	)
-	for _, p := range parts {
-		if line == "" {
-			line = p
-			continue
-		}
-		if len(line)+len(p)+2 > width {
-			lines = append(lines, line)
-			line = p
-			continue
-		}
-		line += "  " + p
-	}
-	if line != "" {
-		lines = append(lines, line)
 	}
 	return lines
+}
+
+// statusWarnings lists the situations where the counters misrepresent the real
+// concurrency.
+func statusWarnings(v statusView, live, cap int) []string {
+	var out []string
+	if v.Fresh == 0 && len(v.Runs) > 0 {
+		out = append(out, fmt.Sprintf("no live run: %d stale heartbeat(s) from a killed process, cleaned by the next `run`", len(v.Runs)))
+	}
+	if v.Fresh > 1 {
+		out = append(out, fmt.Sprintf("%d run processes on this campaign: --max-channels is per process, so up to %d real channels", v.Fresh, v.Fresh*cap))
+	}
+	if live > cap {
+		out = append(out, fmt.Sprintf("live calls (%d) exceed max-channels (%d): another process may be dialing, or AMI events are missing (check read=all)", live, cap))
+	}
+	return out
+}
+
+// runSummary renders the PID block of the header: one process, several of them,
+// or none at all.
+func runSummary(v statusView) string {
+	if len(v.Runs) == 0 {
+		return "PID=— (no live run)"
+	}
+	live := make([]store.RunState, 0, len(v.Runs))
+	for _, r := range v.Runs {
+		if v.Now.Sub(r.HeartbeatAt) <= runHeartbeatTTL {
+			live = append(live, r)
+		}
+	}
+	if len(live) == 0 {
+		return fmt.Sprintf("PID=— (%d stale heartbeat(s))", len(v.Runs))
+	}
+	first := live[0]
+	s := fmt.Sprintf("PID=%d (up %s)", first.PID, (v.Now.Sub(first.StartedAt)).Round(time.Second))
+	if extra := len(live) - 1; extra > 0 {
+		s += fmt.Sprintf(" +%d more (!)", extra)
+	}
+	return s
+}
+
+// observedCPS renders the CPS measured between two refreshes, or why it is not
+// available.
+func observedCPS(v statusView) string {
+	if v.ObservedSet {
+		return fmt.Sprintf("%.1f", v.Observed)
+	}
+	if v.Fresh > 0 {
+		return "measuring"
+	}
+	return "n/a"
+}
+
+// cpsLine renders the "observed / configured" pair of the health block.
+func cpsLine(v statusView) string {
+	if v.ObservedSet {
+		return fmt.Sprintf("%.2f / %s", v.Observed, formatCPS(v.Campaign.CPS))
+	}
+	if v.Fresh > 0 {
+		return fmt.Sprintf("measuring / %s", formatCPS(v.Campaign.CPS))
+	}
+	return fmt.Sprintf("n/a / %s", formatCPS(v.Campaign.CPS))
+}
+
+// causeSummary renders the top hangup causes, each with its share over the
+// failed attempts. It is the block that tells a dirty lead list apart from a
+// saturated trunk.
+func causeSummary(causes []store.HangupCauseStat, failed int) string {
+	if len(causes) == 0 {
+		return "none yet"
+	}
+	parts := make([]string, 0, len(causes))
+	for _, c := range causes {
+		value := c.Value
+		if runeLen(value) > 18 {
+			value = truncate(value, 18)
+		}
+		parts = append(parts, fmt.Sprintf("%s(%s)", value, percent(share(c.Count, failed))))
+	}
+	return strings.Join(parts, " ")
+}
+
+// batchSize is the effective claim size: the configured one, or the dialer
+// default of 2x the channel cap when setup left it at 0.
+func batchSize(c *store.Campaign) int {
+	if c.BatchSize > 0 {
+		return c.BatchSize
+	}
+	return c.MaxChannels * 2
+}
+
+// share is a safe count/total ratio.
+func share(count, total int) float64 {
+	if total <= 0 {
+		return 0
+	}
+	return float64(count) / float64(total)
+}
+
+// shortWindow renders the lookback window for the block header.
+func shortWindow(d time.Duration) string {
+	if d <= 0 {
+		return "0s"
+	}
+	if d%time.Hour == 0 {
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dm", int(d.Minutes()))
 }
 
 // formatCPS renders a call rate, spelling out the disabled cap instead of
 // printing a misleading 0.00.
 func formatCPS(cps float64) string {
 	if cps <= 0 {
-		return "unlimited (0)"
+		return "unlimited"
 	}
 	return fmt.Sprintf("%.2f", cps)
 }

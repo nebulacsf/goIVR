@@ -301,6 +301,57 @@ func (s *Store) ListCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogRow
 	return out, rows.Err()
 }
 
+// HangupCauseStat is one row of the "why did calls fail" ranking: the Asterisk
+// hangup cause and how many attempts ended with it.
+type HangupCauseStat struct {
+	Value string
+	Count int
+}
+
+// TopHangupCauses ranks the hangup causes of a campaign, most frequent first.
+// It is what tells a dirty lead list (a dominant CAUSE 1 / unallocated number)
+// apart from a saturated trunk (a burst of CAUSE 34 / congestion), which is the
+// difference between fixing the data and fixing the carrier.
+//
+// The empty cause is labelled "(none)" instead of being dropped: a run that
+// gains final states without a Hangup (a rejected Originate, the shutdown
+// watchdog) would otherwise hide half of the story.
+func (s *Store) TopHangupCauses(ctx context.Context, campaignID int64, limit int) ([]HangupCauseStat, error) {
+	if limit <= 0 {
+		limit = 3
+	}
+	q := `SELECT hangup_cause, COUNT(*) AS n FROM call_logs`
+	args := make([]any, 0, 2)
+	if campaignID > 0 {
+		q += ` WHERE campaign_id = ?`
+		args = append(args, campaignID)
+	}
+	q += ` GROUP BY hangup_cause ORDER BY n DESC, hangup_cause LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: top hangup causes: %w", err)
+	}
+	defer rows.Close()
+
+	var out []HangupCauseStat
+	for rows.Next() {
+		var (
+			value string
+			n     int
+		)
+		if err := rows.Scan(&value, &n); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(value) == "" {
+			value = "(none)"
+		}
+		out = append(out, HangupCauseStat{Value: value, Count: n})
+	}
+	return out, rows.Err()
+}
+
 // ListWebhookRows returns webhook_queue rows, most recent first. A zero
 // campaignID searches every campaign.
 func (s *Store) ListWebhookRows(ctx context.Context, campaignID int64, phone string, limit int) ([]WebhookRow, error) {

@@ -157,9 +157,10 @@ Causas por orden de probabilidad, y cómo confirmarlas:
    arranque del segundo deja el `WARN` `another goivr run is already dialing this
    campaign`.
 3. **AMI sin `read=all`**: si faltan eventos, los leads se quedan en `DIALING`
-   teniendo canal, no se liberan slots hasta `--call-timeout` y el bloque
-   `run processes` muestra `CHANNELS` pegado al máximo con `live calls` bajo.
-   Busca `call expired without a final AMI event` en el log.
+   teniendo canal, no se liberan slots hasta `--call-timeout`, así que la barra
+   de `LIVE PIPELINE` (`Channels`) sigue pegada al máximo mientras
+   `In IVR (Answered)` no sube. Busca `call expired without a final AMI event`
+   en el log.
 4. **Restos de un run matado**: `DIALING` huérfano que solo se limpia al arrancar
    el siguiente `run`; `status` lo delata con un latido `STALE`.
 
@@ -170,9 +171,19 @@ goivr status --campaign promo --watch          # refresco cada 5 s
 goivr status --campaign promo --interval 2s    # más fino, más carga de lectura
 ```
 
-Compara `live calls (RINGING+IN_CALL)` con los `CHANNELS` del proceso: si ambos
-están en el máximo y `DIALING` es el resto, no hay nada roto. Para ver los canales
-reales desde Asterisk, `asterisk -rx "core show channels count"`.
+Lee el panel así: si la barra de `LIVE PIPELINE` está al máximo
+(`Channels: [████] 100/100`), `Queue waiting channel` es el resto reclamado y
+`In IVR (Answered)` avanza, no hay nada roto. Y si `Top Causes` lo domina una
+única causa, el problema es de troncal o de lista, no de concurrencia:
+
+| `Top Causes` dominante | Lectura | Acción |
+| --- | --- | --- |
+| `Unallocated number`, `No route to destination` | lista sucia: números inexistentes o mal formados | limpiar el CSV; revisar `--number-prefix` |
+| `Normal Congestion` | troncal saturada o carrier rechazando por capacidad | bajar `--cps` / `--max-channels` |
+| `Call rejected` | bloqueo o política del carrier (From no autorizado) | revisar `--originator` y el acuerdo |
+| `(none)` | cierres sin `Hangup`: `Originate` rechazado o watchdog | `--log-level debug`; `read=all` |
+
+Para ver los canales reales desde Asterisk, `asterisk -rx "core show channels count"`.
 
 ## Consultas SQLite de inspección
 

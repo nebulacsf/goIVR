@@ -1,0 +1,173 @@
+# Operación y escalado
+
+Cómo dimensionar una campaña, qué pasa con la base de datos y los webhooks, y
+cómo integrarse con un PBX ya en producción.
+
+## Dimensionar CPS y canales
+
+Los dos límites son independientes y responden a preguntas distintas:
+
+| Flag | Limita | Qué protege |
+| --- | --- | --- |
+| `--max-channels` | Llamadas simultáneas en vuelo | La RAM del proceso, la CPU de Asterisk y la capacidad del trunk |
+| `--cps` | Llamadas originadas por segundo | Al proveedor y al propio Asterisk (ráfagas de `Originate`) |
+
+Regla práctica para no encolar canales en Asterisk ni saturar el trunk:
+
+```
+--cps ≈ --max-channels / duración_media_esperada_en_segundos
+```
+
+Ejemplos con una duración media de 20 s:
+
+| `--max-channels` | `--cps` razonable | Efecto |
+| --- | --- | --- |
+| 5 | 0.25 | Una llamada cada 4 s; trunk pequeño o en pruebas |
+| 20 | 1 | Régimen típico de campaña con un solo trunk |
+| 100 | 5 | Requiere trunk con capacidad y Asterisk dimensionado |
+
+El limitador es **estricto** (token bucket con ráfaga de 1): nunca sale un grupo de
+llamadas de golpe al arrancar, ni siquiera al reanudar una campaña. `--cps 0`
+desactiva el límite, útil en laboratorio y peligroso en producción.
+
+Antes de escalar, comprueba la capacidad real del trunk:
+
+```bash
+asterisk -rx "core show channels count"
+asterisk -rx "sip show peer Concentratrunk3"     # o: pjsip show endpoint <endpoint>
+```
+
+## Consumo de recursos
+
+El proceso mantiene en memoria únicamente el estado de las llamadas en vuelo
+(`map[ActionID]` y `map[Uniqueid]` en el correlacionador): unas decenas de bytes
+por canal. Todo lo demás vive en SQLite. Con `--max-channels 100` el consumo es de
+unos pocos MB más el runtime de Go; no crece con el tamaño de la campaña.
+
+Las suscripciones AMI tienen cola con tamaño fijo (4096 eventos); un consumidor
+lento **descarta** eventos en lugar de bloquear al lector del socket, y los
+descartes se cuentan (`events_dropped` en el log final).
+
+## Un solo `run` por campaña
+
+El claim de leads es atómico (`UPDATE … WHERE state = 'PENDING'`), lo que evita
+que dos procesos reclamen el mismo lead. Pero eso **no** convierte la ejecución en
+segura: dos `run` sobre la misma campaña duplican la presión sobre el trunk, cada
+uno con su propio limitador de CPS, y ninguno de los dos ve los canales del otro.
+Configura `Restart=on-failure` y un único servicio, no varios.
+
+Para escalar en volumen, la vía es una campaña por instancia (o varias bases y
+trunks separados), no varios procesos sobre la misma campaña.
+
+## La base de datos
+
+- **WAL y `busy_timeout`**: la base se abre con `journal_mode(WAL)`,
+  `busy_timeout(5000)` y `synchronous(NORMAL)`. Los lectores (`status`, `export`)
+  no bloquean al escritor (`run`), así que puedes consultar el progreso en vivo.
+- **Ficheros**: junto a `goivr.db` aparecen `goivr.db-wal` y `goivr.db-shm`. Son
+  normales; **no** los borres con el proceso activo.
+- **Permisos**: `chmod 600 goivr.db` (contiene teléfonos y payloads).
+- **Copia de seguridad**: con el proceso parado basta copiar `goivr.db`. En
+  caliente, usa la API de backup de SQLite (`sqlite3 goivr.db ".backup copia.db"`),
+  nunca `cp` a pelo sobre una base en WAL.
+- **Crecimiento**: `call_logs` acumula una fila por intento. En campañas grandes
+  conviene purgar historia antigua:
+
+  ```sql
+  DELETE FROM call_logs WHERE finished_at < strftime('%Y-%m-%dT%H:%M:%SZ','now','-90 days');
+  VACUUM;
+  ```
+
+## Webhooks
+
+Cada lead que pulsa `1` escribe un job en `webhook_queue` **antes** de intentar el
+`POST`. Un `POST` se considera entregado con cualquier `2xx`; el resto es fallo y
+programa un reintento con backoff persistido:
+
+| Intento fallido | Espera antes del siguiente |
+| --- | --- |
+| 1.º | 1 minuto |
+| 2.º | 5 minutos |
+| 3.º | 30 minutos |
+| 4.º | 30 minutos |
+| 5.º | se marca `DEAD` |
+
+Estados de un job: `PENDING` → `SENDING` → `SENT`, o `PENDING` → … → `DEAD`.
+
+Al arrancar, los jobs que quedaron en `SENDING` (proceso muerto a mitad de envío)
+vuelven a `PENDING`, y al apagar se drena la cola hasta 30 s.
+
+Reinserción manual de un job `DEAD` (por ejemplo tras arreglar el endpoint):
+
+```sql
+UPDATE webhook_queue
+SET state = 'PENDING', attempts = 0, next_attempt_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+WHERE state = 'DEAD';
+```
+
+Inspección rápida:
+
+```bash
+sqlite3 goivr.db "SELECT state, COUNT(*) FROM webhook_queue GROUP BY state;"
+sqlite3 goivr.db "SELECT id, lead_id, attempts, last_error FROM webhook_queue WHERE state='DEAD';"
+```
+
+Si no configuraste `--webhook` ni `webhook_url` en la campaña, el lead se marca
+`INTERESTED_1` igualmente y **no** se encola nada: la cola no se llena de jobs
+imposibles de entregar.
+
+## Secretos
+
+- Prefiere `GOIVR_AMI_SECRET` (variable de entorno o `EnvironmentFile` de systemd)
+  antes que `--ami-secret`: el flag queda en el historial del shell y en
+  `ps`/`/proc/<pid>/cmdline`.
+- Con `EnvironmentFile=/etc/goivr.env` y `chmod 600`, el secreto no aparece en el
+  fichero de unidad. Ver [instalacion.md](instalacion.md#despliegue-con-systemd).
+- Rotación: cambia el `secret` en `manager.conf` y en la unidad, `manager reload`,
+  reinicia el servicio. El `run` reconecta y re-hace `Login` con el secreto nuevo;
+  no hace falta reiniciar Asterisk.
+- El socket AMI viaja en texto plano: si `goivr` no corre en el mismo host, usa un
+  túnel. Ver [configuracion.md](configuracion.md#managerconf--el-usuario-ami).
+
+## Integración con Vicidial
+
+Hay dos formas de usar `goivr` sobre un Asterisk que ya opera Vicidial:
+
+### Modo directo (soportado)
+
+`goivr` origina contra el peer, igual que haría el dialplan, y entrega la llamada
+contestada a su propio contexto de IVR:
+
+```bash
+goivr run --campaign promo --trunk SIP/Concentratrunk3 --number-prefix 69 \
+  --context ivr-marca1 --exten s --cps 1 --max-channels 5
+```
+
+Consecuencias que hay que tener presentes:
+
+- El prefijo del dialplan hay que replicarlo con `--number-prefix` (o dejando el
+  número ya formateado en el CSV). Ver
+  [configuracion.md](configuracion.md#prefijo-de-ruta-troncales-que-lo-exigen).
+- Te saltas el `AGI(agi://127.0.0.1:4577/call_log)`: esas llamadas no aparecen en
+  los reportes de Vicidial. Sí aparecen en el CDR de Asterisk y en la base de
+  `goivr`.
+- No lances `goivr` sobre un trunk que el marcador predictivo de Vicidial esté
+  saturando: cada uno tiene su propio control de ritmo y el trunk es compartido.
+- El `manager.conf` de Vicidial puede regenerarse desde la interfaz web; verifica
+  el usuario AMI después de cada cambio de administración.
+
+### Modo a través del dialplan (no soportado en esta versión)
+
+Reutilizar el patrón `_652.` con `Dial()` + AGI exigiría `--trunk Local` y
+correlación por `Linkedid`, porque la pata interna del canal `Local` tiene otro
+`Uniqueid`. Ver
+[arquitectura.md](arquitectura.md#limitación-canales-local).
+
+## Próximos pasos (fuera de la Fase 1)
+
+- Panel web/API sobre la misma base de datos.
+- Reintentos de leads `BUSY`/`NO_ANSWER` con límite configurable de intentos.
+- Métricas Prometheus (`/metrics`) del dialer y de la cola de webhooks.
+- Firma HMAC de los webhooks.
+- Correlación por `Linkedid` para soportar canales `Local` y dialplans con `Dial()`.
+- `--channel-template` para trunks cuyo formato de canal no sea `<trunk>/<phone>`.

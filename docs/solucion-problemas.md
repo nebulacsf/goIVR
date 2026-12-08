@@ -1,0 +1,125 @@
+# Solución de problemas
+
+Guía de incidentes: qué está fallando, por qué y qué comando lo confirma. Para el
+detalle de configuración, ver [configuracion.md](configuracion.md); para el diseño,
+[arquitectura.md](arquitectura.md).
+
+## Tabla rápida
+
+| Síntoma | Causa probable | Acción |
+| --- | --- | --- |
+| `could not reach AMI at …` | manager deshabilitado, `bindaddr` incorrecto, firewall o credenciales | `asterisk -rx "manager show settings"`; comprobar `nc <host> 5038` |
+| `ami: login rejected: Authentication failed` | `secret` o usuario inexistente en `manager.conf` | `asterisk -rx "manager show user goivr"`; revisar que Vicidial no regeneró el fichero |
+| `ami: login rejected` con credenciales correctas | falta el permiso de lectura o el usuario está en otro `manager.conf` incluido | revisar los `#include` de `manager.conf`; `manager show user goivr` |
+| Leads `FAILED` en bloque | trunk mal escrito (`PJSIP/…` vs `SIP/…`) o peer caído | `asterisk -rx "pjsip show endpoints"` / `sip show peers`; `core show channels` |
+| `Originate` rechazado con `CHANUNAVAIL` | trunk sin registrar, o prefijo de ruta ausente | `sip show peer Concentratrunk3`; probar `--number-prefix`; comparar con `--dry-run` |
+| Todos los leads `FAILED` con causa `shutdown` | se cerró el proceso con canales vivos y venció `--drain-timeout` | subir `--drain-timeout` o `TimeoutStopSec` de systemd |
+| Nunca aparece `pressed 1` | audio con `Playback` en vez de `Background`, o falta `Set(MARCA_UNO=1)` | revisar `extensions.conf`; `--log-level debug` muestra los `VarSet` |
+| Se oye silencio al contestar | prompt en codec no soportado (`.gsm` sin `codec_gsm`, o `g729`) | usar `.ulaw`/`.alaw`/`.wav` 8 kHz; `core show channel <canal>` |
+| Leads atascados en `DIALING`/`IN_CALL` con el proceso muerto | `kill -9` o caída de la máquina: no hubo cierre limpio | relanzar `run`: la reversión de transitorios los devuelve a `PENDING` |
+| `campaign "x" does not exist` | falta `--create` en el primer import | `goivr import --campaign x --file leads.csv --create` |
+| `no usable phone numbers found` | CSV con cabecera rara o números por debajo de `--min-digits` | `goivr import … --dry-run --min-digits 3` para ver qué se descarta |
+| Prefijo con espacios en el canal | `--number-prefix ' 69 '` en versiones antiguas | ya se normaliza; comprueba con `run --dry-run` |
+| Webhooks en `DEAD` | endpoint caído más de 5 intentos | revisar `last_error`; reencolar con el `UPDATE` de abajo |
+| `database is locked` | dos procesos escribiendo en la misma base sin WAL | asegurar `journal_mode=WAL`; un solo `run` por campaña |
+
+## Diagnóstico en Asterisk
+
+```bash
+asterisk -rx "manager show settings"        # puerto y bindaddr efectivos
+asterisk -rx "manager show user goivr"      # permisos read/write del usuario
+asterisk -rx "core show channels count"     # cuántos canales hay vivos ahora
+asterisk -rx "core show channels verbose"   # quién está en cada canal
+asterisk -rx "sip show peers"               # troncales sip_up / sip_down
+asterisk -rx "pjsip show endpoints"         # equivalentes PJSIP
+asterisk -rx "sip show peer Concentratrunk3"  # estado y codecs de un peer concreto
+asterisk -rx "dialplan show ivr-marca1"     # confirmar que el contexto existe
+asterisk -rx "core show function CHANNEL"   # sanity de funciones del dialplan
+```
+
+Ver el flujo AMI en directo (equivalente a lo que ve goivr con `--log-level debug`):
+
+```bash
+asterisk -rx "manager show connected"
+asterisk -rx "core set verbose 3"
+tail -f /var/log/asterisk/full | grep -Ei 'VarSet|DTMFEnd|Hangup|Originate'
+```
+
+Si `dialplan show ivr-marca1` dice que el contexto no existe, el `Originate` se
+acepta y la llamada muere al contestar: el lead acabará en `FAILED` o `NO_ANSWER`
+sin haber oído nada.
+
+## Consultas SQLite de inspección
+
+```bash
+# reparto de estados de la campaña
+sqlite3 goivr.db "SELECT state, COUNT(*) FROM leads GROUP BY state ORDER BY 2 DESC;"
+
+# teléfonos y motivos de los fallos
+sqlite3 goivr.db "SELECT phone, last_uniqueid FROM leads WHERE state='FAILED' LIMIT 20;"
+
+# últimos intentos con causa de colgado
+sqlite3 goivr.db "SELECT phone, outcome, hangup_cause, finished_at
+                  FROM call_logs ORDER BY id DESC LIMIT 20;"
+
+# webhooks muertos y su error
+sqlite3 goivr.db "SELECT id, phone, attempts, last_error FROM webhook_queue WHERE state='DEAD';"
+
+# cola pendiente
+sqlite3 goivr.db "SELECT state, COUNT(*) FROM webhook_queue GROUP BY state;"
+
+# reencolar a mano los muertos (tras arreglar el endpoint)
+sqlite3 goivr.db "UPDATE webhook_queue
+                  SET state='PENDING', attempts=0,
+                      next_attempt_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                  WHERE state='DEAD';"
+
+# devolver a PENDING un lead concreto para volver a marcarlo
+sqlite3 goivr.db "UPDATE leads SET state='PENDING' WHERE phone='5551234567';"
+
+# comprobar que el índice de claim se usa
+sqlite3 goivr.db "EXPLAIN QUERY PLAN
+                  SELECT id FROM leads WHERE campaign_id=1 AND state='PENDING' ORDER BY id LIMIT 20;"
+```
+
+Que la última salga `USING INDEX idx_leads_campaign_state` es lo esperado; si sale
+un `SCAN`, el esquema no se aplicó (revisar `PRAGMA user_version`).
+
+## Preguntas frecuentes
+
+**¿Puedo lanzar dos `run` sobre la misma campaña?**
+No. El claim `UPDATE … WHERE state='PENDING'` es atómico y evita el doble marcado
+del mismo lead, pero dos procesos duplican la presión sobre el trunk sin ganar
+velocidad. Ver [operacion.md](operacion.md#un-solo-run-por-campaña).
+
+**Maté el proceso con `kill -9` y hay leads en `IN_CALL`. ¿Están perdidos?**
+No. Al arrancar, `run` revierte `DIALING`/`RINGING`/`IN_CALL` a `PENDING`. Los
+`call_logs` de esos intentos se quedan sin fila de cierre, que es lo esperado.
+
+**¿Se puede reimportar el mismo CSV?**
+Sí, y es inocuo: `UNIQUE(campaign_id, phone)` hace que todo salga como
+*duplicates skipped*. Para añadir números nuevos basta con un CSV con solo los
+nuevos.
+
+**¿Por qué el lead quedó `ANSWERED_NO_DTMF` si el cliente dice que pulsó 1?**
+Dos causas típicas: el audio usaba `Playback` (bloquea el canal, el dígito no
+llega a la extensión `1`), o `dtmfmode` no es `rfc2833` en el peer. En ambos casos
+no hay ni `DTMFEnd` ni `VarSet`, así que goivr no puede saberlo.
+
+**¿El webhook se envía en el momento o al colgar?**
+En el momento: `markInterested` corre en cuanto llega el `DTMFEnd`/`VarSet`, antes
+del `Hangup`. El estado final del lead se escribe al colgar.
+
+**¿Qué pasa si no configuro `--webhook`?**
+El lead se marca `INTERESTED_1` igualmente, pero no se encola ningún job: así la
+cola no se llena de filas imposibles de entregar.
+
+**¿El prefijo de número se guarda?**
+No. `--number-prefix` es configuración de la ejecución y hay que pasarlo en cada
+`run`. La base guarda siempre el número importado, que es lo que devuelve
+`export`.
+
+**¿Puedo usar `--trunk Local` para reutilizar mi dialplan de Vicidial?**
+Hoy no de forma fiable: el correlacionador empareja por `Uniqueid` y la pata
+interna del canal `Local` trae otro. Ver
+[arquitectura.md](arquitectura.md#limitación-canales-local).

@@ -576,19 +576,30 @@ lead ya está en el estado pedido, el comando no escribe nada.
 
 ---
 
-## `export` — resultados a CSV
+## `export` — resultados e histórico a CSV
 
 ```bash
 goivr export --campaign promo-enero --out resultados.csv
 goivr export --campaign promo-enero --only-interested --out interesados.csv
 # 41 rows written to interesados.csv
+
+# Histórico de llamadas por fecha, cruzando todas las campañas:
+goivr export --since 2026-06-01 --until 2026-06-01 --out llamadas_junio1.csv
+# 200000 rows written to llamadas_junio1.csv
 ```
+
+Dos modos según los flags: sin `--since`/`--until` exporta los leads de una
+campaña (`--campaign` obligatorio); con ellos exporta el histórico de
+`call_logs`, donde `--campaign` pasa a ser opcional (sin ella, todas las
+campañas).
 
 | Flag | Default | Descripción |
 | --- | --- | --- |
-| `--campaign` | — | ID o nombre de campaña (obligatorio) |
+| `--campaign` | — | ID o nombre de campaña (obligatorio sin fechas, opcional con ellas) |
 | `--out` | — | CSV de destino (obligatorio; se sobrescribe) |
-| `--only-interested` | `false` | Solo leads en estado `INTERESTED_1` |
+| `--only-interested` | `false` | Solo leads en estado `INTERESTED_1` (modo leads) |
+| `--since` | — | Cambia a modo histórico: llamadas iniciadas en esta fecha o después (`YYYY-MM-DD` o RFC3339) |
+| `--until` | — | Llamadas iniciadas antes de esta fecha; un día pelado significa su medianoche siguiente, exclusivo |
 
 ### Formato del CSV de exportación
 
@@ -606,6 +617,50 @@ phone,name,state,attempts,interested_at,last_uniqueid
 | `attempts` | Número de intentos finalizados |
 | `interested_at` | Timestamp RFC3339 del momento en que pulsó `1` (vacío si no) |
 | `last_uniqueid` | Último `Uniqueid` de Asterisk asociado al lead |
+
+### Modo por fecha: histórico de `call_logs`
+
+```bash
+# Ayer completo, todas las campañas (receta para un cron):
+goivr export --since $(date -d yesterday +%F) --until $(date -d yesterday +%F) --out ayer.csv
+
+# Un día con frontera local (México, UTC-6):
+goivr export --since 2026-06-01T06:00:00Z --until 2026-06-02T06:00:00Z --out mx_junio1.csv
+```
+
+Con `--since` (y opcionalmente `--until`) el comando exporta cada intento de
+llamada registrado en `call_logs` dentro de la ventana, sin límite de filas y
+en orden cronológico de inserción. Un `YYYY-MM-DD` pelado significa su día UTC
+completo (`--since` → `T00:00:00Z`, `--until` → medianoche del día siguiente,
+exclusivo), así que la misma fecha en ambos flags exporta ese día entero; un
+timestamp RFC3339 da una ventana exacta. `--campaign` es opcional en este
+modo: sin ella se cruzan todas las campañas, y la consulta es un escaneo
+completo de `call_logs` (segundos con cientos de miles de filas).
+`--only-interested` no aplica a filas de llamada y da error si se combina con
+fechas.
+
+### Formato del CSV de llamadas
+
+```csv
+id,campaign,campaign_id,lead_id,phone,name,action_id,uniqueid,outcome,hangup_cause,started_at,finished_at,duration_s
+3,marca1-2026-06-01,1,1,5527781448,Ana,act-42,1780318924.47,INTERESTED_1,Normal Clearing,2026-06-01T09:02:07Z,2026-06-01T09:02:47Z,40
+```
+
+| Columna | Contenido |
+| --- | --- |
+| `id` | Identificador de la fila en `call_logs`; el CSV va en este orden |
+| `campaign` / `campaign_id` | Nombre e id de la campaña que originó la llamada |
+| `lead_id` | Identificador del lead en `leads` |
+| `phone` / `name` | Teléfono y nombre del lead (contexto del JOIN, sin segunda consulta) |
+| `action_id` / `uniqueid` | Identificadores del intento: ActionID de AMI y `Uniqueid` de Asterisk |
+| `outcome` | Estado final del intento (`INTERESTED_1`, `ANSWERED_NO_DTMF`, `NO_ANSWER`, `BUSY`, `FAILED`) |
+| `hangup_cause` | Causa de Asterisk (`Cause-txt`), vacía si no hubo Hangup |
+| `started_at` / `finished_at` | Inicio y fin del intento, RFC3339 UTC |
+| `duration_s` | `finished_at - started_at` en segundos enteros, vacía si falta un extremo |
+
+`duration_s` es la señal que distingue un buzón corto de un humano que
+escuchó el IVR, el mismo criterio que un análisis externo aplica sobre un
+registro histórico de llamadas.
 
 ---
 

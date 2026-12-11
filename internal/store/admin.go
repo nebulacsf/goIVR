@@ -35,12 +35,14 @@ type LeadRow struct {
 }
 
 // CallLogRow is one row of call_logs joined with the campaign name and the
-// phone number, which is what makes an audit of a single number possible.
+// lead phone, which is what makes an audit of a single number possible.
+// ExportCallLogs also fills LeadName so a dump needs no second query.
 type CallLogRow struct {
 	CallLog
 	ID           int64
 	CampaignName string
 	Phone        string
+	LeadName     string
 }
 
 // WebhookRow is a webhook_queue row joined with the campaign name. The payload
@@ -68,13 +70,15 @@ type LeadFilter struct {
 	Limit      int
 }
 
-// CallLogFilter narrows ListCallLogs. A zero CampaignID means "any campaign".
+// CallLogFilter narrows ListCallLogs and ExportCallLogs. A zero CampaignID
+// means "any campaign".
 type CallLogFilter struct {
 	CampaignID int64
 	Phone      string // partial match against the stored number
 	Outcome    string
 	Since      string // inclusive lower bound, date or full timestamp
-	Limit      int
+	Until      string // exclusive upper bound, date or full timestamp
+	Limit      int    // ignored by ExportCallLogs: a dump is never truncated
 }
 
 // ResetOptions configures ResetLeads.
@@ -266,6 +270,10 @@ func (s *Store) ListCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogRow
 		where = append(where, "cl.started_at >= ?")
 		args = append(args, since)
 	}
+	if until := normalizeUntil(f.Until); until != "" {
+		where = append(where, "cl.started_at < ?")
+		args = append(args, until)
+	}
 	q := `SELECT cl.id, cl.campaign_id, cl.lead_id, cl.action_id, cl.uniqueid, cl.outcome,
 	             cl.hangup_cause, cl.started_at, cl.finished_at, c.name, l.phone
 	      FROM call_logs cl
@@ -292,6 +300,61 @@ func (s *Store) ListCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogRow
 		)
 		if err := rows.Scan(&r.ID, &r.CampaignID, &r.LeadID, &r.ActionID, &r.Uniqueid, &r.Outcome,
 			&r.HangupCause, &started, &finished, &r.CampaignName, &r.Phone); err != nil {
+			return nil, err
+		}
+		r.StartedAt, _ = time.Parse(timeLayout, started)
+		r.FinishedAt, _ = time.Parse(timeLayout, finished)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ExportCallLogs returns every dial attempt matching the filter, oldest first
+// and with no row cap: it backs `goivr export --since/--until`, the bulk dump
+// an external pipeline consumes. Unlike ListCallLogs it never truncates
+// (CallLogFilter.Limit is ignored) and orders by insertion id, so the file is
+// chronological and stable. Only CampaignID, Since and Until narrow the dump;
+// a zero CampaignID crosses every campaign.
+func (s *Store) ExportCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogRow, error) {
+	where := make([]string, 0, 3)
+	args := make([]any, 0, 4)
+	if f.CampaignID > 0 {
+		where = append(where, "cl.campaign_id = ?")
+		args = append(args, f.CampaignID)
+	}
+	if since := normalizeSince(f.Since); since != "" {
+		where = append(where, "cl.started_at >= ?")
+		args = append(args, since)
+	}
+	if until := normalizeUntil(f.Until); until != "" {
+		where = append(where, "cl.started_at < ?")
+		args = append(args, until)
+	}
+	q := `SELECT cl.id, cl.campaign_id, cl.lead_id, cl.action_id, cl.uniqueid, cl.outcome,
+	             cl.hangup_cause, cl.started_at, cl.finished_at, c.name, l.phone, l.name
+	      FROM call_logs cl
+	      JOIN campaigns c ON c.id = cl.campaign_id
+	      JOIN leads l ON l.id = cl.lead_id`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY cl.id"
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: export call logs: %w", err)
+	}
+	defer rows.Close()
+
+	var out []CallLogRow
+	for rows.Next() {
+		var (
+			r        CallLogRow
+			started  string
+			finished string
+		)
+		if err := rows.Scan(&r.ID, &r.CampaignID, &r.LeadID, &r.ActionID, &r.Uniqueid, &r.Outcome,
+			&r.HangupCause, &started, &finished, &r.CampaignName, &r.Phone, &r.LeadName); err != nil {
 			return nil, err
 		}
 		r.StartedAt, _ = time.Parse(timeLayout, started)
@@ -605,6 +668,25 @@ func normalizeSince(raw string) string {
 		return ""
 	case 10: // YYYY-MM-DD
 		return raw + "T00:00:00Z"
+	default:
+		return raw
+	}
+}
+
+// normalizeUntil turns a date or a full timestamp into the exclusive upper
+// bound of the storage layout. A bare YYYY-MM-DD means the whole day, so it
+// becomes the next day's midnight; a full timestamp is used exactly as given.
+func normalizeUntil(raw string) string {
+	raw = strings.TrimSpace(raw)
+	switch len(raw) {
+	case 0:
+		return ""
+	case 10: // YYYY-MM-DD: the day after, exclusive
+		day, err := time.Parse("2006-01-02", raw)
+		if err != nil {
+			return raw
+		}
+		return day.AddDate(0, 0, 1).Format("2006-01-02") + "T00:00:00Z"
 	default:
 		return raw
 	}

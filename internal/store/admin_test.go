@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -338,6 +339,16 @@ func TestListCallLogsFilters(t *testing.T) {
 	if rows, err := st.ListCallLogs(ctx, CallLogFilter{Since: past}); err != nil || len(rows) != 1 {
 		t.Fatalf("since filter = %d rows, err=%v, want 1", len(rows), err)
 	}
+
+	// The exclusive upper bound is wired into the list view too: a timestamp
+	// just before the call excludes it, a bare future day still admits it.
+	recent := time.Now().UTC().Add(-time.Hour).Format(timeLayout)
+	if none, err := st.ListCallLogs(ctx, CallLogFilter{Until: recent}); err != nil || len(none) != 0 {
+		t.Fatalf("until filter before the call = %d rows, err=%v, want 0", len(none), err)
+	}
+	if rows, err := st.ListCallLogs(ctx, CallLogFilter{Until: future}); err != nil || len(rows) != 1 {
+		t.Fatalf("until filter = %d rows, err=%v, want 1", len(rows), err)
+	}
 	_ = leads
 }
 
@@ -380,5 +391,112 @@ func TestAllLeadStatesCoversEveryValidState(t *testing.T) {
 	}
 	if len(AllLeadStates()) != 9 {
 		t.Fatalf("AllLeadStates returned %d states, want 9", len(AllLeadStates()))
+	}
+}
+
+// seedExportCampaign fills one campaign with a single lead and n call logs,
+// one minute apart, so range, campaign and ordering assertions share a fixture.
+func seedExportCampaign(t *testing.T, st *Store, name string, start time.Time, n int) *Campaign {
+	t.Helper()
+	ctx := context.Background()
+	c, err := st.EnsureCampaign(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "555" + name, Name: name}}); err != nil {
+		t.Fatal(err)
+	}
+	leads, err := st.ListLeads(ctx, LeadFilter{CampaignID: c.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < n; i++ {
+		at := start.Add(time.Duration(i) * time.Minute)
+		if err := st.InsertCallLog(ctx, CallLog{
+			CampaignID: c.ID, LeadID: leads[0].ID,
+			Uniqueid:    fmt.Sprintf("uid-%s-%d", name, i),
+			Outcome:     string(StateNoAnswer), HangupCause: "No answer",
+			StartedAt: at, FinishedAt: at.Add(35 * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return c
+}
+
+func TestExportCallLogsRangeCampaignAndNoCap(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	dayOne := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
+	seedExportCampaign(t, st, "uno", dayOne, 3)
+	dayTwo := dayOne.AddDate(0, 0, 1)
+	cDos := seedExportCampaign(t, st, "dos", dayTwo, 2)
+
+	all, err := st.ExportCallLogs(ctx, CallLogFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 5 {
+		t.Fatalf("export returned %d rows, want 5", len(all))
+	}
+	for i := 1; i < len(all); i++ {
+		if all[i-1].ID >= all[i].ID {
+			t.Fatalf("rows not chronological: id %d then %d", all[i-1].ID, all[i].ID)
+		}
+	}
+	if all[0].CampaignName != "uno" || all[0].Phone != "555uno" || all[0].LeadName != "uno" {
+		t.Fatalf("joined row = %+v, want campaign uno with its lead context", all[0])
+	}
+
+	// The same bare date on both bounds means "that whole UTC day".
+	dayOneRows, err := st.ExportCallLogs(ctx, CallLogFilter{Since: "2026-06-01", Until: "2026-06-01"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dayOneRows) != 3 {
+		t.Fatalf("day one export = %d rows, want 3", len(dayOneRows))
+	}
+
+	campRows, err := st.ExportCallLogs(ctx, CallLogFilter{CampaignID: cDos.ID, Since: "2026-06-02", Until: "2026-06-03"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(campRows) != 2 || campRows[0].CampaignName != "dos" {
+		t.Fatalf("campaign export = %+v, want the 2 rows of campaign dos", campRows)
+	}
+
+	// A dump is never truncated: ListCallLogs honours its limit, ExportCallLogs
+	// ignores it and still returns every row.
+	capped, err := st.ListCallLogs(ctx, CallLogFilter{Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(capped) != 2 {
+		t.Fatalf("list with limit 2 = %d rows", len(capped))
+	}
+
+	// Until alone is an upper bound with no lower bound: a bare day admits
+	// that day whole and stops before its next midnight, so day two is out.
+	onlyUntil, err := st.ExportCallLogs(ctx, CallLogFilter{Until: "2026-06-01"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(onlyUntil) != 3 {
+		t.Fatalf("until-only export = %d rows, want the 3 of day one", len(onlyUntil))
+	}
+}
+
+func TestNormalizeUntil(t *testing.T) {
+	cases := map[string]string{
+		"":                     "",
+		"2026-06-01":           "2026-06-02T00:00:00Z",
+		"2026-12-31":           "2027-01-01T00:00:00Z",
+		"  2026-06-01  ":       "2026-06-02T00:00:00Z",
+		"2026-06-01T12:30:00Z": "2026-06-01T12:30:00Z",
+	}
+	for raw, want := range cases {
+		if got := normalizeUntil(raw); got != want {
+			t.Errorf("normalizeUntil(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }

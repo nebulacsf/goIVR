@@ -23,7 +23,7 @@ goivr [--db ruta] <comando> [flags]
 | `lookup` | Ficha completa de un número: lead + llamadas + webhooks | `goivr lookup --phone 600111222` |
 | `reset` | Devuelve los leads de una campaña a `PENDING` para remarcar | `goivr reset --campaign promo --dry-run` |
 | `set-state` | Fuerza el estado de **un** lead | `goivr set-state --campaign promo --phone 600111222 --state PENDING` |
-| `export` | Vuelca los leads de una campaña a CSV | `goivr export --campaign promo --only-interested --out interesados.csv` |
+| `export` | Vuelca los leads de una campaña o, con `--since`/`--until`, el histórico de `call_logs` por fecha (todas las campañas si no se pasa `--campaign`) | `goivr export --since $(date -d yesterday +%F) --until $(date -d yesterday +%F) --out ayer.csv` |
 | `version` | Imprime la versión del binario | `goivr version` |
 
 ## Flags globales

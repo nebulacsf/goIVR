@@ -13,7 +13,7 @@ goivr [--db ruta] <comando> [flags]
 | Comando | Qué hace | Ejemplo |
 | --- | --- | --- |
 | `init` | Crea el fichero SQLite y aplica el esquema (idempotente) | `goivr init` |
-| `import` | Carga números desde un CSV en una campaña | `goivr import --campaign promo --file leads.csv --create` |
+| `import` | Carga números desde uno o varios CSV en una campaña | `goivr import --campaign promo --create dir/*.csv` |
 | `setup` | Guarda **toda** la configuración de la campaña sin marcar | `goivr setup --campaign promo --trunk PJSIP/troncal_salida --cps 5` |
 | `run` | Marca los leads `PENDING` con la configuración guardada y entrega los webhooks | `goivr run --campaign promo --yes` |
 | `status` | Progreso de **una** campaña (contadores por estado) y canales vivos; `--watch` lo refresca | `goivr status --campaign promo --watch` |

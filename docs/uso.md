@@ -48,13 +48,34 @@ goivr import --campaign promo-enero --file leads.csv --create
 # malformed rows skipped: 3
 ```
 
-| Flag | Default | Descripción |
+Varios ficheros de una vez: las rutas van como argumentos posicionales y el glob
+lo expande el shell.
+
+```bash
+goivr import --campaign promo-enero --create enero/*.csv
+# campaign: promo-enero (id 1)
+# files: 3
+# inserted: 3180
+# duplicates skipped: 220
+# malformed rows skipped: 7
+# per file:
+#   enero/lunes.csv: parsed 1200, inserted 1180, duplicates 20, malformed 3
+#   enero/martes.csv: parsed 1300, inserted 1200, duplicates 100, malformed 2
+#   enero/miercoles.csv: parsed 900, inserted 800, duplicates 100, malformed 2
+```
+
+Si la ruta lleva comodines y llega sin expandir (glob entrecomillado, `cron`,
+Windows), `goivr` la expande con `filepath.Glob`; un patrón que no casa con nada
+es un error explícito, no un silencio.
+
+| Flag / argumento | Default | Descripción |
 | --- | --- | --- |
 | `--campaign` | — | Nombre de la campaña (obligatorio) |
-| `--file` | — | CSV de entrada (obligatorio) |
+| *(argumentos)* | — | Rutas CSV, una o varias (`dir/*.csv`) |
+| `--file` | — | CSV de entrada; alias compatible y repetible |
 | `--create` | `false` | Crea la campaña si no existe |
 | `--min-digits` | `6` | Descarta números con menos dígitos que esto |
-| `--dry-run` | `false` | Solo parsea y reporta; no escribe en la base |
+| `--dry-run` | `false` | Solo parsea y reporta (total y desglose por fichero); no escribe en la base |
 
 ### Formato del CSV de entrada
 

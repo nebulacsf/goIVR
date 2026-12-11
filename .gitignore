@@ -5,3 +5,4 @@ goivr
 *.db-shm
 *.csv
 audios/
+backup/

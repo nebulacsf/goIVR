@@ -85,9 +85,11 @@ clean:
 	rm -f $(BINARY)
 
 deploy:
+	scp ./goivr oceanocc-vicidial:/root/goivr/goivr
 	scp ./goivr oceanocc-vicidial2:/root/goivr/goivr
 
 deploy-audio:
+	scp ./audios/* oceanocc-vicidial:/var/lib/asterisk/sounds
 	scp ./audios/* oceanocc-vicidial2:/var/lib/asterisk/sounds
 
 ## help: list available targets

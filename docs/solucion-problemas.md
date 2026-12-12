@@ -20,9 +20,9 @@ detalle de configuración, ver [configuracion.md](configuracion.md); para el dis
 | Todos los leads `FAILED` con causa `shutdown` | se cerró el proceso con canales vivos y venció `--drain-timeout` | subir `--drain-timeout` o `TimeoutStopSec` de systemd |
 | `originated=1` y `in_flight=1` congelado, `pending` intacto | Asterisk rechazó el `Originate`: no hay canal ni eventos | ver [Originate rechazado](#originate-rechazado-sin-canal-ni-eventos) |
 | `run` termina con `originate rejected by Asterisk` | trunk, contexto, extensión o peer mal configurados | el mensaje incluye el texto de Asterisk; probar con `channel originate` |
-| `call expired without a final AMI event` (WARN) | Asterisk no entregó `Hangup`/`OriginateResponse` o falló la correlación | `--log-level debug`; revisar `read`/`eventfilter` del usuario AMI |
+| `call expired without a final AMI event` (WARN) | Asterisk no entregó `Hangup`/`OriginateResponse` o falló la correlación | `--debug`; revisar `read`/`eventfilter` del usuario AMI |
 | `Hangup for an unbound channel` (WARN) | se perdió el `VarSet` de `LEAD_ID`: el canal nunca se ató a un lead | revisar `eventfilter` y `core set verbose 3` |
-| Nunca aparece `pressed 1` | audio con `Playback` en vez de `Background`, o falta `Set(MARCA_UNO=1)` | revisar `extensions.conf`; `--log-level debug` muestra los `VarSet` |
+| Nunca aparece `pressed 1` | audio con `Playback` en vez de `Background`, o falta `Set(MARCA_UNO=1)` | revisar `extensions.conf`; `--debug` muestra los `VarSet` |
 | Se oye silencio al contestar | prompt en codec no soportado (`.gsm` sin `codec_gsm`, o `g729`) | usar `.ulaw`/`.alaw`/`.wav` 8 kHz; `core show channel <canal>` |
 | Leads atascados en `DIALING`/`IN_CALL` con el proceso muerto | `kill -9` o caída de la máquina: no hubo cierre limpio | relanzar `run`: la reversión de transitorios los devuelve a `PENDING` |
 | `in progress` mucho mayor que `--max-channels` | `DIALING` incluye el lote reclamado antes de tener canal, o hay dos `run` sobre la campaña | `goivr status --campaign x --watch`: ver [in progress vs max-channels](#in-progress-vs-max-channels) |
@@ -47,7 +47,7 @@ asterisk -rx "dialplan show ivr-marca1"     # confirmar que el contexto existe
 asterisk -rx "core show function CHANNEL"   # sanity de funciones del dialplan
 ```
 
-Ver el flujo AMI en directo (equivalente a lo que ve goivr con `--log-level debug`):
+Ver el flujo AMI en directo (equivalente a lo que ve goivr con `--debug`):
 
 ```bash
 asterisk -rx "manager show connected"
@@ -125,7 +125,7 @@ Son dos fallos distintos que en el log se parecen, y el diagnóstico los separa:
 | Qué arreglar | trunk, contexto, extensión o peer | `read`/`eventfilter` del usuario AMI |
 
 Si aparece el `WARN` del watchdog pero el audio sí se reprodujo, el problema está
-en la suscripción AMI, no en el dialplan. Compara con `--log-level debug`, que
+en la suscripción AMI, no en el dialplan. Compara con `--debug`, que
 muestra cada `Newchannel`, `VarSet`, `DTMFEnd` y `Hangup` recibido.
 
 ## In progress vs max-channels
@@ -181,7 +181,7 @@ Lee el panel así: si la barra de `LIVE PIPELINE` está al máximo
 | `Unallocated number`, `No route to destination` | lista sucia: números inexistentes o mal formados | limpiar el CSV; revisar `--number-prefix` |
 | `Normal Congestion` | troncal saturada o carrier rechazando por capacidad | bajar `--cps` / `--max-channels` |
 | `Call rejected` | bloqueo o política del carrier (From no autorizado) | revisar `--originator` y el acuerdo |
-| `(none)` | cierres sin `Hangup`: `Originate` rechazado o watchdog | `--log-level debug`; `read=all` |
+| `(none)` | cierres sin `Hangup`: `Originate` rechazado o watchdog | `--debug`; `read=all` |
 
 Para ver los canales reales desde Asterisk, `asterisk -rx "core show channels count"`.
 

@@ -96,7 +96,7 @@ export GOIVR_AMI_SECRET='...'
   --trunk PJSIP/troncal_salida --context ivr-marca1 --exten s \
   --cps 1 --max-channels 1 \
   --webhook http://127.0.0.1:8080/leads
-./goivr --db ./goivr.db --log-level debug run --campaign prueba
+./goivr --db ./goivr.db --debug run --campaign prueba
 ```
 
 ### 4. Qué debe verse
@@ -142,7 +142,7 @@ printf 'phone\n100\n101\n102\n' > lab.csv
 ./goivr --db /tmp/lab.db setup --campaign lab --trunk Local \
   --context ivr-selftest --exten s --cps 2 --max-channels 2 \
   --webhook http://127.0.0.1:8080/leads
-./goivr --db /tmp/lab.db --log-level debug run --campaign lab --yes
+./goivr --db /tmp/lab.db --debug run --campaign lab --yes
 ```
 
 Los tres leads deben acabar en `INTERESTED_1` y generar tres POST.

@@ -4,7 +4,7 @@ Referencia completa de los comandos de `goivr`. Para el flujo mínimo, ver el
 [README](../README.md); aquí está el detalle de cada flag.
 
 ```bash
-goivr [--db ruta] [--log-level nivel] [--log-format formato] <comando> [flags]
+goivr [--db ruta] [--debug] [--log-level nivel] [--log-format formato] <comando> [flags]
 ```
 
 ## Flags globales
@@ -12,7 +12,8 @@ goivr [--db ruta] [--log-level nivel] [--log-format formato] <comando> [flags]
 | Flag | Default | Descripción |
 | --- | --- | --- |
 | `--db` | `./goivr.db` | Ruta del fichero SQLite. Todos los comandos abren la misma base |
-| `--log-level` | `info` | `debug`, `info`, `warn` o `error` |
+| `--debug` | desactivado | Detalle de depuración: movimientos AMI crudos (`Newchannel`, `VarSet`, `MARCA_UNO`), cada `Originate` aceptado y cada webhook entregado. Gana sobre `--log-level` |
+| `--log-level` | `info` | `debug`, `info`, `warn` o `error`; `debug` es equivalente a `--debug` |
 | `--log-format` | `text` | `text` o `json` (este último para `journald`/agregadores) |
 
 **Convención de salida:** los logs van a **stderr**; los datos (`status`,

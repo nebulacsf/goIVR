@@ -184,7 +184,9 @@ func (d *Dispatcher) deliver(ctx context.Context, item *store.WebhookItem) {
 		if err := d.st.MarkWebhookSent(ctx, item.ID); err != nil {
 			d.log.Error("webhook: could not mark sent", "webhook_id", item.ID, "err", err)
 		}
-		d.log.Info("webhook: delivered", "webhook_id", item.ID, "lead_id", item.LeadID, "phone", item.Phone)
+		// One line per interested lead would be the noisiest thing on screen
+		// during a run; the durable trail is the webhook_queue row itself.
+		d.log.Debug("webhook: delivered", "webhook_id", item.ID, "lead_id", item.LeadID, "phone", item.Phone)
 		return
 	}
 

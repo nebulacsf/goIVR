@@ -220,7 +220,7 @@ func (d *Dialer) Run(ctx context.Context) error {
 		d.clearHeartbeat()
 	}()
 
-	d.log.Info("dialer: starting",
+	d.log.Debug("dialer: starting",
 		"campaign_id", d.cfg.CampaignID,
 		"trunk", d.cfg.Trunk,
 		"context", d.cfg.Context,
@@ -234,7 +234,7 @@ func (d *Dialer) Run(ctx context.Context) error {
 
 	stopProgress()
 	// Stop originating, then give the live channels a bounded window to end.
-	d.log.Info("dialer: no new calls, draining active channels",
+	d.log.Debug("dialer: no new calls, draining active channels",
 		"in_flight", d.corr.InFlight(), "timeout", d.cfg.DrainTimeout)
 	if !d.drain(d.cfg.DrainTimeout) {
 		d.log.Warn("dialer: drain timeout reached, marking remaining calls as FAILED",
@@ -245,11 +245,18 @@ func (d *Dialer) Run(ctx context.Context) error {
 	sub.Close()
 	<-eventsDone
 
-	d.log.Info("dialer: stopped",
+	d.log.Debug("dialer: stopped",
 		"originated", d.originated.Load(),
 		"interested", d.interested.Load(),
 		"completed", d.completed.Load(),
 		"events_dropped", sub.Dropped())
+
+	// A dropped event is a real failure (a lead that may never be classified),
+	// so it must survive the level change that hid the counters above.
+	if dropped := sub.Dropped(); dropped > 0 {
+		d.log.Warn("dialer: AMI events were dropped because the consumer stalled",
+			"events_dropped", dropped)
+	}
 
 	if origErr != nil && !errors.Is(origErr, context.Canceled) && !errors.Is(origErr, context.DeadlineExceeded) {
 		return origErr
@@ -289,7 +296,7 @@ func (d *Dialer) originateLoop(ctx context.Context) error {
 				}
 				continue
 			}
-			d.log.Info("dialer: campaign finished, no pending leads")
+			d.log.Debug("dialer: campaign finished, no pending leads")
 			return nil
 		}
 

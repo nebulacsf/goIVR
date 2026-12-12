@@ -83,6 +83,9 @@ ExecStart=/usr/local/bin/goivr \
     --db /var/lib/goivr/goivr.db \
     --log-format json \
     run --campaign promo-enero --yes
+# Añade --debug solo para un diagnóstico puntual: deja en el journal cada
+# evento AMI, cada Originate y cada webhook entregado. No lo dejes fijo en
+# producción (una campaña grande lo llena de ruido).
 
 # SIGTERM dispara el cierre limpio: deja de originar, drena canales activos
 # (--drain-timeout), entrega los webhooks pendientes y cierra la BD.

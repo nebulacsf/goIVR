@@ -31,7 +31,8 @@ goivr [--db ruta] <comando> [flags]
 | Flag | Default | Descripción |
 | --- | --- | --- |
 | `--db` | `./goivr.db` | Ruta del fichero SQLite; todos los comandos abren la misma base |
-| `--log-level` | `info` | `debug`, `info`, `warn` o `error` |
+| `--debug` | desactivado | Activa el detalle de depuración (movimientos AMI, correlación, cada webhook entregado). **Gana siempre sobre `--log-level`** |
+| `--log-level` | `info` | `debug`, `info`, `warn` o `error`; `debug` equivale a `--debug` y `warn`/`error` reducen todavía más la salida |
 | `--log-format` | `text` | `text` o `json` |
 
 Los logs van a **stderr** y los datos a **stdout**, así que

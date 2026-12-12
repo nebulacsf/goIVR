@@ -24,6 +24,9 @@ type app struct {
 	st     *store.Store
 	logFmt string
 	logLvl string
+	// debug forces debug logging regardless of --log-level: it is the one
+	// switch an operator types when something does not work.
+	debug bool
 }
 
 // Execute builds the command tree and runs it, returning a process exit code.
@@ -63,11 +66,16 @@ Inspect and re-run:
   goivr campaigns                     # every campaign with its counters
   goivr calls --phone 600111222       # audit the calls of one number
   goivr reset --campaign promo        # back to PENDING, INTERESTED_1 kept
-  goivr set-state --campaign promo --phone 600111222 --state PENDING`,
+  goivr set-state --campaign promo --phone 600111222 --state PENDING
+
+Logging: by default the console shows one line per interested lead plus a
+progress line every 15s. Add --debug (any command) to see the raw AMI traffic,
+the correlation decisions and every delivered webhook; it overrides --log-level.
+Logs go to stderr, so stdout stays machine-readable for status and export.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			a.log = newLogger(os.Stderr, a.logLvl, a.logFmt)
+			a.log = newLogger(os.Stderr, resolveLogLevel(a.debug, a.logLvl), a.logFmt)
 			st, err := store.Open(a.dbPath)
 			if err != nil {
 				return err
@@ -84,6 +92,7 @@ Inspect and re-run:
 	}
 
 	root.PersistentFlags().StringVar(&a.dbPath, "db", "./goivr.db", "path to the SQLite database file")
+	root.PersistentFlags().BoolVar(&a.debug, "debug", false, "enable debug logging (overrides --log-level)")
 	root.PersistentFlags().StringVar(&a.logLvl, "log-level", "info", "log level: debug, info, warn, error")
 	root.PersistentFlags().StringVar(&a.logFmt, "log-format", "text", "log format: text or json")
 
@@ -116,20 +125,29 @@ func newVersionCmd() *cobra.Command {
 	}
 }
 
-// newLogger builds the process logger. Logs go to stderr so stdout stays
-// machine-readable for `status` and `export`.
-func newLogger(w *os.File, level, format string) *slog.Logger {
-	var lvl slog.Level
+// resolveLogLevel is the single place that decides the effective level, so the
+// precedence between --debug and --log-level cannot drift between commands.
+// --debug wins over any --log-level value; without it, --log-level is mapped
+// as before, keeping existing units and scripts working unchanged.
+func resolveLogLevel(debug bool, level string) slog.Level {
+	if debug {
+		return slog.LevelDebug
+	}
 	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "debug":
-		lvl = slog.LevelDebug
+		return slog.LevelDebug
 	case "warn", "warning":
-		lvl = slog.LevelWarn
+		return slog.LevelWarn
 	case "error":
-		lvl = slog.LevelError
+		return slog.LevelError
 	default:
-		lvl = slog.LevelInfo
+		return slog.LevelInfo
 	}
+}
+
+// newLogger builds the process logger. Logs go to stderr so stdout stays
+// machine-readable for `status` and `export`.
+func newLogger(w *os.File, lvl slog.Level, format string) *slog.Logger {
 	opts := &slog.HandlerOptions{Level: lvl}
 	if strings.EqualFold(format, "json") {
 		return slog.New(slog.NewJSONHandler(w, opts))

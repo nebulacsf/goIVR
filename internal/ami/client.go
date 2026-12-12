@@ -251,7 +251,9 @@ func (c *Client) serve(ctx context.Context) error {
 	c.mu.Unlock()
 	close(onlineCh)
 
-	c.log.Info("ami: logged in", "addr", c.Addr(), "user", c.cfg.Username)
+	// Debug, not Info: `run` already prints "dialing campaign ... via <addr>",
+	// and a reconnect under a flapping link would otherwise repeat this line.
+	c.log.Debug("ami: logged in", "addr", c.Addr(), "user", c.cfg.Username)
 	c.broadcast(NewMessage("Event", EventConnected, "Addr", c.Addr()))
 
 	pingCtx, stopPing := context.WithCancel(ctx)

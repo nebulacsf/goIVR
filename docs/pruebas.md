@@ -101,14 +101,20 @@ export GOIVR_AMI_SECRET='...'
 
 ### 4. Qué debe verse
 
-En los logs:
+En los logs, **sin `--debug`**, solo transiciones de lead (una línea por
+movimiento, en el mismo formato):
 
 ```
-ami: logged in addr=127.0.0.1:5038 user=goivr
-dialer: originate accepted ... channel=SIP/trunk/...
-dialer: lead pressed 1 lead_id=1 phone=+34600111222 source=dtmf
-webhook: delivered webhook_id=1 lead_id=1
+level=INFO msg="dialer: lead state" lead_id=1 phone=+34600111222 state=DIALING channel=PJSIP/trunk/+34600111222 action_id=goivr-...
+level=INFO msg="dialer: lead state" lead_id=1 phone=+34600111222 state=RINGING uniqueid=...
+level=INFO msg="dialer: lead state" lead_id=1 phone=+34600111222 state=IN_CALL uniqueid=...
+level=INFO msg="dialer: lead pressed 1" lead_id=1 phone=+34600111222 source=dtmf
+level=INFO msg="dialer: lead state" lead_id=1 phone=+34600111222 state=INTERESTED_1 uniqueid=... hangup_cause="Normal Clearing"
 ```
+
+`dialer: progress` aparece cada 15 s mientras haya llamadas en vuelo. Con
+`--debug` se añade el rastro AMI (`ami: logged in`, `Newchannel`, `VarSet`,
+`MARCA_UNO`, `originate accepted`, `webhook: delivered`) y la correlación.
 
 En el listener:
 
@@ -177,8 +183,9 @@ sudo systemctl restart asterisk
 ```
 
 Esperado: `ami: disconnected, retrying ... retry_in=...` con backoff creciente,
-el dialer **deja de reclamar** leads y, al volver, `ami: logged in`. Los leads no
-se pierden.
+el dialer **deja de reclamar** leads y, al volver, la campaña sigue con nuevas
+líneas `dialer: lead state`. Los leads no se pierden. (`ami: logged in` solo se
+ve con `--debug`.)
 
 ### Webhook muerto
 

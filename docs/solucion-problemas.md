@@ -21,7 +21,7 @@ detalle de configuración, ver [configuracion.md](configuracion.md); para el dis
 | `originated=1` y `in_flight=1` congelado, `pending` intacto | Asterisk rechazó el `Originate`: no hay canal ni eventos | ver [Originate rechazado](#originate-rechazado-sin-canal-ni-eventos) |
 | `run` termina con `originate rejected by Asterisk` | trunk, contexto, extensión o peer mal configurados | el mensaje incluye el texto de Asterisk; probar con `channel originate` |
 | `call expired without a final AMI event` (WARN) | Asterisk no entregó `Hangup`/`OriginateResponse` o falló la correlación | `--debug`; revisar `read`/`eventfilter` del usuario AMI |
-| `Hangup for an unbound channel` (WARN) | se perdió el `VarSet` de `LEAD_ID`: el canal nunca se ató a un lead | revisar `eventfilter` y `core set verbose 3` |
+| `Hangup for an unbound channel` (solo con `--debug`) | se perdió el `VarSet` de `LEAD_ID`, o el `Hangup` es de un canal que no es de goivr (normal en un Asterisk compartido) | si aparece junto a `call expired without a final AMI event`, revisar `eventfilter` y `core set verbose 3` |
 | Nunca aparece `pressed 1` | audio con `Playback` en vez de `Background`, o falta `Set(MARCA_UNO=1)` | revisar `extensions.conf`; `--debug` muestra los `VarSet` |
 | Se oye silencio al contestar | prompt en codec no soportado (`.gsm` sin `codec_gsm`, o `g729`) | usar `.ulaw`/`.alaw`/`.wav` 8 kHz; `core show channel <canal>` |
 | Leads atascados en `DIALING`/`IN_CALL` con el proceso muerto | `kill -9` o caída de la máquina: no hubo cierre limpio | relanzar `run`: la reversión de transitorios los devuelve a `PENDING` |

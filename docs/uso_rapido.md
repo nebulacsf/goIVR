@@ -86,4 +86,9 @@ HTTPServer(("127.0.0.1", 8080), H).serve_forever()'
 ./goivr run --campaign promo-test1      # revisa el resumen y escribe y
 ```
 
-Contesta y pulsa `1`. En los logs debes ver `ami: logged in`, `originate accepted`, `lead pressed 1`, `webhook: delivered`; en el listener, el JSON `{"campaign_id":1,"lead_id":1,"phone":"+34600111222","state":"INTERESTED_1",...}`. Cierra con Ctrl-C y comprueba `./goivr status --campaign prueba`.
+Contesta y pulsa `1`. En los logs debes ver las transiciones de ese lead —
+`dialer: lead state` con `state=DIALING`, `RINGING`, `IN_CALL` e `INTERESTED_1`,
+más `dialer: lead pressed 1`; en el listener, el JSON
+`{"campaign_id":1,"lead_id":1,"phone":"+34600111222","state":"INTERESTED_1",...}`.
+Con `--debug` se añaden el rastro AMI y `webhook: delivered`. Cierra con Ctrl-C y
+comprueba `./goivr status --campaign prueba`.

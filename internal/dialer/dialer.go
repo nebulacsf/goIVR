@@ -183,7 +183,9 @@ func (c Config) Channel(phone string) string {
 func (d *Dialer) Run(ctx context.Context) error {
 	defer d.limiter.Stop()
 
-	sub := d.client.Subscribe()
+	// Only the events the correlator consumes: an unfiltered subscription drags
+	// every channel of a shared Asterisk through the buffer for nothing.
+	sub := d.client.Subscribe(correlatorEvents...)
 	d.eventSub = sub
 	eventsDone := make(chan struct{})
 	go func() {
@@ -458,6 +460,9 @@ func (d *Dialer) originate(ctx context.Context, lead store.Lead) error {
 		defer cancel()
 		if revertErr := d.st.RevertLeadToPending(ctx2, lead.ID); revertErr != nil {
 			d.log.Error("dialer: could not revert lead after failed originate", "lead_id", lead.ID, "err", revertErr)
+		} else {
+			logLeadState(d.log, lead.ID, lead.Phone, store.StatePending,
+				"channel", channel, "source", "originate_error", "reason", err.Error())
 		}
 		return err
 	}
@@ -474,13 +479,19 @@ func (d *Dialer) originate(ctx context.Context, lead store.Lead) error {
 		defer cancel()
 		if revertErr := d.st.RevertLeadToPending(ctx2, lead.ID); revertErr != nil {
 			d.log.Error("dialer: could not revert lead after rejected originate", "lead_id", lead.ID, "err", revertErr)
+		} else {
+			logLeadState(d.log, lead.ID, lead.Phone, store.StatePending,
+				"channel", channel, "source", "originate_rejected", "reason", resp.Get("Message"))
 		}
 		return rejectErr
 	}
 
 	d.originated.Add(1)
-	d.log.Debug("dialer: originate accepted",
-		"lead_id", lead.ID, "phone", lead.Phone, "channel", channel, "action_id", actionID)
+	// The lead is already DIALING in SQLite: ClaimPendingLeads flipped it before
+	// this Originate. Logging it here is what gives the console the first line
+	// of every lead, in the same format as the rest of its transitions.
+	logLeadState(d.log, lead.ID, lead.Phone, store.StateDialing,
+		"channel", channel, "action_id", actionID)
 	return nil
 }
 

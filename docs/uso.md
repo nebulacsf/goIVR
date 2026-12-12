@@ -20,6 +20,15 @@ goivr [--db ruta] [--debug] [--log-level nivel] [--log-format formato] <comando>
 `export`, resúmenes de `import`) van a **stdout**. Así `goivr status … | awk`
 funciona sin filtrar líneas de log.
 
+**Qué se ve en pantalla durante `run`:** sin `--debug`, únicamente el movimiento
+de los leads —una línea `dialer: lead state` por transición (`DIALING`,
+`RINGING`, `IN_CALL`, `INTERESTED_1` y el estado final), `dialer: lead pressed 1`
+cuando alguien pulsa `1`, `dialer: progress` cada 15 s y los `WARN`/`ERROR` de
+incidencias. Nada del tráfico AMI de la central: los canales de Vicidial, colas o
+troncales ajenas no producen ninguna línea. Con `--debug` aparecen además los
+movimientos AMI (`Newchannel`, `VarSet`, `MARCA_UNO`), el aceptado de cada
+`Originate`, la correlación y cada webhook entregado.
+
 ---
 
 ## `init` — crear la base de datos

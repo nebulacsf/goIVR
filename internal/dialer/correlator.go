@@ -205,6 +205,26 @@ func (c *Correlator) Active() []store.Lead {
 	return out
 }
 
+// correlatorEvents lists exactly the events Handle understands, plus the two
+// synthetic connection events the dialer needs to gate originating. The dialer
+// subscribes with this list instead of the whole firehose: a busy Asterisk
+// (Vicidial, queues, other trunks) emits far more events than goivr will ever
+// use, and dragging them through the subscriber buffer only costs memory and
+// CPU. It is declared next to the switch below on purpose, so adding a case
+// forces a matching update here.
+var correlatorEvents = []string{
+	"Newchannel",
+	"Newstate",
+	"Up",
+	"VarSet",
+	"DTMFEnd",
+	"DTMFBegin",
+	"OriginateResponse",
+	"Hangup",
+	ami.EventConnected,
+	ami.EventDisconnected,
+}
+
 // Handle consumes one AMI packet. Unknown events are ignored cheaply.
 func (c *Correlator) Handle(ev *ami.Message) {
 	switch ev.Event() {
@@ -257,15 +277,27 @@ func (c *Correlator) onNewState(ev *ami.Message) {
 		return
 	}
 	answered := strings.EqualFold(ev.Get("ChannelStateDesc"), "Up") || ev.Event() == "Up"
+	// Asterisk may report the same answer twice (a Newstate with
+	// ChannelStateDesc=Up and a separate Up event), so only the first one is
+	// persisted and logged.
+	firstAnswer := answered && !st.answered
 	if answered {
 		st.answered = true
 	}
-	leadID := st.leadID
+	// A lead that already pressed 1 is terminal in SQLite: MarkLeadProgress
+	// would be a no-op there, and logging IN_CALL would show a state the
+	// database does not hold (and flip back to INTERESTED_1 at hangup).
+	terminal := st.interest
+	leadID, phone := st.leadID, st.phone
 	c.mu.Unlock()
 
-	if answered {
-		_ = c.st.MarkLeadProgress(context.Background(), leadID, store.StateInCall, uniqueid)
+	if !firstAnswer || terminal {
+		return
 	}
+	if err := c.st.MarkLeadProgress(context.Background(), leadID, store.StateInCall, uniqueid); err != nil {
+		return
+	}
+	logLeadState(c.log, leadID, phone, store.StateInCall, "uniqueid", uniqueid)
 }
 
 // onVarSet is the heart of the correlation: Asterisk emits VarSet for the
@@ -334,9 +366,15 @@ func (c *Correlator) bindUnique(uniqueid string, leadID int64) {
 	}
 	st.uniqueid = uniqueid
 	c.byUnique[uniqueid] = st
+	phone := st.phone
 	c.mu.Unlock()
 
-	_ = c.st.MarkLeadProgress(context.Background(), leadID, store.StateRinging, uniqueid)
+	// The channel now exists in Asterisk and is bound to the lead: this is the
+	// first proof the Originate turned into a real call.
+	if err := c.st.MarkLeadProgress(context.Background(), leadID, store.StateRinging, uniqueid); err != nil {
+		return
+	}
+	logLeadState(c.log, leadID, phone, store.StateRinging, "uniqueid", uniqueid)
 }
 
 // onDTMF detects the "1" through the DTMF stream.
@@ -439,9 +477,13 @@ func (c *Correlator) onHangup(ev *ami.Message) {
 	if st == nil {
 		// The channel was never bound to a lead, so this Hangup cannot close
 		// anything: the usual cause is a lost LEAD_ID VarSet (event filtered or
-		// dropped), and the call will only end via the watchdog. Log it loudly
-		// because from the outside it looks like a call that never finishes.
-		c.log.Warn("ami: Hangup for an unbound channel, no lead to update",
+		// dropped), and the call will only end via the watchdog. Debug, not
+		// Warn: Hangup arrives for every channel of the switch, and a shared
+		// Asterisk (Vicidial, queues, other trunks) hangs up hundreds of
+		// channels goivr never owned, so warning here is background noise. A
+		// call of ours that loses its binding is reported by the watchdog,
+		// which does name a lead.
+		c.log.Debug("ami: Hangup for an unbound channel, no lead to update",
 			"uniqueid", uniqueid,
 			"channel", ev.Get("Channel"),
 			"cause", cause,
@@ -491,6 +533,7 @@ func (c *Correlator) finish(st *callState, final store.LeadState, uniqueid, hang
 		uniqueid = st.uniqueid
 	}
 	leadID, campaignID, actionID, interest := st.leadID, st.campaignID, st.actionID, st.interest
+	phone := st.phone
 	if st.uniqueid != "" {
 		delete(c.byUnique, st.uniqueid)
 	}
@@ -506,6 +549,14 @@ func (c *Correlator) finish(st *callState, final store.LeadState, uniqueid, hang
 
 	if err := c.st.CompleteLead(ctx, leadID, final, uniqueid, interest); err != nil {
 		c.log.Error("dialer: could not persist final state", "lead_id", leadID, "state", final, "err", err)
+	} else {
+		// Same place the state becomes durable, so every closing path (Hangup,
+		// rejected Originate, watchdog, FinishAll) reports the lead exactly once.
+		attrs := []any{"uniqueid", uniqueid}
+		if hangupCause != "" {
+			attrs = append(attrs, "hangup_cause", hangupCause)
+		}
+		logLeadState(c.log, leadID, phone, final, attrs...)
 	}
 	entry := store.CallLog{
 		CampaignID:  campaignID,

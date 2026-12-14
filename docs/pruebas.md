@@ -101,8 +101,9 @@ export GOIVR_AMI_SECRET='...'
 
 ### 4. Qué debe verse
 
-En los logs, **sin `--debug`**, solo transiciones de lead (una línea por
-movimiento, en el mismo formato):
+Por defecto `run` imprime **solo el resumen** y la confirmación: una vez arranca,
+la consola queda muda mientras marca. Para seguir las transiciones de cada lead
+hay que pasar `--log-level info`:
 
 ```
 level=INFO msg="dialer: lead state" lead_id=1 phone=+34600111222 state=DIALING channel=PJSIP/trunk/+34600111222 action_id=goivr-...
@@ -182,10 +183,26 @@ Con `run` activo:
 sudo systemctl restart asterisk
 ```
 
-Esperado: `ami: disconnected, retrying ... retry_in=...` con backoff creciente,
-el dialer **deja de reclamar** leads y, al volver, la campaña sigue con nuevas
-líneas `dialer: lead state`. Los leads no se pierden. (`ami: logged in` solo se
-ve con `--debug`.)
+Esperado: `ami: disconnected, retrying ... retry_in=...` si se lanzó con
+`--log-level warn` o inferior (con el nivel por defecto, `error`, no se imprime),
+el dialer **deja de reclamar** leads y, al volver, la campaña sigue. Los leads no
+se pierden. (`ami: logged in` y las líneas `dialer: lead state` solo se ven con
+`--debug` / `--log-level info`.)
+
+### Parar desde otra terminal (`goivr stop`)
+
+```bash
+./goivr --db ./goivr.db run --campaign prueba --yes &
+sleep 10
+./goivr --db ./goivr.db stop --campaign prueba
+```
+
+Esperado: `stop requested for campaign prueba (id 1): pid <pid>`, después
+`campaign prueba (id 1): pid <pid> stopped`; el `run` deja de originar, drena
+los canales vivos hasta `--drain-timeout`, entrega los webhooks pendientes y sale
+con código 0. La fila de `stop_request` queda consumida, así que un `run`
+posterior no arranca parado. `--dry-run` enseña los PIDs objetivo sin escribir
+nada, y sin `--campaign` se señaliza toda campaña con `run` vivo.
 
 ### Webhook muerto
 

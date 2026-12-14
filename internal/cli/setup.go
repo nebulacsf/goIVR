@@ -213,13 +213,17 @@ $GOIVR_AMI_SECRET, and --ami-secret defaults to that variable too.`,
 			// Warnings never block the write: a campaign without a caller id
 			// still dials, and a campaign without a stored secret still runs
 			// when $GOIVR_AMI_SECRET is set.
+			// Written straight to stderr, not through the logger: with the
+			// default level (error) a Warn would vanish, and these two are
+			// configuration mistakes the operator has to see.
+			errOut := cmd.ErrOrStderr()
 			if cfg.Originator == "" {
-				a.log.Warn("no --originator: calls are presented with Asterisk's default caller id (often Anonymous) and carriers may reject the INVITE with 401/407",
-					"hint", `pass --originator <number> or '--originator "Name" <number>'`)
+				fmt.Fprintln(errOut, "warning: no --originator: calls are presented with Asterisk's default caller id (often Anonymous) and carriers may reject the INVITE with 401/407")
+				fmt.Fprintln(errOut, `         hint: pass --originator <number> or '--originator "Name" <number>'`)
 			}
 			if cfg.AMI.Secret == "" {
-				a.log.Warn("no --ami-secret stored: run will fall back to $GOIVR_AMI_SECRET",
-					"hint", "pass --ami-secret to keep the secret in the database")
+				fmt.Fprintln(errOut, "warning: no --ami-secret stored: run will fall back to $GOIVR_AMI_SECRET")
+				fmt.Fprintln(errOut, "         hint: pass --ami-secret to keep the secret in the database")
 			}
 
 			saved, err := st.UpsertCampaignConfig(ctx, &cfg)

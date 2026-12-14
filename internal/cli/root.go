@@ -68,9 +68,11 @@ Inspect and re-run:
   goivr reset --campaign promo        # back to PENDING, INTERESTED_1 kept
   goivr set-state --campaign promo --phone 600111222 --state PENDING
 
-Logging: by default the console shows one line per interested lead plus a
-progress line every 15s. Add --debug (any command) to see the raw AMI traffic,
-the correlation decisions and every delivered webhook; it overrides --log-level.
+Logging: with the default level (error) a running campaign prints nothing at
+all, so it can be left in screen, in the background or under systemd and polled
+with goivr status. --log-level info adds one line per lead transition and a
+progress line every 15s; --debug (any command) adds the raw AMI traffic, the
+correlation decisions and every delivered webhook, and overrides --log-level.
 Logs go to stderr, so stdout stays machine-readable for status and export.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -93,7 +95,7 @@ Logs go to stderr, so stdout stays machine-readable for status and export.`,
 
 	root.PersistentFlags().StringVar(&a.dbPath, "db", "./goivr.db", "path to the SQLite database file")
 	root.PersistentFlags().BoolVar(&a.debug, "debug", false, "enable debug logging (overrides --log-level)")
-	root.PersistentFlags().StringVar(&a.logLvl, "log-level", "info", "log level: debug, info, warn, error")
+	root.PersistentFlags().StringVar(&a.logLvl, "log-level", "error", "log level: debug, info, warn, error (default error: only failures are printed)")
 	root.PersistentFlags().StringVar(&a.logFmt, "log-format", "text", "log format: text or json")
 
 	root.AddCommand(
@@ -101,6 +103,7 @@ Logs go to stderr, so stdout stays machine-readable for status and export.`,
 		newImportCmd(a),
 		newSetupCmd(a),
 		newRunCmd(a),
+		newStopCmd(a),
 		newStatusCmd(a),
 		newCampaignsCmd(a),
 		newLeadsCmd(a),
@@ -127,8 +130,10 @@ func newVersionCmd() *cobra.Command {
 
 // resolveLogLevel is the single place that decides the effective level, so the
 // precedence between --debug and --log-level cannot drift between commands.
-// --debug wins over any --log-level value; without it, --log-level is mapped
-// as before, keeping existing units and scripts working unchanged.
+// --debug wins over any --log-level value; without it the level is mapped from
+// --log-level, whose default is now error: a normal `run` must not print
+// anything while it dials, and --debug or --log-level info brings the
+// per-lead trace back.
 func resolveLogLevel(debug bool, level string) slog.Level {
 	if debug {
 		return slog.LevelDebug
@@ -136,12 +141,14 @@ func resolveLogLevel(debug bool, level string) slog.Level {
 	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "debug":
 		return slog.LevelDebug
+	case "info":
+		return slog.LevelInfo
 	case "warn", "warning":
 		return slog.LevelWarn
 	case "error":
 		return slog.LevelError
 	default:
-		return slog.LevelInfo
+		return slog.LevelError
 	}
 }
 

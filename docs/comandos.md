@@ -16,6 +16,7 @@ goivr [--db ruta] <comando> [flags]
 | `import` | Carga números desde uno o varios CSV en una campaña | `goivr import --campaign promo --create dir/*.csv` |
 | `setup` | Guarda **toda** la configuración de la campaña sin marcar | `goivr setup --campaign promo --trunk PJSIP/troncal_salida --cps 5` |
 | `run` | Marca los leads `PENDING` con la configuración guardada y entrega los webhooks | `goivr run --campaign promo --yes` |
+| `stop` | Detiene desde fuera un `run` en marcha: escribe la marca de parada y espera el drenado | `goivr stop --campaign promo` |
 | `status` | Progreso de **una** campaña (contadores por estado) y canales vivos; `--watch` lo refresca | `goivr status --campaign promo --watch` |
 | `campaigns` | Todas las campañas con leads, llamadas, marca 1 y webhooks | `goivr campaigns` |
 | `leads` | Leads de una campaña, filtrables por estado y teléfono | `goivr leads --campaign promo --state PENDING --limit 20` |
@@ -32,7 +33,7 @@ goivr [--db ruta] <comando> [flags]
 | --- | --- | --- |
 | `--db` | `./goivr.db` | Ruta del fichero SQLite; todos los comandos abren la misma base |
 | `--debug` | desactivado | Activa el detalle de depuración (movimientos AMI, correlación, cada webhook entregado). **Gana siempre sobre `--log-level`** |
-| `--log-level` | `info` | `debug`, `info`, `warn` o `error`; `debug` equivale a `--debug` y `warn`/`error` reducen todavía más la salida |
+| `--log-level` | `error` | `debug`, `info`, `warn` o `error`. Por defecto solo se imprimen fallos: un `run` normal es mudo mientras marca. `--log-level info` recupera la línea por transición de lead |
 | `--log-format` | `text` | `text` o `json` |
 
 Los logs van a **stderr** y los datos a **stdout**, así que
@@ -43,7 +44,7 @@ Los logs van a **stderr** y los datos a **stdout**, así que
 | Tipo | Comandos | Toca la base |
 | --- | --- | --- |
 | Lectura | `status`, `campaigns`, `leads`, `calls`, `lookup`, `export`, `version` | No (solo `SELECT`; `export` escribe un CSV en disco) |
-| Escritura | `init`, `import`, `setup`, `run`, `reset`, `set-state` | Sí |
+| Escritura | `init`, `import`, `setup`, `run`, `stop`, `reset`, `set-state` | Sí |
 
 Ninguno de los comandos de escritura **borra** filas: `call_logs` es la
 auditoría append-only y `webhook_queue` el outbox durable. Un `reset` cambia

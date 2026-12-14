@@ -20,6 +20,7 @@ detalle de configuración, ver [configuracion.md](configuracion.md); para el dis
 | Todos los leads `FAILED` con causa `shutdown` | se cerró el proceso con canales vivos y venció `--drain-timeout` | subir `--drain-timeout` o `TimeoutStopSec` de systemd |
 | `originated=1` y `in_flight=1` congelado, `pending` intacto | Asterisk rechazó el `Originate`: no hay canal ni eventos | ver [Originate rechazado](#originate-rechazado-sin-canal-ni-eventos) |
 | `run` termina con `originate rejected by Asterisk` | trunk, contexto, extensión o peer mal configurados | el mensaje incluye el texto de Asterisk; probar con `channel originate` |
+| `run` lanzado en segundo plano no termina y no se ve nada en pantalla | es lo esperado: con el nivel por defecto (`error`) un `run` en marcha es mudo | `goivr stop --campaign x` para detenerlo, y `goivr status --campaign x` para ver el avance; `--log-level info` para seguir cada transición de lead |
 | `call expired without a final AMI event` (WARN) | Asterisk no entregó `Hangup`/`OriginateResponse` o falló la correlación | `--debug`; revisar `read`/`eventfilter` del usuario AMI |
 | `Hangup for an unbound channel` (solo con `--debug`) | se perdió el `VarSet` de `LEAD_ID`, o el `Hangup` es de un canal que no es de goivr (normal en un Asterisk compartido) | si aparece junto a `call expired without a final AMI event`, revisar `eventfilter` y `core set verbose 3` |
 | Nunca aparece `pressed 1` | audio con `Playback` en vez de `Background`, o falta `Set(MARCA_UNO=1)` | revisar `extensions.conf`; `--debug` muestra los `VarSet` |

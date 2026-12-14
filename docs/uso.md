@@ -13,21 +13,27 @@ goivr [--db ruta] [--debug] [--log-level nivel] [--log-format formato] <comando>
 | --- | --- | --- |
 | `--db` | `./goivr.db` | Ruta del fichero SQLite. Todos los comandos abren la misma base |
 | `--debug` | desactivado | Detalle de depuración: movimientos AMI crudos (`Newchannel`, `VarSet`, `MARCA_UNO`), cada `Originate` aceptado y cada webhook entregado. Gana sobre `--log-level` |
-| `--log-level` | `info` | `debug`, `info`, `warn` o `error`; `debug` es equivalente a `--debug` |
+| `--log-level` | `error` | `debug`, `info`, `warn` o `error`; `debug` es equivalente a `--debug`. Por defecto solo se imprimen fallos: un `run` normal es mudo mientras marca. `--log-level info` recupera la línea por transición de lead |
 | `--log-format` | `text` | `text` o `json` (este último para `journald`/agregadores) |
 
 **Convención de salida:** los logs van a **stderr**; los datos (`status`,
 `export`, resúmenes de `import`) van a **stdout**. Así `goivr status … | awk`
 funciona sin filtrar líneas de log.
 
-**Qué se ve en pantalla durante `run`:** sin `--debug`, únicamente el movimiento
-de los leads —una línea `dialer: lead state` por transición (`DIALING`,
-`RINGING`, `IN_CALL`, `INTERESTED_1` y el estado final), `dialer: lead pressed 1`
-cuando alguien pulsa `1`, `dialer: progress` cada 15 s y los `WARN`/`ERROR` de
-incidencias. Nada del tráfico AMI de la central: los canales de Vicidial, colas o
-troncales ajenas no producen ninguna línea. Con `--debug` aparecen además los
-movimientos AMI (`Newchannel`, `VarSet`, `MARCA_UNO`), el aceptado de cada
-`Originate`, la correlación y cada webhook entregado.
+**Qué se ve en pantalla durante `run`:** con el nivel por defecto (`error`) un
+`run` en marcha **no imprime absolutamente nada**: ni tráfico AMI, ni líneas de
+lead, ni progreso. Es lo que permite lanzarlo con `screen`, `&` o `systemd` y
+consultar el avance con `goivr status`. Solo se imprime el resumen previo a
+arrancar y, si algo falla de verdad, el `ERROR` correspondiente.
+
+Con `--log-level info` se añade el movimiento de los leads —una línea
+`dialer: lead state` por transición (`DIALING`, `RINGING`, `IN_CALL`,
+`INTERESTED_1` y el estado final), `dialer: lead pressed 1` cuando alguien pulsa
+`1` y `dialer: progress` cada 15 s. Con `--debug` aparecen además los movimientos
+AMI (`Newchannel`, `VarSet`, `MARCA_UNO`), el aceptado de cada `Originate`, la
+correlación y cada webhook entregado. En ningún nivel se imprimen los eventos AMI
+de canales que no son de goivr: los de Vicidial, colas o troncales ajenas no
+producen ninguna línea.
 
 ---
 
@@ -254,7 +260,12 @@ confirmas: es la comprobación previa recomendada antes de la primera llamada re
 - **Pausa sin AMI**: mientras no haya sesión AMI, el dialer **no reclama** leads;
   quedan `PENDING` y se retoman al reconectar.
 - **Progreso**: cada `15s` se emite una línea de log con `originated`, `in_flight`,
-  `interested` y `completed`.
+  `interested` y `completed` (visible con `--log-level info`; con el nivel por
+  defecto el run en marcha no imprime nada).
+- **Parada externa**: la tabla `stop_request` es el canal de parada. `run` la
+  consulta cada 2 s y, si hay una marca posterior a su arranque, se apaga como si
+  recibiera `SIGTERM`; la marca se borra al consumirla, así que nunca detiene a un
+  `run` posterior.
 - **Watchdog por llamada**: si una llamada no recibe evento final en
   `--call-timeout`, se marca `FAILED`, se libera su slot y se emite un `WARN` con
   `lead_id` y `uniqueid`. Es la señal de que Asterisk no entregó el evento
@@ -268,14 +279,41 @@ confirmas: es la comprobación previa recomendada antes de la primera llamada re
 
 ### Cierre limpio
 
-`SIGINT`/`SIGTERM` (Ctrl-C) ejecuta, en orden:
+`SIGINT`/`SIGTERM` (Ctrl-C) o un `goivr stop` desde otro proceso ejecutan, en
+orden:
 
 1. deja de originar llamadas nuevas;
 2. espera hasta `--drain-timeout` a que cierren los canales activos (los que sigan
    abiertos se persisten como `FAILED` con causa `shutdown`);
 3. entrega los webhooks pendientes durante un máximo de 30 s;
-4. imprime un resumen (`total`, `pending`, `pressed1`, `no_answer`, `busy`, `failed`)
-   y cierra la base.
+4. consume la marca de parada, cierra la base y sale con código 0. El resumen final
+   (`total`, `pending`, `pressed1`, `no_answer`, `busy`, `failed`) solo se imprime
+   con `--debug`; `goivr status` da las mismas cifras siempre.
+
+---
+
+## `stop` — detener un `run` en marcha desde fuera
+
+```bash
+goivr stop --campaign promo-enero        # una campaña
+goivr stop                               # toda campaña con run vivo
+goivr stop --campaign promo --dry-run    # ver qué se pararía, sin escribir
+```
+
+No usa señales: escribe la marca de parada en SQLite (tabla `stop_request`) y el
+`run` la obedece en su siguiente sondeo (2 s), así que funciona igual dentro de un
+`screen`, en segundo plano, en otra sesión o en otro contenedor con la misma base.
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--campaign` | — | ID o nombre de campaña; sin él, toda campaña con `run` vivo |
+| `--timeout` | `90s` | Espera máxima a que el latido desaparezca (por encima del `--drain-timeout` de 60 s) |
+| `--dry-run` | `false` | Lista los PIDs objetivo sin escribir la marca |
+
+Los objetivos se descubren con `run_state`, el mismo latido que lee `status`: una
+fila con latido caducado pertenece a un proceso muerto y se ignora. El comando
+informa de los PIDs que salieron y de los que seguían drenando al vencer el
+timeout, y nunca escala a `SIGKILL`.
 
 ---
 

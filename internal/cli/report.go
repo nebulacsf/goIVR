@@ -45,7 +45,7 @@ func liveRunStates(ctx context.Context, st *store.Store, campaignID int64, now t
 // campaign: two dialers mean up to 2 x --max-channels real channels, because
 // the semaphore lives inside each process. Stale rows are pruned here, at
 // startup, which is also how the previous crash's ghost disappears.
-func warnDuplicateRuns(ctx context.Context, st *store.Store, log *slog.Logger, campaignID int64) error {
+func warnDuplicateRuns(ctx context.Context, st *store.Store, _ *slog.Logger, campaignID int64) error {
 	now := time.Now().UTC()
 	rows, err := st.ListRunStates(ctx, campaignID)
 	if err != nil {
@@ -57,9 +57,11 @@ func warnDuplicateRuns(ctx context.Context, st *store.Store, log *slog.Logger, c
 			continue
 		}
 		if now.Sub(r.HeartbeatAt) <= runHeartbeatTTL {
-			log.Warn("another goivr run is already dialing this campaign: each process has its own --max-channels semaphore",
-				"other_pid", r.PID, "heartbeat_at", r.HeartbeatAt.Format("2006-01-02 15:04:05Z"),
-				"their_channels", r.SlotsUsed)
+			// Straight to stderr: the default level is error, and a duplicated
+			// run doubles the real channel count, so this must stay visible.
+			fmt.Fprintf(os.Stderr,
+				"warning: another goivr run is already dialing this campaign: each process has its own --max-channels semaphore other_pid=%d heartbeat_at=%s their_channels=%d\n",
+				r.PID, r.HeartbeatAt.Format("2006-01-02 15:04:05Z"), r.SlotsUsed)
 		}
 	}
 	if _, err := st.PruneRunStates(ctx, campaignID, now.Add(-runHeartbeatTTL)); err != nil {

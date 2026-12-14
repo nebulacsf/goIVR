@@ -22,7 +22,9 @@ var schemaSQL string
 
 // schemaVersion is tracked in PRAGMA user_version so future releases can run
 // incremental migrations without guessing what the file already contains.
-const schemaVersion = 3
+//
+//	v4: stop_request, the external stop channel used by `goivr stop`.
+const schemaVersion = 4
 
 // ErrNotFound is returned when a campaign or lead lookup fails.
 var ErrNotFound = errors.New("store: not found")

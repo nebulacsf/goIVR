@@ -100,6 +100,22 @@ CREATE TABLE IF NOT EXISTS run_state (
     PRIMARY KEY (campaign_id, pid)
 );
 
+-- External stop channel: `goivr stop` writes one row per campaign and the `run`
+-- of that campaign polls it and cancels its context, which triggers the same
+-- graceful shutdown a SIGTERM does (stop originating, drain live channels,
+-- flush the webhook queue). It lives in SQLite and not in a signal because the
+-- run may be inside a container, a screen session or a systemd unit owned by
+-- another user: the database is the one thing both processes share. The row
+-- survives a restart until the target run consumes it; a run ignores any
+-- request older than its own start time, so a stale mark can never stop a
+-- later run.
+CREATE TABLE IF NOT EXISTS stop_request (
+    campaign_id  INTEGER PRIMARY KEY REFERENCES campaigns (id) ON DELETE CASCADE,
+    requested_at TEXT    NOT NULL,
+    requested_by TEXT    NOT NULL DEFAULT '',
+    reason       TEXT    NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_leads_campaign_state ON leads (campaign_id, state);
 CREATE INDEX IF NOT EXISTS idx_call_logs_lead       ON call_logs (lead_id);
 CREATE INDEX IF NOT EXISTS idx_call_logs_uniqueid   ON call_logs (uniqueid);
@@ -107,3 +123,4 @@ CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_started ON call_logs (campaign
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_due    ON webhook_queue (state, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_lead   ON webhook_queue (lead_id);
 CREATE INDEX IF NOT EXISTS idx_run_state_heartbeat  ON run_state (heartbeat_at);
+CREATE INDEX IF NOT EXISTS idx_stop_request_at      ON stop_request (requested_at);

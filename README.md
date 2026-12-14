@@ -37,6 +37,7 @@ goivr setup --campaign promo \                 # 3. Configurar (no marca nada)
   --ami-secret '...'
 goivr run --campaign promo                      # 4. Marcar (pide confirmación `y`)
 goivr status --campaign promo                   # 5. Progreso
+goivr stop --campaign promo                     # 5b. Parar desde otra terminal
 goivr export --campaign promo --only-interested --out interesados.csv
                                                # 6. Leads que pulsaron 1
 ```
@@ -62,7 +63,13 @@ goivr setup --campaign promo --trunk PJSIP/troncal_salida --dry-run
 ```
 
 `run` sin `--yes` imprime la misma configuración, los contadores de la campaña y
-el canal de ejemplo antes de pedir la confirmación.
+el canal de ejemplo antes de pedir la confirmación. A partir de ahí, y sin
+`--debug` ni `--log-level info`, el proceso **no imprime nada** mientras marca:
+se puede lanzar con `screen` o `&` y consultar el progreso con `goivr status`.
+
+Para detener una campaña en marcha desde otra terminal (o desde otro contenedor)
+está `goivr stop`: escribe la marca de parada en SQLite y el `run` la obedece
+igual que un `SIGTERM` (deja de originar, drena canales, vacía webhooks).
 
 ## Requisitos
 

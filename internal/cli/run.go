@@ -40,9 +40,15 @@ the prompt is skipped, which is what a systemd unit or a cron job needs. When
 stdin is not interactive and --yes was not passed, the command fails instead of
 silently doing nothing.
 
-The run ends when no PENDING lead is left; Ctrl-C (SIGINT) or SIGTERM stops
-originating new calls and waits up to the configured drain-timeout for the
-active channels, then drains the webhook queue and exits.
+Once you confirm, the run prints nothing else unless --debug or --log-level
+info is passed: a normal run is silent from the first call to the last, which is
+what a background, screen or systemd invocation needs. Counting what happened is
+` + "`goivr status`" + `'s job.
+
+The run ends when no PENDING lead is left; Ctrl-C (SIGINT), SIGTERM or
+` + "`goivr stop`" + ` from another process stops originating new calls and waits up to
+the configured drain-timeout for the active channels, then drains the webhook
+queue and exits.
 
 Leads stuck in DIALING/RINGING/IN_CALL from a previous crash are reverted to
 PENDING at startup, because no AMI channel outlives the process that created it.
@@ -132,8 +138,24 @@ it must not burn the rest of the lead list.`,
 			// The CLI manages its own lifecycle here: the signal context is
 			// what drives the graceful shutdown, so the root context (which is
 			// cancelled by cobra on nothing) is not used for the run itself.
-			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-			defer stop()
+			sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			defer stopSig()
+			// runCtx is cancelled by either a signal or a stop mark written by
+			// `goivr stop` in another process. Both paths end in the same
+			// graceful shutdown: stop originating, drain, flush webhooks.
+			startedAt := time.Now().UTC()
+			ctx, stopRun := context.WithCancel(sigCtx)
+			defer stopRun()
+			// A mark left behind by a previous run must not abort this one.
+			if err := st.ClearStopRequest(ctx, camp.ID); err != nil {
+				a.log.Debug("could not clear a stale stop request", "err", err)
+			}
+			stopWatchDone := make(chan struct{})
+			go func() {
+				defer close(stopWatchDone)
+				watchStopRequest(ctx, st, camp.ID, startedAt, stopRun, a)
+			}()
+			defer func() { <-stopWatchDone }()
 
 			reverted, err := st.RevertTransientStates(ctx, camp.ID)
 			if err != nil {
@@ -187,8 +209,12 @@ it must not burn the rest of the lead list.`,
 			}
 			d.SetWebhookURL(camp.WebhookURL)
 
-			fmt.Fprintf(out, "dialing campaign %s (id %d) via %s at %.2f cps, max %d channels\n",
-				camp.Name, camp.ID, client.Addr(), dialCfg.CPS, dialCfg.MaxChannels)
+			// From here on the run is silent unless --debug or --log-level asks
+			// otherwise: the review above is the whole output of a normal run.
+			if a.debug {
+				fmt.Fprintf(out, "dialing campaign %s (id %d) via %s at %.2f cps, max %d channels\n",
+					camp.Name, camp.ID, client.Addr(), dialCfg.CPS, dialCfg.MaxChannels)
+			}
 
 			runErr := d.Run(ctx)
 
@@ -206,12 +232,20 @@ it must not burn the rest of the lead list.`,
 			dispatcher.Wait()
 			dispatcher.Drain(30 * time.Second)
 
-			final, statErr := st.CampaignStats(context.Background(), camp.ID)
-			if statErr == nil {
-				fmt.Fprintf(out, "finished: total=%d pending=%d in_progress=%d pressed1=%d no_answer=%d busy=%d failed=%d\n",
-					final.Total, final.Pending, final.InProgress, final.Interested,
-					final.NoAnswer, final.Busy, final.Failed)
+			if a.debug {
+				final, statErr := st.CampaignStats(context.Background(), camp.ID)
+				if statErr == nil {
+					fmt.Fprintf(out, "finished: total=%d pending=%d in_progress=%d pressed1=%d no_answer=%d busy=%d failed=%d\n",
+						final.Total, final.Pending, final.InProgress, final.Interested,
+						final.NoAnswer, final.Busy, final.Failed)
+				}
 			}
+			// The mark was consumed: leaving it would stop the next run.
+			clearCtx, cancelClear := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := st.ClearStopRequest(clearCtx, camp.ID); err != nil {
+				a.log.Debug("could not clear the consumed stop request", "err", err)
+			}
+			cancelClear()
 			if runErr != nil {
 				return runErr
 			}
@@ -223,6 +257,42 @@ it must not burn the rest of the lead list.`,
 	cmd.Flags().BoolVar(&yes, "yes", false, "start without asking for confirmation (for systemd and cron)")
 
 	return cmd
+}
+
+// stopPollInterval is how often an active run asks SQLite whether somebody ran
+// `goivr stop`. Two seconds is short enough to feel immediate and rare enough to
+// be invisible in the WAL load of a busy campaign.
+const stopPollInterval = 2 * time.Second
+
+// watchStopRequest turns a stop mark written by `goivr stop` into a context
+// cancellation, which is the same path a SIGTERM takes: the dialer stops
+// originating, drains live channels and the webhook queue, and the command
+// exits 0. It blocks until ctx is done, so the caller can wait for it before
+// clearing the mark.
+//
+// Only a mark newer than startedAt is obeyed, so a row left behind by a run
+// that was killed can never stop the next one.
+func watchStopRequest(ctx context.Context, st *store.Store, campaignID int64, startedAt time.Time, cancel context.CancelFunc, a *app) {
+	ticker := time.NewTicker(stopPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			requested, err := st.StopRequestedSince(ctx, campaignID, startedAt)
+			if err != nil {
+				a.log.Debug("could not read the stop request", "err", err)
+				continue
+			}
+			if !requested {
+				continue
+			}
+			a.log.Debug("stop request received from another process, draining")
+			cancel()
+			return
+		}
+	}
 }
 
 // printRunSummary renders the stored configuration plus the campaign counters.

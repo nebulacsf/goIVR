@@ -60,12 +60,15 @@ CSV ──import──▶ SQLite(leads) ──run──▶ Dialer ──Originat
    preparada sin gastar una llamada.
 3. **`run`** solo lee esa fila, imprime el resumen y espera confirmación (`--yes`
    la salta), revierte a `PENDING` lo que quedó en `DIALING`/`RINGING`/`IN_CALL`
-   (ningún canal AMI sobrevive al proceso que lo creó) y va reclamando lotes.
+   y va reclamando lotes.
 3. Cada lead pasa por el **semáforo de canales** (`--max-channels`) y por el
    **limitador de CPS** antes de enviar el `Originate`.
 4. El **correlacionador** liga `Uniqueid ↔ lead`, detecta el `1` y fija el
    estado final; escribe `call_logs` y libera el slot.
 5. El **dispatcher** drena `webhook_queue` con N workers y backoff persistido.
+6. En cada latido (5 s) el dialer re-lee la fila de la campaña y, si
+   `configured_at` es más nuevo que la versión aplicada, publica un snapshot de
+   configuración nuevo: es la recarga en caliente de `goivr setup`.
 
 ## Responsabilidad de cada paquete
 

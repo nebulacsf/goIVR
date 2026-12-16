@@ -70,6 +70,42 @@ func warnDuplicateRuns(ctx context.Context, st *store.Store, _ *slog.Logger, cam
 	return nil
 }
 
+// otherLiveRun returns the freshest heartbeat of a run process that is not this
+// one, or nil when this campaign has no other live dialer. It is the check that
+// lets `run` refuse to start a second process on a campaign that is already
+// being dialed: the semaphore is per process, so two runs dial the same leads
+// twice and double the real channel count.
+func otherLiveRun(ctx context.Context, st *store.Store, campaignID int64) (*store.RunState, error) {
+	now := time.Now().UTC()
+	rows, err := st.ListRunStates(ctx, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	self := os.Getpid()
+	for i := range rows {
+		r := rows[i]
+		if r.PID == self {
+			continue
+		}
+		if now.Sub(r.HeartbeatAt) <= runHeartbeatTTL {
+			return &r, nil
+		}
+	}
+	return nil, nil
+}
+
+// formatAge renders how long ago a heartbeat was written, at the resolution that
+// matters for a 15 s liveness check.
+func formatAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Second {
+		return "0s"
+	}
+	return d.Round(time.Second).String()
+}
+
 // commandContext returns cmd.Context() or, when cobra was driven without one,
 // the root background context.
 func commandContext(cmd *cobra.Command) context.Context {

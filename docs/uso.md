@@ -215,9 +215,29 @@ silencio.
 | --- | --- | --- |
 | `--campaign` | — | ID o nombre de campaña (obligatorio) |
 | `--yes` | `false` | No pedir confirmación (para `systemd`/`cron`) |
+| `--allow-duplicate-run` | `false` | Arranca aunque otro `run` esté marcando la misma campaña. Duplica llamadas: el tope de `--max-channels` sigue siendo por proceso |
 
 `run` rechaza una campaña sin configurar (`trunk` vacío) o sin secreto AMI (ni en
 la base ni en `$GOIVR_AMI_SECRET`) con un mensaje que remite a `setup`.
+
+### Un solo `run` por campaña
+
+Si otro proceso está marcando esa campaña (latido fresco en `run_state`, menos de
+15 s), `run` **se niega a arrancar** con un error que nombra el `PID` y sugiere
+`goivr stop --campaign <campaña>`. No es una precaución cosmética: el semáforo de
+canales vive dentro de cada proceso, así que dos `run` sobre la misma campaña
+marcan el mismo lead dos veces y pueden llegar a `2 × --max-channels` canales
+reales.
+
+`--allow-duplicate-run` es la escapatoria, bajo tu responsabilidad. Con ese flag
+el arranque sigue, avisa por stderr y solo revierte a `PENDING` los leads con más
+de 15 s de inactividad, así que las llamadas vivas del otro proceso no se
+reabren. Aun así el tope de canales sigue siendo por proceso.
+
+Campañas **distintas** en paralelo sí son seguras: la base se abre en WAL con
+`busy_timeout=5000` y `_txlock=immediate`, los claims (`ClaimPendingLeads`,
+`ClaimDueWebhooks`) son atómicos entre procesos, y el reseteo de webhooks y la
+reversión de transitorios están acotados por campaña.
 
 ### Cómo se construye el canal
 
@@ -253,10 +273,20 @@ confirmas: es la comprobación previa recomendada antes de la primera llamada re
 
 - **Reversión de transitorios**: al arrancar, los leads que quedaron en
   `DIALING`/`RINGING`/`IN_CALL` (por un `kill -9` o un corte) vuelven a `PENDING`.
-  Ningún canal AMI sobrevive al proceso que lo creó, así que esos estados son
-  siempre obsoletos.
-- **Reanudación de webhooks**: los jobs en `SENDING` de un proceso anterior vuelven
-  a `PENDING` para reintentarse.
+  Solo se revierten los que llevan más de 15 s sin tocar, para no reabrir una
+  llamada que otro proceso tiene viva ahora mismo.
+- **Reanudación de webhooks**: los jobs en `SENDING` **de esa campaña** vuelven a
+  `PENDING` para reintentarse. Los de otras campañas no se tocan.
+- **Recarga en caliente**: si ejecutas `goivr setup` sobre una campaña que está
+  marcando, el `run` relee la fila en su siguiente latido (≤5 s) y aplica lo
+  recargable: `--trunk`, `--context`, `--exten`, `--number-prefix`,
+  `--originator`, `--cps`, `--max-channels`, `--batch-size`, `--call-timeout`,
+  `--drain-timeout` y `--webhook`. Lo aplicado se registra con
+  `--log-level info`. **Requieren reiniciar el `run`**: `--ami-host`,
+  `--ami-port`, `--ami-user`, `--ami-secret` y `--webhook-workers`, porque el
+  cliente AMI y el pool de webhooks se dimensionan al construir el proceso.
+  Bajar `--max-channels` no corta llamadas en vuelo: dejan de admitirse nuevas
+  hasta que la ocupación baje del nuevo tope.
 - **Pausa sin AMI**: mientras no haya sesión AMI, el dialer **no reclama** leads;
   quedan `PENDING` y se retoman al reconectar.
 - **Progreso**: cada `15s` se emite una línea de log con `originated`, `in_flight`,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // newTestStore opens a throwaway database inside the test's temp dir.
@@ -159,7 +160,9 @@ func TestClaimCompleteAndRevert(t *testing.T) {
 	}
 
 	// The remaining lead is left transient, as if the process had crashed.
-	if reverted, err := st.RevertTransientStates(ctx, c.ID); err != nil || reverted != 1 {
+	// The cutoff is in the future, so everything transient is fair game here:
+	// this test has no second process to protect.
+	if reverted, err := st.RevertTransientStates(ctx, c.ID, time.Now().UTC().Add(time.Minute)); err != nil || reverted != 1 {
 		t.Fatalf("RevertTransientStates = %d, err=%v, want 1", reverted, err)
 	}
 	stats, err := st.CampaignStats(ctx, c.ID)
@@ -210,7 +213,7 @@ func TestWebhookOutboxLifecycle(t *testing.T) {
 		t.Fatalf("double claim = %+v, err=%v", again, err)
 	}
 	// A crashed worker leaves SENDING behind; the next start recovers it.
-	if _, err := st.ResetStaleWebhooks(ctx); err != nil {
+	if _, err := st.ResetStaleWebhooks(ctx, c.ID); err != nil {
 		t.Fatal(err)
 	}
 	if recovered, err := st.ClaimDueWebhooks(ctx, 10); err != nil || len(recovered) != 1 {
@@ -221,6 +224,107 @@ func TestWebhookOutboxLifecycle(t *testing.T) {
 	}
 	if pending, _, err := st.WebhookQueueDepth(ctx); err != nil || pending != 0 {
 		t.Fatalf("pending after send = %d, err=%v", pending, err)
+	}
+}
+
+func TestRevertTransientStatesHonoursTheCutoff(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	c, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "5551000001"}, {Phone: "5551000002"}}); err != nil {
+		t.Fatal(err)
+	}
+	leads, err := st.ClaimPendingLeads(ctx, c.ID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One lead is a ghost of a crash (claimed an hour ago); the other was
+	// claimed now, so another live process is still dialing it.
+	if _, err := st.DB().ExecContext(ctx,
+		`UPDATE leads SET updated_at = ? WHERE id = ?`,
+		time.Now().UTC().Add(-time.Hour).Format(timeLayout), leads[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	reverted, err := st.RevertTransientStates(ctx, c.ID, time.Now().UTC().Add(-15*time.Second))
+	if err != nil {
+		t.Fatalf("RevertTransientStates: %v", err)
+	}
+	if reverted != 1 {
+		t.Fatalf("reverted = %d, want 1 (only the stale lead)", reverted)
+	}
+	reloaded, err := st.ListLeads(ctx, LeadFilter{CampaignID: c.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := map[int64]LeadState{}
+	for _, l := range reloaded {
+		states[l.ID] = l.State
+	}
+	if states[leads[0].ID] != StatePending {
+		t.Errorf("stale lead state = %s, want PENDING", states[leads[0].ID])
+	}
+	if states[leads[1].ID] != StateDialing {
+		t.Errorf("live lead state = %s, want DIALING (another process owns that channel)", states[leads[1].ID])
+	}
+}
+
+func TestResetStaleWebhooksIsScopedToTheCampaign(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	mine, err := st.EnsureCampaign(ctx, "mine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := st.EnsureCampaign(ctx, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[int64]int64{}
+	for _, c := range []*Campaign{mine, other} {
+		if _, _, ierr := st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "5551000001"}}); ierr != nil {
+			t.Fatal(ierr)
+		}
+		leads, cerr := st.ClaimPendingLeads(ctx, c.ID, 1)
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		id, eerr := st.EnqueueWebhook(ctx, leads[0].ID, c.ID, leads[0].Phone, "http://127.0.0.1:1/hook", `{}`)
+		if eerr != nil {
+			t.Fatal(eerr)
+		}
+		ids[c.ID] = id
+	}
+	// Both jobs are claimed, so both are SENDING: one belongs to a crashed
+	// worker of "mine", the other to a dispatcher of "other" still running.
+	if _, err := st.ClaimDueWebhooks(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := st.ResetStaleWebhooks(ctx, mine.ID)
+	if err != nil {
+		t.Fatalf("ResetStaleWebhooks: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("reset = %d, want 1 (only this campaign's job)", n)
+	}
+	var state string
+	if err := st.DB().QueryRowContext(ctx,
+		`SELECT state FROM webhook_queue WHERE id = ?`, ids[other.ID]).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != string(WebhookSending) {
+		t.Fatalf("other campaign's job state = %s, want SENDING (untouched)", state)
+	}
+	if err := st.DB().QueryRowContext(ctx,
+		`SELECT state FROM webhook_queue WHERE id = ?`, ids[mine.ID]).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != string(WebhookPending) {
+		t.Fatalf("own campaign's job state = %s, want PENDING", state)
 	}
 }
 

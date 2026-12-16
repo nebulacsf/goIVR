@@ -10,8 +10,15 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"goivr/internal/dialer"
 	"goivr/internal/store"
 )
+
+// setupReloadInterval is how long a live run takes to notice a `setup` written
+// while it dials: the reload rides on the heartbeat tick, which is 5 s
+// (HeartbeatInterval in run.go). It is only used to phrase the note printed by
+// `setup`, never to schedule anything.
+const setupReloadInterval = 5 * time.Second
 
 // setupDefaults are the values a brand-new campaign starts from. They mirror
 // the DEFAULT clauses of the `campaigns` table so `setup` and a raw INSERT
@@ -229,6 +236,22 @@ $GOIVR_AMI_SECRET, and --ami-secret defaults to that variable too.`,
 			saved, err := st.UpsertCampaignConfig(ctx, &cfg)
 			if err != nil {
 				return err
+			}
+			// A live run is not going to pick this up by itself for the fields
+			// that live in objects built at process start, so say which ones are
+			// hot-reloadable and which ones need a new `run`.
+			if live, err := otherLiveRun(ctx, st, saved.ID); err != nil {
+				// The check is advisory: a failed heartbeat read must never
+				// make `setup` refuse to store a configuration.
+				fmt.Fprintf(errOut, "warning: could not check for a live run of campaign %s: %v\n", saved.Name, err)
+			} else if live != nil {
+				fmt.Fprintf(errOut,
+					"note: campaign %s is being dialed right now by pid %d; the change is stored now, and pid %d applies it within %s\n",
+					saved.Name, live.PID, live.PID, setupReloadInterval)
+				fmt.Fprintf(errOut,
+					"      reloadable in hot: --trunk --context --exten --number-prefix --originator --cps --max-channels --batch-size --call-timeout --drain-timeout --webhook\n")
+				fmt.Fprintf(errOut,
+					"      requires a new `goivr run` (restart): %s\n", strings.Join(dialer.RestartOnlyFlags, " "))
 			}
 			action := "updated"
 			if existing == nil {

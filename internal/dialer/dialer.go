@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -91,14 +92,29 @@ func (c *Config) applyDefaults() {
 
 // Dialer originates calls for a campaign while respecting CPS and concurrency.
 type Dialer struct {
-	cfg    Config
+	// cfg is an immutable snapshot published atomically. It is replaced, never
+	// mutated, because `goivr setup` can rewrite the campaign row while the run
+	// is dialing: originateLoop, watchdogLoop and the heartbeat all read it
+	// concurrently with the reload. current() is the only reader.
+	cfg    atomic.Pointer[Config]
 	st     *store.Store
 	client *ami.Client
 	log    *slog.Logger
 
 	corr    *Correlator
 	limiter *CPSLimiter
-	slots   chan struct{}
+	slots   *Semaphore
+
+	// appliedConfig is the configured_at of the campaign row the current
+	// snapshot was built from: it is the version that tells a hot reload
+	// whether `setup` wrote something new, without adding a schema column.
+	appliedConfig atomic.Pointer[time.Time]
+	// webhookURL mirrors what was last handed to the correlator, so a reload
+	// can tell whether the stored URL actually changed.
+	webhookURL atomic.Pointer[string]
+	// reloadMu serialises reloads: the startup one and the heartbeat one must
+	// not interleave.
+	reloadMu sync.Mutex
 
 	// online gates new originates: while AMI is disconnected the loop waits
 	// instead of burning leads against a dead socket.
@@ -139,23 +155,28 @@ func New(cfg Config, st *store.Store, client *ami.Client, log *slog.Logger) (*Di
 		log = slog.Default()
 	}
 	d := &Dialer{
-		cfg:       cfg,
 		st:        st,
 		client:    client,
 		log:       log,
 		corr:      NewCorrelator(st, log),
 		limiter:   limiter,
-		slots:     make(chan struct{}, cfg.MaxChannels),
+		slots:     NewSemaphore(cfg.MaxChannels),
 		pid:       os.Getpid(),
 		startedAt: time.Now().UTC(),
+	}
+	d.cfg.Store(&cfg)
+	// Startup applies the stored version once (a no-op diff on a fresh process,
+	// since the caller built the Config from the same row) and records it, so
+	// the heartbeat tick only reloads when `setup` writes something newer.
+	if camp, err := st.CampaignByID(context.Background(), cfg.CampaignID); err == nil && camp.ConfiguredAt != nil {
+		applied := *camp.ConfiguredAt
+		d.appliedConfig.Store(&applied)
 	}
 	// The correlator frees the semaphore slot when a call reaches a terminal
 	// state; that is the only place that knows a channel is really gone.
 	d.corr.SetRelease(func() {
-		select {
-		case <-d.slots:
+		if d.slots.Release() {
 			d.completed.Add(1)
-		default:
 		}
 	})
 	d.corr.SetInterestedCallback(func(string) { d.interested.Add(1) })
@@ -164,8 +185,17 @@ func New(cfg Config, st *store.Store, client *ami.Client, log *slog.Logger) (*Di
 
 // SetWebhookURL configures the destination stamped on the outbox rows created
 // when a callee presses 1. Without it, interest is still persisted but no job
-// is queued.
-func (d *Dialer) SetWebhookURL(url string) { d.corr.SetWebhookURL(url) }
+// is queued. It is safe to call while the run dials: that is how a webhook URL
+// changed with `goivr setup` is applied in hot.
+func (d *Dialer) SetWebhookURL(url string) {
+	u := strings.TrimSpace(url)
+	d.webhookURL.Store(&u)
+	d.corr.SetWebhookURL(u)
+}
+
+// current returns the configuration snapshot in force. The returned pointer is
+// read-only: a reload publishes a new snapshot instead of writing into this one.
+func (d *Dialer) current() *Config { return d.cfg.Load() }
 
 // Channel builds the Asterisk channel string for one phone number:
 // "<trunk>/<number-prefix><phone>". It is the single place that knows how the
@@ -223,22 +253,29 @@ func (d *Dialer) Run(ctx context.Context) error {
 	}()
 
 	d.log.Debug("dialer: starting",
-		"campaign_id", d.cfg.CampaignID,
-		"trunk", d.cfg.Trunk,
-		"context", d.cfg.Context,
-		"exten", d.cfg.Exten,
-		"originator", originatorForLog(d.cfg.Originator),
+		"campaign_id", d.current().CampaignID,
+		"trunk", d.current().Trunk,
+		"context", d.current().Context,
+		"exten", d.current().Exten,
+		"originator", originatorForLog(d.current().Originator),
 		"cps", d.limiter.String(),
-		"max_channels", d.cfg.MaxChannels,
-		"call_timeout", d.cfg.CallTimeout)
+		"max_channels", d.current().MaxChannels,
+		"call_timeout", d.current().CallTimeout)
+	// Said out loud rather than implied: a `setup` that changes one of these
+	// while the run dials is written to SQLite but cannot take effect here.
+	d.log.Debug("dialer: fields that need a restart to apply",
+		"flags", strings.Join(RestartOnlyFlags, ", "))
 
 	origErr := d.originateLoop(ctx)
 
 	stopProgress()
 	// Stop originating, then give the live channels a bounded window to end.
 	d.log.Debug("dialer: no new calls, draining active channels",
-		"in_flight", d.corr.InFlight(), "timeout", d.cfg.DrainTimeout)
-	if !d.drain(d.cfg.DrainTimeout) {
+		"in_flight", d.corr.InFlight(), "timeout", d.current().DrainTimeout)
+	// DrainTimeout is read here, not at startup, so a `setup --drain-timeout`
+	// written while the campaign was dialing decides how long this shutdown
+	// waits.
+	if !d.drain(d.current().DrainTimeout) {
 		d.log.Warn("dialer: drain timeout reached, marking remaining calls as FAILED",
 			"in_flight", d.corr.InFlight())
 		d.corr.FinishAll("shutdown: drain timeout")
@@ -282,7 +319,7 @@ func (d *Dialer) originateLoop(ctx context.Context) error {
 			continue
 		}
 
-		leads, err := d.st.ClaimPendingLeads(ctx, d.cfg.CampaignID, d.cfg.BatchSize)
+		leads, err := d.st.ClaimPendingLeads(ctx, d.current().CampaignID, d.current().BatchSize)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -316,15 +353,13 @@ func (d *Dialer) originateLoop(ctx context.Context) error {
 				break
 			}
 			// Semaphore: block until a channel slot is free.
-			select {
-			case d.slots <- struct{}{}:
-			case <-ctx.Done():
+			if err := d.slots.Acquire(ctx); err != nil {
 				d.revertLeads(remaining)
 				return nil
 			}
 			// Strict rate limit before touching the wire.
 			if err := d.limiter.Wait(ctx); err != nil {
-				<-d.slots
+				d.slots.Release()
 				d.revertLeads(remaining)
 				return nil
 			}
@@ -397,12 +432,7 @@ func checkOriginateResponse(resp *ami.Message, channel string) error {
 
 // releaseSlot frees one channel slot without counting the call as completed.
 // Every path where the Originate never produced a tracked call uses it.
-func (d *Dialer) releaseSlot() {
-	select {
-	case <-d.slots:
-	default:
-	}
-}
+func (d *Dialer) releaseSlot() { d.slots.Release() }
 
 // auditReject records a refused Originate in the audit trail. The lead keeps
 // its PENDING state: this is a configuration failure, not a call outcome.
@@ -431,14 +461,18 @@ func (d *Dialer) originate(ctx context.Context, lead store.Lead) error {
 	actionID := ami.NextActionID()
 	d.corr.Register(actionID, lead)
 
-	channel := d.cfg.Channel(lead.Phone)
+	// Read the snapshot once: the channel string and the action it goes into
+	// must be built from the same configuration, even if a reload lands in
+	// between.
+	cfg := d.current()
+	channel := cfg.Channel(lead.Phone)
 	action := ami.NewMessage(
 		"Action", "Originate",
 		"ActionID", actionID,
 		"Channel", channel,
-		"Context", d.cfg.Context,
-		"Exten", d.cfg.Exten,
-		"Priority", strconv.Itoa(d.cfg.Priority),
+		"Context", cfg.Context,
+		"Exten", cfg.Exten,
+		"Priority", strconv.Itoa(cfg.Priority),
 		// Async is mandatory: without it Asterisk blocks the AMI response
 		// until the whole call finishes, which would serialise everything.
 		"Async", "true",
@@ -447,8 +481,8 @@ func (d *Dialer) originate(ctx context.Context, lead store.Lead) error {
 		"Variable", fmt.Sprintf("%s=%d", VarLeadID, lead.ID),
 	)
 	action.Add("Variable", fmt.Sprintf("%s=%d", VarCampaignID, lead.CampaignID))
-	if d.cfg.Originator != "" {
-		action.Set("CallerID", d.cfg.Originator)
+	if cfg.Originator != "" {
+		action.Set("CallerID", cfg.Originator)
 	}
 
 	resp, err := d.client.Send(ctx, action)
@@ -508,7 +542,7 @@ func (d *Dialer) drain(timeout time.Duration) bool {
 }
 
 func (d *Dialer) progressLoop(ctx context.Context) {
-	ticker := time.NewTicker(d.cfg.ProgressInterval)
+	ticker := time.NewTicker(d.current().ProgressInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -531,7 +565,7 @@ func (d *Dialer) progressLoop(ctx context.Context) {
 // single lost event would hold a channel slot until the process exits, silently
 // shrinking --max-channels for the rest of the run.
 func (d *Dialer) watchdogLoop(ctx context.Context) {
-	interval := d.cfg.CallTimeout / 4
+	interval := d.current().CallTimeout / 4
 	if interval > 5*time.Second {
 		interval = 5 * time.Second
 	}
@@ -545,7 +579,10 @@ func (d *Dialer) watchdogLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			for _, call := range d.corr.ExpireStale(time.Now().UTC().Add(-d.cfg.CallTimeout)) {
+			// CallTimeout is read on every tick so a `setup --call-timeout`
+			// applies to the calls already in flight, not only to the next run.
+			timeout := d.current().CallTimeout
+			for _, call := range d.corr.ExpireStale(time.Now().UTC().Add(-timeout)) {
 				// Expiring a call always means Asterisk never told us how it
 				// ended: a dropped event, a filtered subscription or a missed
 				// correlation. Point at the cause instead of hiding it.
@@ -553,7 +590,7 @@ func (d *Dialer) watchdogLoop(ctx context.Context) {
 					"lead_id", call.LeadID,
 					"phone", call.Phone,
 					"uniqueid", call.Uniqueid,
-					"call_timeout", d.cfg.CallTimeout)
+					"call_timeout", timeout)
 			}
 		}
 	}
@@ -582,9 +619,9 @@ func (d *Dialer) Snapshot() Snapshot {
 		Interested:  d.interested.Load(),
 		Completed:   d.completed.Load(),
 		InFlight:    d.corr.InFlight(),
-		SlotsUsed:   len(d.slots),
-		MaxChannels: d.cfg.MaxChannels,
-		CPS:         d.cfg.CPS,
+		SlotsUsed:   d.slots.Used(),
+		MaxChannels: d.slots.Limit(),
+		CPS:         d.current().CPS,
 	}
 }
 
@@ -592,13 +629,18 @@ func (d *Dialer) Snapshot() Snapshot {
 // logged once per attempt but never aborts the run: the heartbeat is
 // observability, not part of the dialing path.
 func (d *Dialer) heartbeatLoop(ctx context.Context) {
-	ticker := time.NewTicker(d.cfg.HeartbeatInterval)
+	ticker := time.NewTicker(d.current().HeartbeatInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// The heartbeat already ticks every few seconds, so the campaign row
+			// is compared against the applied version here instead of on a
+			// second timer: a `setup` written while the run dials is picked up
+			// in the next beat with no extra load on the WAL.
+			d.reloadConfig(ctx)
 			d.publishHeartbeat(ctx)
 		}
 	}
@@ -608,7 +650,7 @@ func (d *Dialer) heartbeatLoop(ctx context.Context) {
 func (d *Dialer) publishHeartbeat(ctx context.Context) {
 	snap := d.Snapshot()
 	err := d.st.UpsertRunState(ctx, store.RunState{
-		CampaignID:  d.cfg.CampaignID,
+		CampaignID:  d.current().CampaignID,
 		PID:         d.pid,
 		StartedAt:   d.startedAt,
 		HeartbeatAt: time.Now().UTC(),
@@ -629,7 +671,7 @@ func (d *Dialer) publishHeartbeat(ctx context.Context) {
 func (d *Dialer) clearHeartbeat() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := d.st.ClearRunState(ctx, d.cfg.CampaignID, d.pid); err != nil {
+	if err := d.st.ClearRunState(ctx, d.current().CampaignID, d.pid); err != nil {
 		d.log.Debug("dialer: could not clear run heartbeat", "err", err)
 	}
 }

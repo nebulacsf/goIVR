@@ -488,6 +488,21 @@ func statusWarnings(v statusView, live, cap int) []string {
 	if live > cap {
 		out = append(out, fmt.Sprintf("live calls (%d) exceed max-channels (%d): another process may be dialing, or AMI events are missing (check read=all)", live, cap))
 	}
+	// A `setup` written while the campaign dials is stored immediately but the
+	// run applies it on its next heartbeat tick, and some fields need a new
+	// `run` altogether. Show the gap instead of implying it is already live.
+	if v.Fresh > 0 && v.Campaign != nil {
+		for _, r := range v.Runs {
+			if v.Now.Sub(r.HeartbeatAt) > runHeartbeatTTL {
+				continue
+			}
+			if r.MaxChannels != 0 && r.MaxChannels != v.Campaign.MaxChannels {
+				out = append(out, fmt.Sprintf("stored max-channels (%d) differs from the live run's (%d, pid %d): applied by the next heartbeat tick, or restart `run` if it does not converge",
+					v.Campaign.MaxChannels, r.MaxChannels, r.PID))
+			}
+			break
+		}
+	}
 	return out
 }
 

@@ -42,15 +42,19 @@ func TestSnapshotReportsChannelOccupancy(t *testing.T) {
 	}
 
 	// Two of the three channels are taken, as they would be mid-call.
-	d.slots <- struct{}{}
-	d.slots <- struct{}{}
+	if err := d.slots.Acquire(ctx); err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	if err := d.slots.Acquire(ctx); err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
 	snap := d.Snapshot()
 	if snap.SlotsUsed != 2 || snap.MaxChannels != 3 || snap.CPS != 3 {
 		t.Fatalf("snapshot = %+v, want 2/3 slots at 3 cps", snap)
 	}
 
-	<-d.slots
-	<-d.slots
+	d.slots.Release()
+	d.slots.Release()
 	if got := d.Snapshot().SlotsUsed; got != 0 {
 		t.Fatalf("slots used = %d after releasing both, want 0", got)
 	}
@@ -82,7 +86,7 @@ func TestHeartbeatIsPublishedAndCleared(t *testing.T) {
 	}
 	d.originated.Store(4)
 	d.completed.Store(1)
-	d.slots <- struct{}{}
+	d.slots.Acquire(ctx)
 
 	d.publishHeartbeat(ctx)
 	rows, err := st.ListRunStates(ctx, camp.ID)
@@ -100,5 +104,5 @@ func TestHeartbeatIsPublishedAndCleared(t *testing.T) {
 	if rows, err = st.ListRunStates(ctx, camp.ID); err != nil || len(rows) != 0 {
 		t.Fatalf("run_state rows after clear = %+v, err=%v, want none", rows, err)
 	}
-	<-d.slots
+	d.slots.Release()
 }

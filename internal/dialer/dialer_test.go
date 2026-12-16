@@ -198,7 +198,7 @@ func TestRunAbortsOnRejectedOriginate(t *testing.T) {
 
 	// The slot must be free again, otherwise the next run would hang exactly
 	// like the one that froze with in_flight=1.
-	if got := len(d.slots); got != 0 {
+	if got := d.slots.Used(); got != 0 {
 		t.Fatalf("channel semaphore holds %d slots, want 0", got)
 	}
 	originated, _, completed := d.Stats()

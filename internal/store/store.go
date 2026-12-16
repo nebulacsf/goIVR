@@ -636,12 +636,20 @@ func (s *Store) RevertLeadToPending(ctx context.Context, leadID int64) error {
 // RevertTransientStates resets DIALING/RINGING/IN_CALL to PENDING. Called at
 // the start of every `run`: an AMI channel dies with the process that
 // originated it, so those states are always stale after a restart.
-func (s *Store) RevertTransientStates(ctx context.Context, campaignID int64) (int64, error) {
+//
+// olderThan bounds the damage a second process can do. Only leads whose
+// updated_at is older than the cutoff are reverted, so a run started while
+// another one is (wrongly) still dialing never reopens the leads the first
+// process has in flight right now: those were claimed seconds ago, not before
+// the cutoff. The ghosts of a crashed run are older than the heartbeat TTL and
+// are still recovered.
+func (s *Store) RevertTransientStates(ctx context.Context, campaignID int64, olderThan time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE leads SET state = ?, updated_at = ?
-		 WHERE campaign_id = ? AND state IN (?, ?, ?)`,
+		 WHERE campaign_id = ? AND state IN (?, ?, ?) AND updated_at <= ?`,
 		string(StatePending), nowStr(), campaignID,
-		string(StateDialing), string(StateRinging), string(StateInCall))
+		string(StateDialing), string(StateRinging), string(StateInCall),
+		olderThan.UTC().Format(timeLayout))
 	if err != nil {
 		return 0, fmt.Errorf("store: revert transient states: %w", err)
 	}
@@ -799,11 +807,18 @@ func (s *Store) EnqueueWebhook(ctx context.Context, leadID, campaignID int64, ph
 }
 
 // ResetStaleWebhooks returns jobs left in SENDING by a crash to PENDING so a
-// restart retries them.
-func (s *Store) ResetStaleWebhooks(ctx context.Context) (int64, error) {
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE webhook_queue SET state = ?, next_attempt_at = ? WHERE state = ?`,
-		WebhookPending, nowStr(), WebhookSending)
+// restart retries them. It is scoped to one campaign: a global reset also
+// requeues the jobs another campaign's dispatcher has in flight right now,
+// which delivers them twice. A zero campaignID means every campaign, which is
+// what the admin tooling uses.
+func (s *Store) ResetStaleWebhooks(ctx context.Context, campaignID int64) (int64, error) {
+	query := `UPDATE webhook_queue SET state = ?, next_attempt_at = ? WHERE state = ?`
+	args := []any{WebhookPending, nowStr(), WebhookSending}
+	if campaignID > 0 {
+		query += ` AND campaign_id = ?`
+		args = append(args, campaignID)
+	}
+	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, fmt.Errorf("store: reset stale webhooks: %w", err)
 	}

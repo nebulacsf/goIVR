@@ -63,14 +63,63 @@ El claim de leads es atómico (`UPDATE … WHERE state = 'PENDING'`), lo que evi
 que dos procesos reclamen el mismo lead. Pero eso **no** convierte la ejecución en
 segura: dos `run` sobre la misma campaña duplican la presión sobre el trunk, cada
 uno con su propio limitador de CPS y su propio semáforo de `--max-channels`, y
-ninguno de los dos ve los canales del otro. Además, el segundo `run` revierte a
-`PENDING` los leads transitorios del primero al arrancar. Configura
-`Restart=on-failure` y un único servicio, no varios.
+ninguno de los dos ve los canales del otro. Configura `Restart=on-failure` y un
+único servicio, no varios.
+
+Por eso el segundo `run` **se niega a arrancar**: si `run_state` tiene un latido
+fresco (< 15 s) de otro `PID`, el comando aborta con un mensaje que nombra el
+proceso y remite a `goivr stop --campaign <campaña>`. `--allow-duplicate-run` es
+la escapatoria explícita, bajo tu responsabilidad.
+
+Aunque se use ese flag, los daños cruzados están acotados:
+
+- `RevertTransientStates` solo devuelve a `PENDING` los leads cuyo `updated_at`
+  es anterior a `ahora − 15 s`, así que las llamadas que el primer proceso tiene
+  en vuelo no se reabren.
+- `ResetStaleWebhooks` filtra por `campaign_id`: los jobs `SENDING` de otra
+  campaña no se reenvían.
+- El tope de canales sigue siendo **por proceso**: con dos `run` el techo real es
+  la suma de ambos.
 
 Ambos procesos se delatan a sí mismos: cada `run` publica su latido en
 `run_state`. `goivr status --campaign X` lista un `PID` vivo por proceso y avisa
-en `warnings` cuando hay más de uno, y el arranque del segundo `run` deja un
-`WARN` en el log (`another goivr run is already dialing this campaign`).
+en `warnings` cuando hay más de uno.
+
+Campañas **distintas** en paralelo sí son seguras: SQLite se abre en WAL con
+`busy_timeout(5000)`, `synchronous(NORMAL)` y `_txlock=immediate`, así que hay un
+escritor y lectores concurrentes; si dos escritores chocan, el segundo espera
+hasta 5 s y, como peor caso, devuelve `SQLITE_BUSY` (error, nunca corrupción).
+
+### Cambiar la configuración con la campaña en marcha
+
+`goivr setup` sobre una campaña que está marcando **sí** llega al proceso vivo, en
+el siguiente latido (≤ 5 s), para los campos recargables:
+
+| Se aplica en caliente | Requiere reiniciar el `run` |
+| --- | --- |
+| `--trunk`, `--context`, `--exten`, `--number-prefix`, `--originator` | `--ami-host`, `--ami-port`, `--ami-user`, `--ami-secret` |
+| `--cps`, `--max-channels`, `--batch-size` | `--webhook-workers` |
+| `--call-timeout`, `--drain-timeout`, `--webhook` | |
+
+Los de la derecha se deciden al construir el proceso (el cliente AMI y el pool de
+webhooks), así que `setup` los guarda pero no los aplica: los lista por stderr
+como "requiere un nuevo `goivr run`". El `setup` también avisa de que hay un
+`run` vivo, para que no des por hecho que todo se aplicó.
+
+Detalles que importan al operar:
+
+- No hay columna de versión nueva: la recarga compara `configured_at`, que
+  `setup` estampa en cada escritura. Dos `setup` dentro del mismo segundo son
+  indistinguibles y el segundo cambio entra en el latido siguiente.
+- Bajar `--max-channels` con llamadas vivas **no las corta**: conservan su slot y
+  no se admite ninguna nueva hasta que la ocupación esté por debajo del nuevo
+  tope. Subirlo despierta a los que esperan slot.
+- Cambiar `--cps` reconstruye el ticker del limitador; los que ya esperaban turno
+  esperan un tick del nuevo ritmo, así que subir el CPS no produce una ráfaga.
+- El `--webhook` nuevo se estampa en los jobs que se encolen a partir de ese
+  momento; los ya encolados conservan la URL con la que se escribieron.
+- `status` avisa cuando el `max-channels` guardado no coincide con el que reporta
+  el latido del proceso vivo.
 
 Para escalar en volumen, la vía es una campaña por instancia (o varias bases y
 trunks separados), no varios procesos sobre la misma campaña.

@@ -24,6 +24,7 @@ func newRunCmd(a *app) *cobra.Command {
 	var (
 		campaignRef string
 		yes         bool
+		allowDup    bool
 	)
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -117,6 +118,30 @@ it must not burn the rest of the lead list.`,
 			hookCfg := webhook.Config{DefaultURL: camp.WebhookURL, Workers: camp.HookWorkers}
 
 			out := cmd.OutOrStdout()
+			// Two `run` processes on the same campaign duplicate calls: the
+			// channel cap is per process, and the startup revert would reopen
+			// the leads the other one has in flight. Refuse before asking for
+			// confirmation, unless the operator explicitly opts in.
+			dup, err := otherLiveRun(commandContext(cmd), st, camp.ID)
+			if err != nil {
+				a.log.Debug("could not read run heartbeats", "err", err)
+			}
+			if dup != nil {
+				if !allowDup {
+					return fmt.Errorf("campaign %q is already being dialed by pid %d (heartbeat %s ago, %d channel(s) in use): "+
+						"two runs on the same campaign dial the same leads twice and double --max-channels, "+
+						"stop it first with `goivr stop --campaign %s` or pass --allow-duplicate-run to override",
+						camp.Name, dup.PID, formatAge(time.Since(dup.HeartbeatAt)), dup.SlotsUsed, camp.Name)
+				}
+				fmt.Fprintf(cmd.ErrOrStderr(),
+					"warning: pid %d is already dialing campaign %s; --allow-duplicate-run given, so up to %d real channels may be in use\n"+
+						"         hint: leads in flight now keep their channel; only leads idle for more than %s are reverted at startup\n",
+					dup.PID, camp.Name, 2*camp.MaxChannels, runHeartbeatTTL)
+				if err := warnDuplicateRuns(commandContext(cmd), st, a.log, camp.ID); err != nil {
+					a.log.Debug("could not read run heartbeats", "err", err)
+				}
+			}
+
 			stats, statErr := st.CampaignStats(commandContext(cmd), camp.ID)
 			printRunSummary(out, camp, stats, statErr, dialCfg, amiCfg.Addr(), maskSecret(amiSecret))
 			// Show the dial string of one real lead: it is the fastest way to
@@ -157,21 +182,21 @@ it must not burn the rest of the lead list.`,
 			}()
 			defer func() { <-stopWatchDone }()
 
-			reverted, err := st.RevertTransientStates(ctx, camp.ID)
+			// Only leads idle for longer than the heartbeat TTL are reopened: a
+			// lead the other process claimed seconds ago is still on a channel
+			// and must not be dialed again.
+			reverted, err := st.RevertTransientStates(ctx, camp.ID, time.Now().UTC().Add(-runHeartbeatTTL))
 			if err != nil {
 				return err
 			}
 			if reverted > 0 {
 				a.log.Warn("leads left mid-call by a previous run were reverted to PENDING", "count", reverted)
 			}
-			if _, err := st.ResetStaleWebhooks(ctx); err != nil {
+			if _, err := st.ResetStaleWebhooks(ctx, camp.ID); err != nil {
 				a.log.Warn("could not reset stale webhook jobs", "err", err)
 			}
-			// A second `run` on the same campaign doubles the real channel count
-			// (the semaphore is per process) and reverts the first one's
-			// transient leads. Say so in the log, not only in `status`.
-			if err := warnDuplicateRuns(ctx, st, a.log, camp.ID); err != nil {
-				a.log.Debug("could not read run heartbeats", "err", err)
+			if _, err := st.PruneRunStates(ctx, camp.ID, time.Now().UTC().Add(-runHeartbeatTTL)); err != nil {
+				a.log.Debug("could not prune stale run heartbeats", "err", err)
 			}
 
 			// Webhook dispatcher: independent context so it keeps delivering
@@ -255,6 +280,8 @@ it must not burn the rest of the lead list.`,
 
 	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (required)")
 	cmd.Flags().BoolVar(&yes, "yes", false, "start without asking for confirmation (for systemd and cron)")
+	cmd.Flags().BoolVar(&allowDup, "allow-duplicate-run", false,
+		"start even when another run is already dialing this campaign (duplicates calls; --max-channels stays per process)")
 
 	return cmd
 }

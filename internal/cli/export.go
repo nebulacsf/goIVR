@@ -25,6 +25,7 @@ const (
 func newExportCmd(a *app) *cobra.Command {
 	var (
 		campaignRef string
+		listRef     string
 		outPath     string
 		onlyInter   bool
 		since       string
@@ -64,6 +65,7 @@ that day complete. A full RFC3339 timestamp gives an exact window instead.`,
 			if since != "" || until != "" {
 				return a.runExportCallLogs(cmd, st, ctx, exportCallOptions{
 					campaignRef: campaignRef,
+					listRef:     listRef,
 					outPath:     outPath,
 					since:       since,
 					until:       until,
@@ -81,7 +83,15 @@ that day complete. A full RFC3339 timestamp gives an exact window instead.`,
 			if err != nil {
 				return err
 			}
-			rows, err := st.ExportRows(ctx, c.ID, onlyInter)
+			var listID int64
+			if strings.TrimSpace(listRef) != "" {
+				l, err := st.ResolveList(ctx, c.ID, listRef)
+				if err != nil {
+					return err
+				}
+				listID = l.ID
+			}
+			rows, err := st.ExportRows(ctx, c.ID, listID, onlyInter)
 			if err != nil {
 				return err
 			}
@@ -93,7 +103,7 @@ that day complete. A full RFC3339 timestamp gives an exact window instead.`,
 			defer f.Close()
 
 			w := csv.NewWriter(f)
-			header := []string{"phone", "name", "state", "attempts", "interested_at", "last_uniqueid"}
+			header := []string{"phone", "name", "state", "attempts", "interested_at", "last_uniqueid", "list"}
 			if err := w.Write(header); err != nil {
 				return err
 			}
@@ -104,6 +114,7 @@ that day complete. A full RFC3339 timestamp gives an exact window instead.`,
 				}
 				if err := w.Write([]string{
 					r.Phone, r.Name, string(r.State), strconv.Itoa(r.Attempts), interestedAt, r.LastUniqueid,
+					r.ListName,
 				}); err != nil {
 					return err
 				}
@@ -120,6 +131,7 @@ that day complete. A full RFC3339 timestamp gives an exact window instead.`,
 		},
 	}
 	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (required without --since/--until, optional with them)")
+	cmd.Flags().StringVar(&listRef, "list", "", "only leads and calls of this list (name or id inside --campaign)")
 	cmd.Flags().StringVar(&outPath, "out", "", "destination CSV file (required; overwritten)")
 	cmd.Flags().BoolVar(&onlyInter, "only-interested", false, `export only leads in state INTERESTED_1`)
 	cmd.Flags().StringVar(&since, "since", "", "export call_logs instead of leads: attempts started on or after this date (YYYY-MM-DD or RFC3339)")
@@ -131,6 +143,7 @@ that day complete. A full RFC3339 timestamp gives an exact window instead.`,
 // the helpers below, so they can be exercised without cobra.
 type exportCallOptions struct {
 	campaignRef string
+	listRef     string
 	outPath     string
 	since       string
 	until       string
@@ -158,6 +171,15 @@ func (a *app) runExportCallLogs(cmd *cobra.Command, st *store.Store, ctx context
 			return err
 		}
 		f.CampaignID = c.ID
+		if strings.TrimSpace(o.listRef) != "" {
+			l, err := st.ResolveList(ctx, c.ID, o.listRef)
+			if err != nil {
+				return err
+			}
+			f.ListID = l.ID
+		}
+	} else if strings.TrimSpace(o.listRef) != "" {
+		return fmt.Errorf("--list needs --campaign: list names are only unique inside a campaign")
 	}
 	rows, err := st.ExportCallLogs(ctx, f)
 	if err != nil {
@@ -232,7 +254,7 @@ func writeCallLogsCSV(path string, rows []store.CallLogRow) error {
 
 	w := csv.NewWriter(f)
 	header := []string{
-		"id", "campaign", "campaign_id", "lead_id", "phone", "name",
+		"id", "campaign", "campaign_id", "list", "list_id", "lead_id", "phone", "name",
 		"action_id", "uniqueid", "outcome", "hangup_cause",
 		"started_at", "finished_at", "duration_s",
 	}
@@ -248,6 +270,8 @@ func writeCallLogsCSV(path string, rows []store.CallLogRow) error {
 			strconv.FormatInt(r.ID, 10),
 			r.CampaignName,
 			strconv.FormatInt(r.CampaignID, 10),
+			r.ListName,
+			strconv.FormatInt(r.ListID, 10),
 			strconv.FormatInt(r.LeadID, 10),
 			r.Phone,
 			r.LeadName,

@@ -75,7 +75,7 @@ func seedExportDay(t *testing.T, st *store.Store, campaign, day string, phones [
 	for i, p := range phones {
 		inputs[i] = store.LeadInput{Phone: p, Name: campaign + "-" + p}
 	}
-	if _, _, err := st.ImportLeads(ctx, c.ID, inputs); err != nil {
+	if _, _, err := st.ImportLeads(ctx, c.ID, 0, inputs); err != nil {
 		t.Fatal(err)
 	}
 	leads, err := st.ListLeads(ctx, store.LeadFilter{CampaignID: c.ID})
@@ -86,10 +86,10 @@ func seedExportDay(t *testing.T, st *store.Store, campaign, day string, phones [
 		start := dayStart.Add(9*time.Hour + time.Duration(i)*time.Minute)
 		if err := st.InsertCallLog(ctx, store.CallLog{
 			CampaignID: c.ID, LeadID: l.ID,
-			ActionID:    fmt.Sprintf("act-%s-%d", campaign, i),
-			Uniqueid:    fmt.Sprintf("uid-%s-%d", campaign, i),
-			Outcome:     "NO_ANSWER", HangupCause: "No answer",
-			StartedAt:   start, FinishedAt: start.Add(35 * time.Second),
+			ActionID: fmt.Sprintf("act-%s-%d", campaign, i),
+			Uniqueid: fmt.Sprintf("uid-%s-%d", campaign, i),
+			Outcome:  "NO_ANSWER", HangupCause: "No answer",
+			StartedAt: start, FinishedAt: start.Add(35 * time.Second),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -137,7 +137,7 @@ func TestExportCallLogsByDate(t *testing.T) {
 	}
 
 	rows := readCSVRows(t, out)
-	wantHeader := "id,campaign,campaign_id,lead_id,phone,name,action_id,uniqueid,outcome,hangup_cause,started_at,finished_at,duration_s"
+	wantHeader := "id,campaign,campaign_id,list,list_id,lead_id,phone,name,action_id,uniqueid,outcome,hangup_cause,started_at,finished_at,duration_s"
 	if len(rows) != 4 {
 		t.Fatalf("got %d CSV rows, want 4 (header + 3 attempts)", len(rows))
 	}
@@ -145,11 +145,11 @@ func TestExportCallLogsByDate(t *testing.T) {
 		t.Fatalf("header = %q, want %q", strings.Join(rows[0], ","), wantHeader)
 	}
 	for _, r := range rows[1:] {
-		if r[1] != "uno" || !strings.HasPrefix(r[10], "2026-06-01") {
+		if r[1] != "uno" || !strings.HasPrefix(r[12], "2026-06-01") {
 			t.Fatalf("row outside day one: %v", r)
 		}
-		if r[12] != "35" {
-			t.Fatalf("duration_s = %q, want 35", r[12])
+		if r[14] != "35" {
+			t.Fatalf("duration_s = %q, want 35", r[14])
 		}
 	}
 
@@ -162,8 +162,8 @@ func TestExportCallLogsByDate(t *testing.T) {
 	if len(wrows) != 2 {
 		t.Fatalf("window export = %d rows, want 2 (header + the 09:01 attempt)", len(wrows))
 	}
-	if wrows[1][10] != "2026-06-01T09:01:00Z" {
-		t.Fatalf("window row started_at = %q", wrows[1][10])
+	if wrows[1][12] != "2026-06-01T09:01:00Z" {
+		t.Fatalf("window row started_at = %q", wrows[1][12])
 	}
 
 	// --campaign narrows the dump while the range stays open.
@@ -176,7 +176,7 @@ func TestExportCallLogsByDate(t *testing.T) {
 		t.Fatalf("campaign export = %d rows, want 3 (header + 2 attempts)", len(drows))
 	}
 	for _, r := range drows[1:] {
-		if r[1] != "dos" || !strings.HasPrefix(r[10], "2026-06-02") {
+		if r[1] != "dos" || !strings.HasPrefix(r[12], "2026-06-02") {
 			t.Fatalf("campaign row outside day two: %v", r)
 		}
 	}
@@ -190,7 +190,7 @@ func TestExportLeadsModeUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.ImportLeads(ctx, c.ID, []store.LeadInput{
+	if _, _, err := st.ImportLeads(ctx, c.ID, 0, []store.LeadInput{
 		{Phone: "600111222", Name: "Ana"},
 		{Phone: "600111444", Name: "Carol"},
 	}); err != nil {
@@ -213,7 +213,7 @@ func TestExportLeadsModeUnchanged(t *testing.T) {
 		t.Fatalf("stdout = %q, want the 2-row report", printed)
 	}
 	rows := readCSVRows(t, out)
-	if len(rows) != 3 || strings.Join(rows[0], ",") != "phone,name,state,attempts,interested_at,last_uniqueid" {
+	if len(rows) != 3 || strings.Join(rows[0], ",") != "phone,name,state,attempts,interested_at,last_uniqueid,list" {
 		t.Fatalf("leads CSV = %v", rows)
 	}
 	if rows[1][2] != "INTERESTED_1" || rows[2][2] != "PENDING" {

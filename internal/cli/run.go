@@ -143,7 +143,23 @@ it must not burn the rest of the lead list.`,
 			}
 
 			stats, statErr := st.CampaignStats(commandContext(cmd), camp.ID)
+			active, activeErr := st.ActiveLists(commandContext(cmd), camp.ID)
+			if activeErr != nil {
+				return activeErr
+			}
+			// With no ACTIVE list there is nothing a run could claim: saying so
+			// here is far clearer than printing a zero PENDING count and exiting.
+			if len(active) == 0 {
+				return fmt.Errorf("campaign %q has no ACTIVE list: activate or import one first "+
+					"(goivr import --campaign %s --list <name> --create-list --file leads.csv, or goivr lists activate --campaign %s --list <name>)",
+					camp.Name, camp.Name, camp.Name)
+			}
+			_, parked, err := st.PendingOutsideActiveLists(commandContext(cmd), camp.ID)
+			if err != nil {
+				a.log.Debug("could not count parked pending leads", "err", err)
+			}
 			printRunSummary(out, camp, stats, statErr, dialCfg, amiCfg.Addr(), maskSecret(amiSecret))
+			printListBreakdown(out, active, parked)
 			// Show the dial string of one real lead: it is the fastest way to
 			// confirm the trunk, the number prefix and the stored number line
 			// up before spending a real call.
@@ -337,6 +353,21 @@ func printRunSummary(out io.Writer, c *store.Campaign, stats store.Stats, statEr
 		stats.NoAnswer, stats.Busy, stats.Failed)
 }
 
+// printListBreakdown shows which lists this run will dial and how many PENDING
+// leads are parked in lists it will not touch. Without it a campaign whose only
+// PENDING leads live in paused lists looks stuck: `run` ends immediately while
+// `status` still reports PENDING > 0.
+func printListBreakdown(out io.Writer, active []store.List, parked int) {
+	names := make([]string, 0, len(active))
+	for _, l := range active {
+		names = append(names, fmt.Sprintf("%s (id %d)", l.Name, l.ID))
+	}
+	fmt.Fprintf(out, "  active lists:    %d: %s\n", len(active), strings.Join(names, ", "))
+	if parked > 0 {
+		fmt.Fprintf(out, "  parked pending:  %d lead(s) in PAUSED/ARCHIVED lists, not dialed by this run\n", parked)
+	}
+}
+
 // confirmRun asks for the start confirmation. It accepts y/yes in any
 // capitalisation, treats anything else as "no", and returns an error on EOF or
 // on a non-interactive stdin so a systemd unit without --yes fails loudly
@@ -363,7 +394,7 @@ func confirmRun(in io.Reader, out io.Writer) (bool, error) {
 // the campaign, so the review before dialing proves that trunk, number prefix
 // and stored number line up before a real call is spent.
 func reportDialString(st *store.Store, campaignID int64, cfg dialer.Config) string {
-	rows, err := st.ExportRows(context.Background(), campaignID, false)
+	rows, err := st.ExportRows(context.Background(), campaignID, 0, false)
 	if err != nil {
 		return "<unavailable: " + err.Error() + ">"
 	}

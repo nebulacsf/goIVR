@@ -59,9 +59,34 @@ Sin flags propios.
 ```bash
 goivr import --campaign promo-enero --file leads.csv --create
 # campaign: promo-enero (id 1)
+# list: promo-enero (id 1)
 # inserted: 1200
 # duplicates skipped: 14
 # malformed rows skipped: 3
+```
+
+Sin `--list`, los números aterrizan en la lista llamada como la campaña, que es
+la que crea la migración a v5 y la que se crea al vuelo si falta: los scripts
+anteriores a las listas siguen funcionando sin tocar nada.
+
+La carga diaria publica una lista nueva por día:
+
+```bash
+goivr import --campaign promo --list 2026-06-01 --create-list --file leads.csv
+# campaign: promo (id 1)
+# list: 2026-06-01 (id 7)
+# inserted: 1200
+# duplicates skipped: 14
+```
+
+La deduplicación es por lista (`UNIQUE (list_id, phone)`), así que el mismo
+teléfono puede marcarse otra vez en una lista posterior de la misma campaña. El
+importador cuenta los números del CSV que ya están en otra lista `ACTIVE` de la
+campaña y avisa; no bloquea, porque el criterio es del operador:
+
+```
+warning: 3 number(s) also exist in other ACTIVE list(s) of this campaign: 2026-05-31
+         both lists will call them in the same run; `goivr lists pause` the one you do not want dialed
 ```
 
 Varios ficheros de una vez: las rutas van como argumentos posicionales y el glob
@@ -87,6 +112,9 @@ es un error explícito, no un silencio.
 | Flag / argumento | Default | Descripción |
 | --- | --- | --- |
 | `--campaign` | — | Nombre de la campaña (obligatorio) |
+| `--list` | nombre de la campaña | Lista destino; se crea al vuelo solo si es la de por defecto |
+| `--create-list` | `false` | Crea `--list` si no existe |
+| `--warn-overlap` | `true` | Avisa de números que ya están en otra lista `ACTIVE` de la campaña |
 | *(argumentos)* | — | Rutas CSV, una o varias (`dir/*.csv`) |
 | `--file` | — | CSV de entrada; alias compatible y repetible |
 | `--create` | `false` | Crea la campaña si no existe |
@@ -114,9 +142,10 @@ Reglas de parseo:
   se conserva un `+` inicial. `+34 600-111-222` → `+34600111222`.
 - **Filas inválidas**: sin dígitos o con menos de `--min-digits` se cuentan como
   *malformed* y se listan (las 10 primeras) después del resumen.
-- **Deduplicación doble**: dentro del fichero y contra la base, vía
-  `UNIQUE(campaign_id, phone)`. Reimportar el mismo CSV es inocuo: todo sale como
-  *duplicates skipped*.
+- **Deduplicación doble**: dentro del fichero y contra la lista destino, vía
+  `UNIQUE(list_id, phone)`. Reimportar el mismo CSV en la misma lista es inocuo:
+  todo sale como *duplicates skipped*. En otra lista de la misma campaña el
+  número vuelve a entrar como lead nuevo.
 
 El teléfono se guarda **tal cual se importó**. Cualquier prefijo de ruta se aplica
 solo al marcar (el `--number-prefix` guardado por `setup`), nunca en la base: `export` devuelve
@@ -201,9 +230,17 @@ goivr run --campaign promo-enero
 #   max-channels:    20
 #   ...
 #   ami secret:      set
+#   active lists:    1: 2026-06-01 (id 7)
 #   channel sample: 600111222 -> PJSIP/troncal_salida/600111222
 # start dialing? [y/N]:
 ```
+
+`run` marca los leads `PENDING` de **todas** las listas `ACTIVE` de la campaña,
+mezclados en el mismo pool de CPS y canales. Si la campaña no tiene ninguna lista
+`ACTIVE` se niega a arrancar. Cuando quedan leads `PENDING` en listas pausadas o
+archivadas, el resumen lo dice (`parked pending: N lead(s) …`): son leads que
+este `run` no va a marcar, y sin esa línea el `PENDING` que sigue mostrando
+`status` parece un cuelgue.
 
 Escribe `y` (o `yes`, en cualquier capitalización) para arrancar; cualquier otra
 respuesta cancela sin marcar. Con `--yes` se salta el prompt, que es lo que
@@ -515,13 +552,80 @@ Sobre una base vacía imprime un recordatorio del `import --create`.
 
 ---
 
+## `lists` — las listas de una campaña
+
+```bash
+goivr lists --campaign promo
+# ID  CAMPAIGN  LIST        STATUS  LEADS  PENDING  INTERESTED  CALLS  CREATED              SOURCE
+# 1   promo     promo       PAUSED  1200   34       41          1200   2026-05-31 09:00:00  mayo.csv
+# 7   promo     2026-06-01  ACTIVE  900    900      0           0      2026-06-01 08:00:00  junio/lunes.csv
+```
+
+Es la vista de dos niveles: la campaña guarda la configuración y cada lista su
+carga de leads. Sin `--campaign` imprime las listas de todas las campañas. El
+`status` decide qué se marca: solo `ACTIVE` es elegible.
+
+| Subcomando | Qué hace |
+| --- | --- |
+| `lists create` | Crea una lista `ACTIVE` vacía (`--list`, `--source`) |
+| `lists pause` | Pasa la lista a `PAUSED`: deja de marcarse, se puede reanudar |
+| `lists activate` | Vuelve a `ACTIVE` una lista pausada o archivada |
+| `lists archive` | Pasa la lista a `ARCHIVED`: se conserva, no se marca nunca más |
+| `lists delete` | Borra la lista **y sus leads**; conserva `call_logs` y los webhooks |
+
+`pause`, `activate` y `archive` comparten los mismos selectores:
+
+| Flag | Default | Descripción |
+| --- | --- | --- |
+| `--campaign` | — | ID o nombre de campaña (obligatorio) |
+| `--list` | — | Lista concreta (nombre o id dentro de la campaña) |
+| `--all` | `false` | Todas las listas de la campaña |
+| `--all-but-last` | `false` | Todas menos la más reciente |
+| `--dry-run` | `false` | Imprime los cambios sin escribir |
+
+El comando diario es:
+
+```bash
+goivr import --campaign promo --list 2026-06-01 --create-list --file junio/lunes.csv
+goivr lists pause --campaign promo --all-but-last --dry-run   # revisar
+goivr lists pause --campaign promo --all-but-last             # retirar ayer
+```
+
+Pausar una lista mientras un `run` está marcando surte efecto en la siguiente
+reclamación de lote: las llamadas ya establecidas terminan con normalidad y no
+se cogen leads nuevos de esa lista. No hay que reiniciar nada.
+
+### `lists delete`
+
+```
+goivr lists delete --campaign promo --list 2026-05-31 --dry-run
+# dry run: campaign=promo (id 1) list=2026-05-31 (id 1), status PAUSED
+# leads removed:      1200 (pending 34, interested 41)
+# call_logs kept:     1200
+# webhooks kept:      2 pending
+#
+# refused without --force: the list has 41 INTERESTED_1 lead(s)
+```
+
+Borra la lista y, por `ON DELETE CASCADE`, sus leads. **No** borra el historial:
+`call_logs` y `webhook_queue` guardan teléfono, nombre y lista dentro de la
+propia fila y no tienen clave ajena a `leads`, así que las llamadas siguen
+consultables (`calls`, `lookup`, `export --since`) y los webhooks pendientes de
+sus interesados se siguen entregando.
+
+Una lista con leads `INTERESTED_1` se rechaza salvo `--force`, porque esas filas
+son las que imprime `export --only-interested`; para una lista que ya trabajó,
+`lists archive` suele ser la respuesta correcta.
+
+---
+
 ## `leads` — listado de leads
 
 ```bash
 goivr leads --campaign promo-enero --limit 5
-# ID  PHONE        NAME       STATE  ATTEMPTS  INTERESTED_AT        UPDATED              UNIQUEID
-# 1   +34600111222 Ana López  BUSY   1                              2026-01-15 09:30:12  1699999999.42
-# 2   600111444    Carol      PENDING 0                             2026-01-15 09:00:00
+# ID  PHONE        NAME       LIST         STATE  ATTEMPTS  INTERESTED_AT  UPDATED              UNIQUEID
+# 1   +34600111222 Ana López  2026-06-01   BUSY   1                             2026-01-15 09:30:12  1699999999.42
+# 2   600111444    Carol      promo-enero  PENDING 0                            2026-01-15 09:00:00
 #
 # 2 lead(s)
 ```
@@ -529,6 +633,7 @@ goivr leads --campaign promo-enero --limit 5
 | Flag | Default | Descripción |
 | --- | --- | --- |
 | `--campaign` | — | ID o nombre de campaña (obligatorio) |
+| `--list` | todas | Limita a una lista de la campaña (nombre o id) |
 | `--state` | todos | Filtra por estado; repetible o separado por comas (`--state BUSY,FAILED`) |
 | `--phone` | vacío | Coincidencia **parcial** sobre el número normalizado |
 | `--limit` | `50` | Número máximo de filas |
@@ -578,11 +683,16 @@ goivr lookup --phone 600111222
 | --- | --- | --- |
 | `--phone` | — | Número a auditar (obligatorio); repetible |
 | `--campaign` | todas | Limita el informe a una campaña |
+| `--list` | todas | Limita el informe a una lista de `--campaign` |
 | `--limit` | `50` | Filas máximas por sección (`call_logs` y `webhook_queue`) |
 
-Imprime tres secciones por número: la ficha del lead (una fila por campaña), sus
+Imprime tres secciones por número: la ficha del lead (una fila por lista), sus
 intentos en `call_logs` y sus filas de `webhook_queue`. Es la respuesta a "¿qué
 pasó con este número?" sin abrir SQLite a mano.
+
+Las secciones `calls` y `webhooks` leen el teléfono, el nombre y la lista
+guardados dentro de cada fila, no un `JOIN` con `leads`: siguen respondiendo
+aunque la lista se haya borrado con `lists delete`.
 
 ---
 
@@ -607,6 +717,7 @@ goivr reset --campaign promo-enero        # aplicar
 | Flag | Default | Descripción |
 | --- | --- | --- |
 | `--campaign` | — | ID o nombre de campaña (obligatorio) |
+| `--list` | todas | Limita el reset a una lista de la campaña |
 | `--include-interested` | `false` | Reinicia también los leads `INTERESTED_1` |
 | `--state` | todos menos `PENDING`/`INTERESTED_1` | Limita el reset a esos estados |
 | `--force` | `false` | Continúa aunque haya leads `DIALING/RINGING/IN_CALL` |
@@ -674,6 +785,7 @@ campañas).
 | Flag | Default | Descripción |
 | --- | --- | --- |
 | `--campaign` | — | ID o nombre de campaña (obligatorio sin fechas, opcional con ellas) |
+| `--list` | todas | Limita el volcado a una lista de `--campaign` (necesita `--campaign`) |
 | `--out` | — | CSV de destino (obligatorio; se sobrescribe) |
 | `--only-interested` | `false` | Solo leads en estado `INTERESTED_1` (modo leads) |
 | `--since` | — | Cambia a modo histórico: llamadas iniciadas en esta fecha o después (`YYYY-MM-DD` o RFC3339) |
@@ -682,9 +794,9 @@ campañas).
 ### Formato del CSV de exportación
 
 ```csv
-phone,name,state,attempts,interested_at,last_uniqueid
-+34600111222,Ana López,INTERESTED_1,1,2026-01-15T09:30:12Z,1699999999.42
-600111444,Carol,PENDING,0,,
+phone,name,state,attempts,interested_at,last_uniqueid,list
++34600111222,Ana López,INTERESTED_1,1,2026-01-15T09:30:12Z,1699999999.42,2026-06-01
+600111444,Carol,PENDING,0,,,promo-enero
 ```
 
 | Columna | Contenido |
@@ -695,6 +807,7 @@ phone,name,state,attempts,interested_at,last_uniqueid
 | `attempts` | Número de intentos finalizados |
 | `interested_at` | Timestamp RFC3339 del momento en que pulsó `1` (vacío si no) |
 | `last_uniqueid` | Último `Uniqueid` de Asterisk asociado al lead |
+| `list` | Lista a la que pertenece el lead (nombre) |
 
 ### Modo por fecha: histórico de `call_logs`
 
@@ -720,16 +833,17 @@ fechas.
 ### Formato del CSV de llamadas
 
 ```csv
-id,campaign,campaign_id,lead_id,phone,name,action_id,uniqueid,outcome,hangup_cause,started_at,finished_at,duration_s
-3,marca1-2026-06-01,1,1,5527781448,Ana,act-42,1780318924.47,INTERESTED_1,Normal Clearing,2026-06-01T09:02:07Z,2026-06-01T09:02:47Z,40
+id,campaign,campaign_id,list,list_id,lead_id,phone,name,action_id,uniqueid,outcome,hangup_cause,started_at,finished_at,duration_s
+3,marca1-2026-06-01,1,2026-06-01,7,1,5527781448,Ana,act-42,1780318924.47,INTERESTED_1,Normal Clearing,2026-06-01T09:02:07Z,2026-06-01T09:02:47Z,40
 ```
 
 | Columna | Contenido |
 | --- | --- |
 | `id` | Identificador de la fila en `call_logs`; el CSV va en este orden |
 | `campaign` / `campaign_id` | Nombre e id de la campaña que originó la llamada |
-| `lead_id` | Identificador del lead en `leads` |
-| `phone` / `name` | Teléfono y nombre del lead (contexto del JOIN, sin segunda consulta) |
+| `list` / `list_id` | Lista de la que salió el número (vacía si la lista se borró) |
+| `lead_id` | Identificador del lead en `leads`, informativo: el lead puede ya no existir |
+| `phone` / `name` | Teléfono y nombre guardados en la propia fila del log (no un JOIN) |
 | `action_id` / `uniqueid` | Identificadores del intento: ActionID de AMI y `Uniqueid` de Asterisk |
 | `outcome` | Estado final del intento (`INTERESTED_1`, `ANSWERED_NO_DTMF`, `NO_ANSWER`, `BUSY`, `FAILED`) |
 | `hangup_cause` | Causa de Asterisk (`Cause-txt`), vacía si no hubo Hangup |

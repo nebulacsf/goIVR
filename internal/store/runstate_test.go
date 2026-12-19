@@ -120,14 +120,14 @@ func TestCallRateSince(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureCampaign other: %v", err)
 	}
-	if _, _, err := st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "5551000001"}}); err != nil {
+	if _, _, err := st.ImportLeads(ctx, c.ID, 0, []LeadInput{{Phone: "5551000001"}}); err != nil {
 		t.Fatalf("ImportLeads: %v", err)
 	}
 	claimed, err := st.ClaimPendingLeads(ctx, c.ID, 1)
 	if err != nil || len(claimed) != 1 {
 		t.Fatalf("ClaimPendingLeads = %+v, err=%v", claimed, err)
 	}
-	if _, _, err := st.ImportLeads(ctx, other.ID, []LeadInput{{Phone: "5551000002"}}); err != nil {
+	if _, _, err := st.ImportLeads(ctx, other.ID, 0, []LeadInput{{Phone: "5551000002"}}); err != nil {
 		t.Fatalf("ImportLeads other: %v", err)
 	}
 	otherClaimed, err := st.ClaimPendingLeads(ctx, other.ID, 1)
@@ -175,7 +175,7 @@ func TestCampaignStatsSplitsTransientStates(t *testing.T) {
 	inputs := []LeadInput{
 		{Phone: "5551000001"}, {Phone: "5551000002"}, {Phone: "5551000003"}, {Phone: "5551000004"},
 	}
-	if _, _, err := st.ImportLeads(ctx, c.ID, inputs); err != nil {
+	if _, _, err := st.ImportLeads(ctx, c.ID, 0, inputs); err != nil {
 		t.Fatalf("ImportLeads: %v", err)
 	}
 	claimed, err := st.ClaimPendingLeads(ctx, c.ID, 4)
@@ -215,7 +215,7 @@ func TestTopHangupCauses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureCampaign other: %v", err)
 	}
-	if _, _, err := st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "5551000001"}}); err != nil {
+	if _, _, err := st.ImportLeads(ctx, c.ID, 0, []LeadInput{{Phone: "5551000001"}}); err != nil {
 		t.Fatalf("ImportLeads: %v", err)
 	}
 	claimed, err := st.ClaimPendingLeads(ctx, c.ID, 1)

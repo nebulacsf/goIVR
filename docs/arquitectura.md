@@ -53,8 +53,9 @@ CSV ──import──▶ SQLite(leads) ──run──▶ Dialer ──Originat
                                         └──▶ webhook_queue ──▶ POST JSON
 ```
 
-1. **`import`** normaliza y deduplica los teléfonos (`UNIQUE(campaign_id, phone)`)
-   y los inserta como `PENDING`.
+1. **`import`** normaliza y deduplica los teléfonos (`UNIQUE(list_id, phone)`)
+   y los inserta como `PENDING` en la lista destino. Si el número ya está en otra
+   lista `ACTIVE` de la campaña, avisa pero no bloquea.
 2. **`setup`** escribe la configuración completa de la campaña en la fila de
    `campaigns` (incluido el secreto AMI) y no origina nada: la campaña queda
    preparada sin gastar una llamada.
@@ -198,24 +199,42 @@ campaigns(id, name UNIQUE, trunk, context, exten, webhook_url,
           drain_timeout_s, call_timeout_s, webhook_workers,
           ami_host, ami_port, ami_user, ami_secret,
           configured_at, created_at)
-leads(id, campaign_id → campaigns, phone, name, state, attempts,
-      last_uniqueid, interested_at, updated_at, UNIQUE(campaign_id, phone))
-call_logs(id, campaign_id, lead_id, action_id, uniqueid, outcome,
-          hangup_cause, started_at, finished_at)
-webhook_queue(id, lead_id, campaign_id, phone, url, payload, attempts,
-              state, next_attempt_at, sent_at, last_error, created_at)
+lists(id, campaign_id → campaigns, name, status, source,
+      created_at, updated_at, UNIQUE(campaign_id, name))
+leads(id, campaign_id → campaigns, list_id → lists, phone, name, state, attempts,
+      last_uniqueid, interested_at, updated_at, UNIQUE(list_id, phone))
+call_logs(id, campaign_id → campaigns, list_id, lead_id, phone, name,
+          action_id, uniqueid, outcome, hangup_cause, started_at, finished_at)
+webhook_queue(id, lead_id, campaign_id → campaigns, list_id, list_name, phone,
+              url, payload, attempts, state, next_attempt_at, sent_at,
+              last_error, created_at)
 run_state(campaign_id, pid, started_at, heartbeat_at, originated, interested,
           completed, in_flight, slots_used, max_channels,
           PRIMARY KEY (campaign_id, pid))
 
 CREATE INDEX idx_leads_campaign_state      ON leads (campaign_id, state);
+CREATE INDEX idx_leads_list_state          ON leads (list_id, state);
+CREATE INDEX idx_lists_campaign_status     ON lists (campaign_id, status);
 CREATE INDEX idx_call_logs_lead            ON call_logs (lead_id);
 CREATE INDEX idx_call_logs_uniqueid        ON call_logs (uniqueid);
 CREATE INDEX idx_call_logs_campaign_started ON call_logs (campaign_id, started_at);
+CREATE INDEX idx_call_logs_campaign_phone  ON call_logs (campaign_id, phone);
 CREATE INDEX idx_webhook_queue_due         ON webhook_queue (state, next_attempt_at);
 CREATE INDEX idx_webhook_queue_lead        ON webhook_queue (lead_id);
 CREATE INDEX idx_run_state_heartbeat       ON run_state (heartbeat_at);
 ```
+
+`campaigns` es configuración permanente y `lists` una carga de leads. Solo las
+listas `ACTIVE` son marcables: el predicado vive en `ClaimPendingLeads`
+(`JOIN lists li ON li.id = l.list_id WHERE li.status = 'ACTIVE'`), así que pausar
+una lista a mitad de un `run` surte efecto en la siguiente reclamación de lote
+sin tocar las llamadas en vuelo.
+
+`call_logs` y `webhook_queue` son **autocontenidos**: guardan teléfono, nombre y
+lista dentro de la propia fila y no tienen clave ajena a `leads`. Por eso
+`lists delete` puede borrar la lista y sus leads (cascada desde `lists`) sin
+perder el historial de llamadas ni los webhooks pendientes de sus interesados.
+`lead_id` sobrevive como referencia informativa, sin FK.
 
 `run_state` es el latido que cada proceso `run` reescribe cada 5 s y borra al
 salir: es la única forma de que `status` vea el ocupado del semáforo y el CPS
@@ -232,9 +251,12 @@ Qué índice sostiene qué consulta:
 
 | Índice | Consulta que lo usa |
 | --- | --- |
-| `idx_leads_campaign_state` | `ClaimPendingLeads`: siguiente lote de `PENDING` |
+| `idx_leads_list_state` | `ClaimPendingLeads`: siguiente lote de `PENDING` de una lista `ACTIVE` |
+| `idx_leads_campaign_state` | Contadores de campaña (`CampaignStats`, `ListCampaigns`) |
+| `idx_lists_campaign_status` | Listas `ACTIVE` de una campaña |
 | `idx_call_logs_lead` | Historial de intentos de un lead |
 | `idx_call_logs_uniqueid` | Depurar una llamada concreta de Asterisk |
+| `idx_call_logs_campaign_phone` | `lookup` y `calls --phone` sobre la columna `phone` del log |
 | `idx_webhook_queue_due` | `ClaimDueWebhooks`: jobs vencidos |
 | `idx_webhook_queue_lead` | Ver los webhooks de un lead |
 

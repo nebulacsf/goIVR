@@ -30,6 +30,11 @@ func newRunTestApp(t *testing.T) (*app, *store.Store, store.Campaign) {
 	if err != nil {
 		t.Fatalf("UpsertCampaignConfig: %v", err)
 	}
+	// A campaign with no lead and no list is not runnable: `run` refuses it, so
+	// the fixture imports one lead to get the default ACTIVE list in place.
+	if _, _, err := a.st.ImportLeads(ctx, saved.ID, 0, []store.LeadInput{{Phone: "5551000001"}}); err != nil {
+		t.Fatalf("ImportLeads: %v", err)
+	}
 	return a, a.st, *saved
 }
 

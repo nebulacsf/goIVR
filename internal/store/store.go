@@ -24,7 +24,11 @@ var schemaSQL string
 // incremental migrations without guessing what the file already contains.
 //
 //	v4: stop_request, the external stop channel used by `goivr stop`.
-const schemaVersion = 4
+//	v5: the campaign/list split. `lists` owns the uploaded leads, leads is
+//	    unique per (list_id, phone) instead of per (campaign_id, phone), and
+//	    call_logs / webhook_queue become self-contained rows with no foreign
+//	    key to leads so that deleting a list cannot erase them.
+const schemaVersion = 5
 
 // ErrNotFound is returned when a campaign or lead lookup fails.
 var ErrNotFound = errors.New("store: not found")
@@ -72,10 +76,12 @@ type AMIConfig struct {
 	Secret string
 }
 
-// Lead is one phone number inside a campaign.
+// Lead is one phone number inside a list.
 type Lead struct {
 	ID           int64
 	CampaignID   int64
+	ListID       int64
+	ListName     string
 	Phone        string
 	Name         string
 	State        LeadState
@@ -91,10 +97,15 @@ type LeadInput struct {
 	Name  string
 }
 
-// CallLog is one dial attempt, appended on every final state.
+// CallLog is one dial attempt, appended on every final state. Phone, Name and
+// ListID are snapshots of the lead at dial time so the log survives the
+// deletion of the list it belonged to.
 type CallLog struct {
 	CampaignID  int64
+	ListID      int64
 	LeadID      int64
+	Phone       string
+	Name        string
 	ActionID    string
 	Uniqueid    string
 	Outcome     string
@@ -108,6 +119,7 @@ type WebhookItem struct {
 	ID         int64
 	LeadID     int64
 	CampaignID int64
+	ListID     int64
 	Phone      string
 	URL        string
 	Payload    string
@@ -144,6 +156,8 @@ type ExportRow struct {
 	Attempts     int
 	InterestedAt *time.Time
 	LastUniqueid string
+	ListID       int64
+	ListName     string
 }
 
 // Open opens (creating if needed) the SQLite file and applies the schema.
@@ -201,7 +215,15 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return fmt.Errorf("store: read user_version: %w", err)
 	}
+	// Tables first, indexes last: on a pre-v5 file `leads` has no list_id yet,
+	// so an index over that column can only be created once the v5 step below
+	// has rebuilt the table.
+	var indexes []string
 	for _, stmt := range splitStatements(schemaSQL) {
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt)), "CREATE INDEX") {
+			indexes = append(indexes, stmt)
+			continue
+		}
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("store: apply schema: %w\nstatement: %s", err, stmt)
 		}
@@ -211,6 +233,17 @@ func (s *Store) migrate(ctx context.Context) error {
 	// issues the ALTERs for columns that are actually missing.
 	if err := s.ensureCampaignColumns(ctx); err != nil {
 		return err
+	}
+	// v5 cannot be expressed as ALTER TABLE: it moves the dedup key of `leads`
+	// and drops two cascading foreign keys. The step is idempotent too: it
+	// probes the real table shapes, so it also finishes a half-applied upgrade.
+	if err := s.migrateToListLevel(ctx); err != nil {
+		return err
+	}
+	for _, stmt := range indexes {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("store: apply schema index: %w\nstatement: %s", err, stmt)
+		}
 	}
 	if version < schemaVersion {
 		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
@@ -496,9 +529,33 @@ func (s *Store) UpsertCampaignConfig(ctx context.Context, c *Campaign) (*Campaig
 // ---------------------------------------------------------------------------
 
 // ImportLeads inserts phones in a single transaction, skipping numbers that
-// already exist in the campaign. It also de-duplicates within the input slice,
-// so a CSV that repeats a number reports it once as a duplicate.
-func (s *Store) ImportLeads(ctx context.Context, campaignID int64, leads []LeadInput) (inserted, duplicates int, err error) {
+// already exist in the target list. It also de-duplicates within the input
+// slice, so a CSV that repeats a number reports it once as a duplicate.
+//
+// The dedup key is (list_id, phone), not the campaign: the same number may be
+// called again by a later list of the same campaign, which is the whole point
+// of a daily upload. The caller warns about numbers that another ACTIVE list of
+// the campaign is already going to call (CountOverlapWithActiveLists); the store
+// does not refuse them, because that is a business decision.
+func (s *Store) ImportLeads(ctx context.Context, campaignID, listID int64, leads []LeadInput) (inserted, duplicates int, err error) {
+	if campaignID <= 0 {
+		return 0, 0, errors.New("store: import needs a campaign id")
+	}
+	// A zero listID means "the campaign's default list", the campaign-named one
+	// the v5 migration creates. It keeps callers that predate lists working and
+	// gives every lead a real list to belong to.
+	if listID <= 0 {
+		c, cerr := s.CampaignByID(ctx, campaignID)
+		if cerr != nil {
+			return 0, 0, cerr
+		}
+		l, lerr := s.EnsureList(ctx, campaignID, c.Name, "")
+		if lerr != nil {
+			return 0, 0, lerr
+		}
+		listID = l.ID
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, 0, err
@@ -506,8 +563,8 @@ func (s *Store) ImportLeads(ctx context.Context, campaignID int64, leads []LeadI
 	defer func() { _ = tx.Rollback() }()
 
 	stmt, err := tx.PrepareContext(ctx,
-		`INSERT INTO leads (campaign_id, phone, name, state, updated_at) VALUES (?, ?, ?, ?, ?)
-		 ON CONFLICT (campaign_id, phone) DO NOTHING`)
+		`INSERT INTO leads (campaign_id, list_id, phone, name, state, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+		 ON CONFLICT (list_id, phone) DO NOTHING`)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -525,7 +582,7 @@ func (s *Store) ImportLeads(ctx context.Context, campaignID int64, leads []LeadI
 			continue
 		}
 		seen[phone] = struct{}{}
-		res, err := stmt.ExecContext(ctx, campaignID, phone, l.Name, string(StatePending), now)
+		res, err := stmt.ExecContext(ctx, campaignID, listID, phone, l.Name, string(StatePending), now)
 		if err != nil {
 			return inserted, duplicates, fmt.Errorf("store: insert lead %s: %w", phone, err)
 		}
@@ -544,6 +601,11 @@ func (s *Store) ImportLeads(ctx context.Context, campaignID int64, leads []LeadI
 // ClaimPendingLeads marks up to limit PENDING leads as DIALING and returns
 // them. The UPDATE ... WHERE state = 'PENDING' guard makes the claim atomic
 // even if a second `goivr run` is pointed at the same campaign.
+//
+// Only leads whose list is ACTIVE are eligible. That single predicate is the
+// whole "pause a list" feature: the dialer claims batch by batch, so pausing a
+// list mid-run stops it taking new leads without touching the calls in flight
+// and without restarting anything.
 func (s *Store) ClaimPendingLeads(ctx context.Context, campaignID int64, limit int) ([]Lead, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -555,8 +617,10 @@ func (s *Store) ClaimPendingLeads(ctx context.Context, campaignID int64, limit i
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx,
-		`SELECT id FROM leads WHERE campaign_id = ? AND state = ? ORDER BY id LIMIT ?`,
-		campaignID, string(StatePending), limit)
+		`SELECT l.id FROM leads l JOIN lists li ON li.id = l.list_id
+		  WHERE l.campaign_id = ? AND l.state = ? AND li.status = ?
+		  ORDER BY l.id LIMIT ?`,
+		campaignID, string(StatePending), string(ListActive), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -598,8 +662,10 @@ func (s *Store) ClaimPendingLeads(ctx context.Context, campaignID int64, limit i
 		idArgs[i] = id
 	}
 	rows, err = tx.QueryContext(ctx,
-		fmt.Sprintf(`SELECT id, campaign_id, phone, name, state, attempts, last_uniqueid, interested_at, updated_at
-		             FROM leads WHERE id IN (%s) AND state = ? ORDER BY id`,
+		fmt.Sprintf(`SELECT l.id, l.campaign_id, l.list_id, li.name, l.phone, l.name, l.state,
+		                    l.attempts, l.last_uniqueid, l.interested_at, l.updated_at
+		             FROM leads l JOIN lists li ON li.id = l.list_id
+		             WHERE l.id IN (%s) AND l.state = ? ORDER BY l.id`,
 			strings.Join(placeholders, ",")), append(idArgs, string(StateDialing))...)
 	if err != nil {
 		return nil, err
@@ -712,7 +778,10 @@ func (s *Store) MarkLeadInterested(ctx context.Context, leadID int64, uniqueid s
 	return nil
 }
 
-// InsertCallLog appends one dial attempt to the audit trail.
+// InsertCallLog appends one dial attempt to the audit trail. The phone, the
+// name and the list id are snapshots of the lead at dial time: the log holds no
+// foreign key to `leads`, so it outlives `lists delete` and keeps answering
+// "what happened to this number".
 func (s *Store) InsertCallLog(ctx context.Context, entry CallLog) error {
 	if entry.StartedAt.IsZero() {
 		entry.StartedAt = time.Now().UTC()
@@ -721,9 +790,10 @@ func (s *Store) InsertCallLog(ctx context.Context, entry CallLog) error {
 		entry.FinishedAt = entry.StartedAt
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO call_logs (campaign_id, lead_id, action_id, uniqueid, outcome, hangup_cause, started_at, finished_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		entry.CampaignID, entry.LeadID, entry.ActionID, entry.Uniqueid, entry.Outcome, entry.HangupCause,
+		`INSERT INTO call_logs (campaign_id, list_id, lead_id, phone, name, action_id, uniqueid, outcome, hangup_cause, started_at, finished_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		entry.CampaignID, entry.ListID, entry.LeadID, entry.Phone, entry.Name, entry.ActionID, entry.Uniqueid,
+		entry.Outcome, entry.HangupCause,
 		entry.StartedAt.UTC().Format(timeLayout), entry.FinishedAt.UTC().Format(timeLayout))
 	if err != nil {
 		return fmt.Errorf("store: insert call log: %w", err)
@@ -731,14 +801,22 @@ func (s *Store) InsertCallLog(ctx context.Context, entry CallLog) error {
 	return nil
 }
 
-// ExportRows returns the campaign snapshot for `goivr export`.
-func (s *Store) ExportRows(ctx context.Context, campaignID int64, onlyInterested bool) ([]ExportRow, error) {
-	query := `SELECT phone, name, state, attempts, interested_at, last_uniqueid FROM leads WHERE campaign_id = ?`
-	if onlyInterested {
-		query += ` AND state = 'INTERESTED_1'`
+// ExportRows returns the campaign snapshot for `goivr export`. A zero listID
+// exports the whole campaign; a positive one narrows it to that list.
+func (s *Store) ExportRows(ctx context.Context, campaignID, listID int64, onlyInterested bool) ([]ExportRow, error) {
+	query := `SELECT l.phone, l.name, l.state, l.attempts, l.interested_at, l.last_uniqueid,
+	                 l.list_id, li.name
+	          FROM leads l JOIN lists li ON li.id = l.list_id WHERE l.campaign_id = ?`
+	args := []any{campaignID}
+	if listID > 0 {
+		query += ` AND l.list_id = ?`
+		args = append(args, listID)
 	}
-	query += ` ORDER BY id`
-	rows, err := s.db.QueryContext(ctx, query, campaignID)
+	if onlyInterested {
+		query += ` AND l.state = 'INTERESTED_1'`
+	}
+	query += ` ORDER BY l.id`
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -750,7 +828,8 @@ func (s *Store) ExportRows(ctx context.Context, campaignID int64, onlyInterested
 			state string
 			iat   sql.NullString
 		)
-		if err := rows.Scan(&r.Phone, &r.Name, &state, &r.Attempts, &iat, &r.LastUniqueid); err != nil {
+		if err := rows.Scan(&r.Phone, &r.Name, &state, &r.Attempts, &iat, &r.LastUniqueid,
+			&r.ListID, &r.ListName); err != nil {
 			return nil, err
 		}
 		r.State = LeadState(state)
@@ -793,13 +872,15 @@ func (s *Store) CampaignStats(ctx context.Context, campaignID int64) (Stats, err
 // ---------------------------------------------------------------------------
 
 // EnqueueWebhook writes a webhook job. It is called in the same code path that
-// flips the lead to INTERESTED_1, so an interested lead is never lost.
-func (s *Store) EnqueueWebhook(ctx context.Context, leadID, campaignID int64, phone, targetURL, payload string) (int64, error) {
+// flips the lead to INTERESTED_1, so an interested lead is never lost. The list
+// id and name are snapshotted into the row and there is no foreign key to
+// `leads`, so a job queued for a list deleted afterwards is still delivered.
+func (s *Store) EnqueueWebhook(ctx context.Context, leadID, campaignID, listID int64, listName, phone, targetURL, payload string) (int64, error) {
 	now := nowStr()
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO webhook_queue (lead_id, campaign_id, phone, url, payload, attempts, state, next_attempt_at, created_at)
-		 VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-		leadID, campaignID, phone, targetURL, payload, WebhookPending, now, now)
+		`INSERT INTO webhook_queue (lead_id, campaign_id, list_id, list_name, phone, url, payload, attempts, state, next_attempt_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+		leadID, campaignID, listID, listName, phone, targetURL, payload, WebhookPending, now, now)
 	if err != nil {
 		return 0, fmt.Errorf("store: enqueue webhook: %w", err)
 	}
@@ -886,7 +967,7 @@ func (s *Store) ClaimDueWebhooks(ctx context.Context, limit int) ([]WebhookItem,
 		idArgs[i] = id
 	}
 	rows, err = tx.QueryContext(ctx, fmt.Sprintf(
-		`SELECT id, lead_id, campaign_id, phone, url, payload, attempts, state
+		`SELECT id, lead_id, campaign_id, list_id, phone, url, payload, attempts, state
 		 FROM webhook_queue WHERE id IN (%s) AND state = ? ORDER BY id`,
 		strings.Join(placeholders, ",")), append(idArgs, WebhookSending)...)
 	if err != nil {
@@ -896,7 +977,7 @@ func (s *Store) ClaimDueWebhooks(ctx context.Context, limit int) ([]WebhookItem,
 	var out []WebhookItem
 	for rows.Next() {
 		var it WebhookItem
-		if err := rows.Scan(&it.ID, &it.LeadID, &it.CampaignID, &it.Phone, &it.URL, &it.Payload, &it.Attempts, &it.State); err != nil {
+		if err := rows.Scan(&it.ID, &it.LeadID, &it.CampaignID, &it.ListID, &it.Phone, &it.URL, &it.Payload, &it.Attempts, &it.State); err != nil {
 			return nil, err
 		}
 		out = append(out, it)
@@ -958,7 +1039,8 @@ func scanLead(rows *sql.Rows) (*Lead, error) {
 		upd  string
 		stat string
 	)
-	if err := rows.Scan(&l.ID, &l.CampaignID, &l.Phone, &l.Name, &stat, &l.Attempts, &l.LastUniqueid, &iat, &upd); err != nil {
+	if err := rows.Scan(&l.ID, &l.CampaignID, &l.ListID, &l.ListName, &l.Phone, &l.Name, &stat,
+		&l.Attempts, &l.LastUniqueid, &iat, &upd); err != nil {
 		return nil, err
 	}
 	l.State = LeadState(stat)

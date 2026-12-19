@@ -20,6 +20,7 @@ import (
 func newResetCmd(a *app) *cobra.Command {
 	var (
 		campaignRef       string
+		listRef           string
 		includeInterested bool
 		stateFlags        []string
 		force             bool
@@ -63,13 +64,21 @@ without writing anything.`,
 			if err != nil {
 				return err
 			}
-			res, err := st.ResetLeads(ctx, store.ResetOptions{
+			opts := store.ResetOptions{
 				CampaignID:        c.ID,
 				States:            states,
 				IncludeInterested: includeInterested,
 				Force:             force,
 				DryRun:            dryRun,
-			})
+			}
+			if strings.TrimSpace(listRef) != "" {
+				l, err := st.ResolveList(ctx, c.ID, listRef)
+				if err != nil {
+					return err
+				}
+				opts.ListID = l.ID
+			}
+			res, err := st.ResetLeads(ctx, opts)
 			if err != nil {
 				return err
 			}
@@ -109,6 +118,7 @@ without writing anything.`,
 		},
 	}
 	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (required)")
+	cmd.Flags().StringVar(&listRef, "list", "", "only reset the leads of this list (name or id inside --campaign)")
 	cmd.Flags().BoolVar(&includeInterested, "include-interested", false, "also send INTERESTED_1 leads back to PENDING")
 	cmd.Flags().StringSliceVar(&stateFlags, "state", nil, "only reset these states, repeatable or comma separated")
 	cmd.Flags().BoolVar(&force, "force", false, "reset even if leads are DIALING/RINGING/IN_CALL")
@@ -119,6 +129,7 @@ without writing anything.`,
 func newSetStateCmd(a *app) *cobra.Command {
 	var (
 		campaignRef string
+		listRef     string
 		phoneFlag   string
 		leadIDFlag  string
 		stateFlag   string
@@ -153,7 +164,7 @@ it would be an ambiguous write. Only leads.state and leads.updated_at change.`,
 			}
 			ctx := commandContext(cmd)
 
-			lead, err := resolveOneLead(ctx, st, campaignRef, phoneFlag, leadIDFlag)
+			lead, err := resolveOneLead(ctx, st, campaignRef, listRef, phoneFlag, leadIDFlag)
 			if err != nil {
 				return err
 			}
@@ -177,6 +188,7 @@ it would be an ambiguous write. Only leads.state and leads.updated_at change.`,
 		},
 	}
 	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (required with --phone)")
+	cmd.Flags().StringVar(&listRef, "list", "", "narrow the phone match to this list (name or id inside --campaign)")
 	cmd.Flags().StringVar(&phoneFlag, "phone", "", "exact phone number of the lead")
 	cmd.Flags().StringVar(&leadIDFlag, "lead-id", "", "numeric lead id (alternative to --phone)")
 	cmd.Flags().StringVar(&stateFlag, "state", "", "new state (required)")
@@ -185,8 +197,10 @@ it would be an ambiguous write. Only leads.state and leads.updated_at change.`,
 }
 
 // resolveOneLead finds the single lead a write command targets. Either the id
-// or the campaign+phone pair must identify exactly one row.
-func resolveOneLead(ctx context.Context, st *store.Store, campaignRef, phone, leadID string) (*store.Lead, error) {
+// or the campaign+phone pair must identify exactly one row. With list-scoped
+// dedup the same number may legitimately exist in several lists of a campaign,
+// so an ambiguous match names those lists instead of just failing.
+func resolveOneLead(ctx context.Context, st *store.Store, campaignRef, listRef, phone, leadID string) (*store.Lead, error) {
 	if strings.TrimSpace(leadID) != "" {
 		id, err := parseInt64(leadID)
 		if err != nil {
@@ -212,12 +226,30 @@ func resolveOneLead(ctx context.Context, st *store.Store, campaignRef, phone, le
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(listRef) != "" {
+		l, err := st.ResolveList(ctx, c.ID, listRef)
+		if err != nil {
+			return nil, err
+		}
+		filtered := leads[:0]
+		for _, lead := range leads {
+			if lead.ListID == l.ID {
+				filtered = append(filtered, lead)
+			}
+		}
+		leads = filtered
+	}
 	switch len(leads) {
 	case 0:
 		return nil, fmt.Errorf("no lead with phone %s in campaign %s", phone, c.Name)
 	case 1:
 		return &leads[0], nil
 	default:
-		return nil, fmt.Errorf("phone %s matches %d leads in campaign %s: use --lead-id", phone, len(leads), c.Name)
+		names := make([]string, 0, len(leads))
+		for _, l := range leads {
+			names = append(names, fmt.Sprintf("%s (id %d, lead %d)", l.ListName, l.ListID, l.ID))
+		}
+		return nil, fmt.Errorf("phone %s matches %d leads in campaign %s: %s; narrow with --list or use --lead-id",
+			phone, len(leads), c.Name, strings.Join(names, ", "))
 	}
 }

@@ -212,7 +212,7 @@ func TestRunPicksUpSetupWrittenWhileDialing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureCampaign: %v", err)
 	}
-	if _, _, err := st.ImportLeads(ctx, camp.ID, []store.LeadInput{
+	if _, _, err := st.ImportLeads(ctx, camp.ID, 0, []store.LeadInput{
 		{Phone: "5551000001"},
 		{Phone: "5551000002"},
 	}); err != nil {

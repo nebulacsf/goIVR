@@ -88,7 +88,7 @@ func TestImportLeadsDeduplicates(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	inserted, dups, err := st.ImportLeads(ctx, c.ID, []LeadInput{
+	inserted, dups, err := st.ImportLeads(ctx, c.ID, 0, []LeadInput{
 		{Phone: "5551000001", Name: "Alice"},
 		{Phone: "5551000002", Name: "Bob"},
 		{Phone: "5551000001", Name: "Alice again"}, // duplicate inside the batch
@@ -101,7 +101,7 @@ func TestImportLeadsDeduplicates(t *testing.T) {
 	}
 
 	// Importing the same numbers again inserts nothing.
-	inserted, dups, err = st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "5551000001"}})
+	inserted, dups, err = st.ImportLeads(ctx, c.ID, 0, []LeadInput{{Phone: "5551000001"}})
 	if err != nil {
 		t.Fatalf("second ImportLeads: %v", err)
 	}
@@ -125,7 +125,7 @@ func TestClaimCompleteAndRevert(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "5551000001"}, {Phone: "5551000002"}}); err != nil {
+	if _, _, err := st.ImportLeads(ctx, c.ID, 0, []LeadInput{{Phone: "5551000001"}, {Phone: "5551000002"}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -151,7 +151,7 @@ func TestClaimCompleteAndRevert(t *testing.T) {
 	if err := st.CompleteLead(ctx, claimed[0].ID, StateInterested, "uid-1", true); err != nil {
 		t.Fatalf("CompleteLead: %v", err)
 	}
-	rows, err := st.ExportRows(ctx, c.ID, true)
+	rows, err := st.ExportRows(ctx, c.ID, 0, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestWebhookOutboxLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "5551000001"}}); err != nil {
+	if _, _, err := st.ImportLeads(ctx, c.ID, 0, []LeadInput{{Phone: "5551000001"}}); err != nil {
 		t.Fatal(err)
 	}
 	leads, err := st.ClaimPendingLeads(ctx, c.ID, 1)
@@ -193,7 +193,7 @@ func TestWebhookOutboxLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	id, err := st.EnqueueWebhook(ctx, lead.ID, c.ID, lead.Phone, "http://127.0.0.1:1/hook", `{"phone":"5551000001"}`)
+	id, err := st.EnqueueWebhook(ctx, lead.ID, c.ID, 0, "", lead.Phone, "http://127.0.0.1:1/hook", `{"phone":"5551000001"}`)
 	if err != nil {
 		t.Fatalf("EnqueueWebhook: %v", err)
 	}
@@ -234,7 +234,7 @@ func TestRevertTransientStatesHonoursTheCutoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "5551000001"}, {Phone: "5551000002"}}); err != nil {
+	if _, _, err := st.ImportLeads(ctx, c.ID, 0, []LeadInput{{Phone: "5551000001"}, {Phone: "5551000002"}}); err != nil {
 		t.Fatal(err)
 	}
 	leads, err := st.ClaimPendingLeads(ctx, c.ID, 2)
@@ -285,14 +285,14 @@ func TestResetStaleWebhooksIsScopedToTheCampaign(t *testing.T) {
 	}
 	ids := map[int64]int64{}
 	for _, c := range []*Campaign{mine, other} {
-		if _, _, ierr := st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "5551000001"}}); ierr != nil {
+		if _, _, ierr := st.ImportLeads(ctx, c.ID, 0, []LeadInput{{Phone: "5551000001"}}); ierr != nil {
 			t.Fatal(ierr)
 		}
 		leads, cerr := st.ClaimPendingLeads(ctx, c.ID, 1)
 		if cerr != nil {
 			t.Fatal(cerr)
 		}
-		id, eerr := st.EnqueueWebhook(ctx, leads[0].ID, c.ID, leads[0].Phone, "http://127.0.0.1:1/hook", `{}`)
+		id, eerr := st.EnqueueWebhook(ctx, leads[0].ID, c.ID, 0, "", leads[0].Phone, "http://127.0.0.1:1/hook", `{}`)
 		if eerr != nil {
 			t.Fatal(eerr)
 		}
@@ -335,7 +335,7 @@ func TestCallLogIsPersisted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "5551000001"}}); err != nil {
+	if _, _, err := st.ImportLeads(ctx, c.ID, 0, []LeadInput{{Phone: "5551000001"}}); err != nil {
 		t.Fatal(err)
 	}
 	leads, err := st.ClaimPendingLeads(ctx, c.ID, 1)

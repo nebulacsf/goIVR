@@ -19,7 +19,7 @@ func seedResetCampaign(t *testing.T, st *Store) (*Campaign, map[string]*LeadRow)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.ImportLeads(ctx, c.ID, []LeadInput{
+	if _, _, err := st.ImportLeads(ctx, c.ID, 0, []LeadInput{
 		{Phone: "5551000001", Name: "Pending"},
 		{Phone: "5551000002", Name: "Busy"},
 		{Phone: "5551000003", Name: "Interested"},
@@ -47,12 +47,13 @@ func seedResetCampaign(t *testing.T, st *Store) (*Campaign, map[string]*LeadRow)
 		t.Fatal(err)
 	}
 	if err := st.InsertCallLog(ctx, CallLog{
-		CampaignID: c.ID, LeadID: busy.ID, Uniqueid: "uid-busy", Outcome: string(StateBusy),
+		CampaignID: c.ID, ListID: busy.ListID, LeadID: busy.ID, Phone: busy.Phone, Name: busy.Name,
+		Uniqueid: "uid-busy", Outcome: string(StateBusy),
 		HangupCause: "User busy", StartedAt: time.Now().UTC(),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.EnqueueWebhook(ctx, interested.ID, c.ID, interested.Phone, "http://example.test/hook", `{}`); err != nil {
+	if _, err := st.EnqueueWebhook(ctx, interested.ID, c.ID, 0, "", interested.Phone, "http://example.test/hook", `{}`); err != nil {
 		t.Fatal(err)
 	}
 	return c, byName
@@ -403,7 +404,7 @@ func seedExportCampaign(t *testing.T, st *Store, name string, start time.Time, n
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.ImportLeads(ctx, c.ID, []LeadInput{{Phone: "555" + name, Name: name}}); err != nil {
+	if _, _, err := st.ImportLeads(ctx, c.ID, 0, []LeadInput{{Phone: "555" + name, Name: name}}); err != nil {
 		t.Fatal(err)
 	}
 	leads, err := st.ListLeads(ctx, LeadFilter{CampaignID: c.ID})
@@ -413,9 +414,10 @@ func seedExportCampaign(t *testing.T, st *Store, name string, start time.Time, n
 	for i := 0; i < n; i++ {
 		at := start.Add(time.Duration(i) * time.Minute)
 		if err := st.InsertCallLog(ctx, CallLog{
-			CampaignID: c.ID, LeadID: leads[0].ID,
-			Uniqueid:    fmt.Sprintf("uid-%s-%d", name, i),
-			Outcome:     string(StateNoAnswer), HangupCause: "No answer",
+			CampaignID: c.ID, ListID: leads[0].ListID, LeadID: leads[0].ID,
+			Phone: leads[0].Phone, Name: leads[0].Name,
+			Uniqueid: fmt.Sprintf("uid-%s-%d", name, i),
+			Outcome:  string(StateNoAnswer), HangupCause: "No answer",
 			StartedAt: at, FinishedAt: at.Add(35 * time.Second),
 		}); err != nil {
 			t.Fatal(err)

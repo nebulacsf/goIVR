@@ -27,30 +27,38 @@ type CampaignSummary struct {
 	Configured bool
 }
 
-// LeadRow is a lead joined with the name of its campaign, so a report can show
-// both without a second query.
+// LeadRow is a lead joined with the name of its campaign and of its list, so a
+// report can show both without a second query.
 type LeadRow struct {
 	Lead
 	CampaignName string
+	ListName     string
 }
 
-// CallLogRow is one row of call_logs joined with the campaign name and the
-// lead phone, which is what makes an audit of a single number possible.
-// ExportCallLogs also fills LeadName so a dump needs no second query.
+// CallLogRow is one row of call_logs joined with the campaign name and the list
+// name. Phone and LeadName come from the snapshot stored in the log row itself,
+// not from a join with `leads`: the log has to stay readable after its list,
+// and therefore its lead, was deleted. ExportCallLogs fills LeadName too so a
+// dump needs no second query.
 type CallLogRow struct {
 	CallLog
 	ID           int64
 	CampaignName string
+	ListName     string
 	Phone        string
 	LeadName     string
 }
 
 // WebhookRow is a webhook_queue row joined with the campaign name. The payload
 // is deliberately not selected: it can be large and the audit rarely needs it.
+// ListName comes from the snapshot in the row, so it survives the deletion of
+// the list.
 type WebhookRow struct {
 	ID            int64
 	LeadID        int64
 	CampaignID    int64
+	ListID        int64
+	ListName      string
 	CampaignName  string
 	Phone         string
 	URL           string
@@ -62,18 +70,21 @@ type WebhookRow struct {
 	LastError     string
 }
 
-// LeadFilter narrows ListLeads. A zero CampaignID means "any campaign".
+// LeadFilter narrows ListLeads. A zero CampaignID means "any campaign" and a
+// zero ListID means "every list of that campaign".
 type LeadFilter struct {
 	CampaignID int64
+	ListID     int64
 	States     []LeadState
 	Phone      string // partial match against the stored number
 	Limit      int
 }
 
 // CallLogFilter narrows ListCallLogs and ExportCallLogs. A zero CampaignID
-// means "any campaign".
+// means "any campaign" and a zero ListID means "every list".
 type CallLogFilter struct {
 	CampaignID int64
+	ListID     int64
 	Phone      string // partial match against the stored number
 	Outcome    string
 	Since      string // inclusive lower bound, date or full timestamp
@@ -84,6 +95,7 @@ type CallLogFilter struct {
 // ResetOptions configures ResetLeads.
 type ResetOptions struct {
 	CampaignID        int64
+	ListID            int64       // zero: every list of the campaign
 	States            []LeadState // empty: every state but INTERESTED_1
 	IncludeInterested bool        // also revert INTERESTED_1
 	Force             bool        // proceed even with transient leads
@@ -171,6 +183,10 @@ func (s *Store) ListLeads(ctx context.Context, f LeadFilter) ([]LeadRow, error) 
 		where = append(where, "l.phone LIKE ?")
 		args = append(args, "%"+phone+"%")
 	}
+	if f.ListID > 0 {
+		where = append(where, "l.list_id = ?")
+		args = append(args, f.ListID)
+	}
 	if len(f.States) > 0 {
 		ph := make([]string, len(f.States))
 		for i, st := range f.States {
@@ -179,9 +195,11 @@ func (s *Store) ListLeads(ctx context.Context, f LeadFilter) ([]LeadRow, error) 
 		}
 		where = append(where, fmt.Sprintf("l.state IN (%s)", strings.Join(ph, ",")))
 	}
-	q := `SELECT l.id, l.campaign_id, l.phone, l.name, l.state, l.attempts, l.last_uniqueid,
-	             l.interested_at, l.updated_at, c.name
-	      FROM leads l JOIN campaigns c ON c.id = l.campaign_id`
+	q := `SELECT l.id, l.campaign_id, l.list_id, l.phone, l.name, l.state, l.attempts, l.last_uniqueid,
+	             l.interested_at, l.updated_at, c.name, li.name
+	      FROM leads l
+	      JOIN campaigns c ON c.id = l.campaign_id
+	      JOIN lists li ON li.id = l.list_id`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -208,8 +226,9 @@ func (s *Store) ListLeads(ctx context.Context, f LeadFilter) ([]LeadRow, error) 
 // LeadByID loads a single lead.
 func (s *Store) LeadByID(ctx context.Context, id int64) (*Lead, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, campaign_id, phone, name, state, attempts, last_uniqueid, interested_at, updated_at
-		 FROM leads WHERE id = ?`, id)
+		`SELECT l.id, l.campaign_id, l.list_id, li.name, l.phone, l.name, l.state, l.attempts,
+		        l.last_uniqueid, l.interested_at, l.updated_at
+		 FROM leads l JOIN lists li ON li.id = l.list_id WHERE l.id = ?`, id)
 	if err != nil {
 		return nil, fmt.Errorf("store: lead %d: %w", id, err)
 	}
@@ -226,8 +245,10 @@ func (s *Store) LeadByID(ctx context.Context, id int64) (*Lead, error) {
 // LeadsByPhone returns the leads whose stored number matches exactly. A zero
 // campaignID searches every campaign.
 func (s *Store) LeadsByPhone(ctx context.Context, campaignID int64, phone string) ([]Lead, error) {
-	q := `SELECT id, campaign_id, phone, name, state, attempts, last_uniqueid, interested_at, updated_at
-	      FROM leads WHERE phone = ?`
+	q := `SELECT l.id, l.campaign_id, l.list_id, li.name, l.phone, l.name, l.state, l.attempts,
+	             l.last_uniqueid, l.interested_at, l.updated_at
+	      FROM leads l JOIN lists li ON li.id = l.list_id
+	      WHERE l.phone = ?`
 	args := []any{strings.TrimSpace(phone)}
 	if campaignID > 0 {
 		q += " AND campaign_id = ?"
@@ -259,8 +280,12 @@ func (s *Store) ListCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogRow
 		args = append(args, f.CampaignID)
 	}
 	if phone := strings.TrimSpace(f.Phone); phone != "" {
-		where = append(where, "l.phone LIKE ?")
+		where = append(where, "cl.phone LIKE ?")
 		args = append(args, "%"+phone+"%")
+	}
+	if f.ListID > 0 {
+		where = append(where, "cl.list_id = ?")
+		args = append(args, f.ListID)
 	}
 	if outcome := strings.TrimSpace(f.Outcome); outcome != "" {
 		where = append(where, "cl.outcome = ?")
@@ -274,11 +299,15 @@ func (s *Store) ListCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogRow
 		where = append(where, "cl.started_at < ?")
 		args = append(args, until)
 	}
-	q := `SELECT cl.id, cl.campaign_id, cl.lead_id, cl.action_id, cl.uniqueid, cl.outcome,
-	             cl.hangup_cause, cl.started_at, cl.finished_at, c.name, l.phone
+	// Phone and name come from the snapshot stored in the log row, not from a
+	// join with `leads`: the log must stay readable after its list, and
+	// therefore its lead, was deleted.
+	q := `SELECT cl.id, cl.campaign_id, cl.list_id, cl.lead_id, cl.phone, cl.name, cl.action_id,
+	             cl.uniqueid, cl.outcome, cl.hangup_cause, cl.started_at, cl.finished_at,
+	             c.name, COALESCE(li.name, '')
 	      FROM call_logs cl
 	      JOIN campaigns c ON c.id = cl.campaign_id
-	      JOIN leads l ON l.id = cl.lead_id`
+	      LEFT JOIN lists li ON li.id = cl.list_id`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -298,8 +327,9 @@ func (s *Store) ListCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogRow
 			started  string
 			finished string
 		)
-		if err := rows.Scan(&r.ID, &r.CampaignID, &r.LeadID, &r.ActionID, &r.Uniqueid, &r.Outcome,
-			&r.HangupCause, &started, &finished, &r.CampaignName, &r.Phone); err != nil {
+		if err := rows.Scan(&r.ID, &r.CampaignID, &r.ListID, &r.LeadID, &r.Phone, &r.LeadName, &r.ActionID,
+			&r.Uniqueid, &r.Outcome, &r.HangupCause, &started, &finished,
+			&r.CampaignName, &r.ListName); err != nil {
 			return nil, err
 		}
 		r.StartedAt, _ = time.Parse(timeLayout, started)
@@ -322,6 +352,10 @@ func (s *Store) ExportCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogR
 		where = append(where, "cl.campaign_id = ?")
 		args = append(args, f.CampaignID)
 	}
+	if f.ListID > 0 {
+		where = append(where, "cl.list_id = ?")
+		args = append(args, f.ListID)
+	}
 	if since := normalizeSince(f.Since); since != "" {
 		where = append(where, "cl.started_at >= ?")
 		args = append(args, since)
@@ -330,11 +364,12 @@ func (s *Store) ExportCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogR
 		where = append(where, "cl.started_at < ?")
 		args = append(args, until)
 	}
-	q := `SELECT cl.id, cl.campaign_id, cl.lead_id, cl.action_id, cl.uniqueid, cl.outcome,
-	             cl.hangup_cause, cl.started_at, cl.finished_at, c.name, l.phone, l.name
+	q := `SELECT cl.id, cl.campaign_id, cl.list_id, cl.lead_id, cl.phone, cl.name, cl.action_id,
+	             cl.uniqueid, cl.outcome, cl.hangup_cause, cl.started_at, cl.finished_at,
+	             c.name, COALESCE(li.name, '')
 	      FROM call_logs cl
 	      JOIN campaigns c ON c.id = cl.campaign_id
-	      JOIN leads l ON l.id = cl.lead_id`
+	      LEFT JOIN lists li ON li.id = cl.list_id`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -353,8 +388,9 @@ func (s *Store) ExportCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogR
 			started  string
 			finished string
 		)
-		if err := rows.Scan(&r.ID, &r.CampaignID, &r.LeadID, &r.ActionID, &r.Uniqueid, &r.Outcome,
-			&r.HangupCause, &started, &finished, &r.CampaignName, &r.Phone, &r.LeadName); err != nil {
+		if err := rows.Scan(&r.ID, &r.CampaignID, &r.ListID, &r.LeadID, &r.Phone, &r.LeadName, &r.ActionID,
+			&r.Uniqueid, &r.Outcome, &r.HangupCause, &started, &finished,
+			&r.CampaignName, &r.ListName); err != nil {
 			return nil, err
 		}
 		r.StartedAt, _ = time.Parse(timeLayout, started)
@@ -428,8 +464,8 @@ func (s *Store) ListWebhookRows(ctx context.Context, campaignID int64, phone str
 		where = append(where, "w.phone LIKE ?")
 		args = append(args, "%"+p+"%")
 	}
-	q := `SELECT w.id, w.lead_id, w.campaign_id, c.name, w.phone, w.url, w.attempts, w.state,
-	             w.created_at, w.next_attempt_at, w.sent_at, w.last_error
+	q := `SELECT w.id, w.lead_id, w.campaign_id, w.list_id, w.list_name, c.name, w.phone, w.url,
+	             w.attempts, w.state, w.created_at, w.next_attempt_at, w.sent_at, w.last_error
 	      FROM webhook_queue w JOIN campaigns c ON c.id = w.campaign_id`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
@@ -451,8 +487,8 @@ func (s *Store) ListWebhookRows(ctx context.Context, campaignID int64, phone str
 			next    string
 			sent    sql.NullString
 		)
-		if err := rows.Scan(&r.ID, &r.LeadID, &r.CampaignID, &r.CampaignName, &r.Phone, &r.URL,
-			&r.Attempts, &r.State, &created, &next, &sent, &r.LastError); err != nil {
+		if err := rows.Scan(&r.ID, &r.LeadID, &r.CampaignID, &r.ListID, &r.ListName, &r.CampaignName,
+			&r.Phone, &r.URL, &r.Attempts, &r.State, &created, &next, &sent, &r.LastError); err != nil {
 			return nil, err
 		}
 		r.CreatedAt, _ = time.Parse(timeLayout, created)
@@ -494,13 +530,17 @@ func (s *Store) ResetLeads(ctx context.Context, opts ResetOptions) (ResetResult,
 	defer func() { _ = tx.Rollback() }()
 
 	placeholders := make([]string, len(states))
-	inArgs := make([]any, 0, len(states)+1)
+	inArgs := make([]any, 0, len(states)+2)
 	inArgs = append(inArgs, opts.CampaignID)
 	for i, st := range states {
 		placeholders[i] = "?"
 		inArgs = append(inArgs, string(st))
 	}
 	where := fmt.Sprintf("campaign_id = ? AND state IN (%s)", strings.Join(placeholders, ","))
+	if opts.ListID > 0 {
+		where += " AND list_id = ?"
+		inArgs = append(inArgs, opts.ListID)
+	}
 
 	res.ByState = make(map[LeadState]int, len(states))
 	rows, err := tx.QueryContext(ctx,
@@ -529,17 +569,24 @@ func (s *Store) ResetLeads(ctx context.Context, opts ResetOptions) (ResetResult,
 	}
 
 	keptPlaceholders := make([]string, len(states))
-	keptArgs := make([]any, 0, len(states)+1)
+	keptArgs := make([]any, 0, len(states)+2)
 	keptArgs = append(keptArgs, opts.CampaignID)
 	for i, st := range states {
 		keptPlaceholders[i] = "?"
 		keptArgs = append(keptArgs, string(st))
 	}
+	keptWhere := `campaign_id = ? AND state NOT IN (` + strings.Join(keptPlaceholders, ",") + `)`
+	if opts.ListID > 0 {
+		keptWhere += ` AND list_id = ?`
+		keptArgs = append(keptArgs, opts.ListID)
+	}
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM leads WHERE campaign_id = ? AND state NOT IN (`+
-			strings.Join(keptPlaceholders, ",")+`)`, keptArgs...).Scan(&res.Kept); err != nil {
+		`SELECT COUNT(*) FROM leads WHERE `+keptWhere, keptArgs...).Scan(&res.Kept); err != nil {
 		return res, fmt.Errorf("store: reset kept count: %w", err)
 	}
+	// The audit counters are campaign-wide on purpose: they tell the operator
+	// what a reset preserved, and call_logs/webhook_queue outlive both leads and
+	// lists, so they are never narrowed by a list-scoped reset.
 	if err := tx.QueryRowContext(ctx,
 		`SELECT (SELECT COUNT(*) FROM call_logs WHERE campaign_id = ?),
 		        (SELECT COUNT(*) FROM webhook_queue WHERE campaign_id = ? AND state IN (?, ?)),
@@ -706,8 +753,8 @@ func scanLeadRow(rows *sql.Rows) (*LeadRow, error) {
 		iat sql.NullString
 		upd string
 	)
-	if err := rows.Scan(&r.ID, &r.CampaignID, &r.Phone, &r.Name, &st, &r.Attempts,
-		&r.LastUniqueid, &iat, &upd, &r.CampaignName); err != nil {
+	if err := rows.Scan(&r.ID, &r.CampaignID, &r.ListID, &r.Phone, &r.Name, &st, &r.Attempts,
+		&r.LastUniqueid, &iat, &upd, &r.CampaignName, &r.ListName); err != nil {
 		return nil, err
 	}
 	r.State = LeadState(st)

@@ -209,6 +209,7 @@ It is the multi-campaign view: use it to pick the campaign you then pass to
 func newLeadsCmd(a *app) *cobra.Command {
 	var (
 		campaignRef string
+		listRef     string
 		stateFlags  []string
 		phoneFlag   string
 		limit       int
@@ -241,6 +242,13 @@ number (lead row, call_logs and webhook_queue).`,
 				return err
 			}
 			f := store.LeadFilter{CampaignID: c.ID, States: states, Limit: limit}
+			if strings.TrimSpace(listRef) != "" {
+				l, err := st.ResolveList(ctx, c.ID, listRef)
+				if err != nil {
+					return err
+				}
+				f.ListID = l.ID
+			}
 			if strings.TrimSpace(phoneFlag) != "" {
 				f.Phone = normalizeQueryPhone(phoneFlag)
 			}
@@ -254,14 +262,15 @@ number (lead row, call_logs and webhook_queue).`,
 				return nil
 			}
 			w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(w, "ID\tPHONE\tNAME\tSTATE\tATTEMPTS\tINTERESTED_AT\tUPDATED\tUNIQUEID")
+			fmt.Fprintln(w, "ID\tPHONE\tNAME\tLIST\tSTATE\tATTEMPTS\tINTERESTED_AT\tUPDATED\tUNIQUEID")
 			for _, l := range rows {
 				interested := ""
 				if l.InterestedAt != nil {
 					interested = formatTime(*l.InterestedAt)
 				}
-				fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
-					l.ID, l.Phone, l.Name, l.State, l.Attempts, interested, formatTime(l.UpdatedAt), l.LastUniqueid)
+				fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+					l.ID, l.Phone, l.Name, l.ListName, l.State, l.Attempts, interested,
+					formatTime(l.UpdatedAt), l.LastUniqueid)
 			}
 			if err := w.Flush(); err != nil {
 				return err
@@ -271,6 +280,7 @@ number (lead row, call_logs and webhook_queue).`,
 		},
 	}
 	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (required)")
+	cmd.Flags().StringVar(&listRef, "list", "", "only leads of this list (name or id inside --campaign)")
 	cmd.Flags().StringSliceVar(&stateFlags, "state", nil, "filter by state, repeatable or comma separated")
 	cmd.Flags().StringVar(&phoneFlag, "phone", "", "partial phone match")
 	cmd.Flags().IntVar(&limit, "limit", 50, "maximum number of rows")
@@ -280,6 +290,7 @@ number (lead row, call_logs and webhook_queue).`,
 func newCallsCmd(a *app) *cobra.Command {
 	var (
 		campaignRef string
+		listRef     string
 		phoneFlags  []string
 		outcome     string
 		since       string
@@ -308,6 +319,15 @@ sent back to PENDING.`,
 					return err
 				}
 				f.CampaignID = c.ID
+				if strings.TrimSpace(listRef) != "" {
+					l, err := st.ResolveList(ctx, c.ID, listRef)
+					if err != nil {
+						return err
+					}
+					f.ListID = l.ID
+				}
+			} else if strings.TrimSpace(listRef) != "" {
+				return fmt.Errorf("--list needs --campaign: list names are only unique inside a campaign")
 			}
 			if len(phoneFlags) == 0 {
 				return a.printCalls(cmd, st, f, "")
@@ -321,6 +341,7 @@ sent back to PENDING.`,
 		},
 	}
 	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (default: all campaigns)")
+	cmd.Flags().StringVar(&listRef, "list", "", "only calls logged against this list (name or id inside --campaign)")
 	cmd.Flags().StringSliceVar(&phoneFlags, "phone", nil, "partial phone match, repeatable")
 	cmd.Flags().StringVar(&outcome, "outcome", "", "filter by outcome, e.g. BUSY or ORIGINATE_REJECTED")
 	cmd.Flags().StringVar(&since, "since", "", "only calls started on or after this date (YYYY-MM-DD or RFC3339)")
@@ -345,14 +366,14 @@ func (a *app) printCalls(cmd *cobra.Command, st *store.Store, f store.CallLogFil
 		return nil
 	}
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "STARTED\tCAMPAIGN\tPHONE\tOUTCOME\tCAUSE\tDURATION\tUNIQUEID")
+	fmt.Fprintln(w, "STARTED\tCAMPAIGN\tLIST\tPHONE\tOUTCOME\tCAUSE\tDURATION\tUNIQUEID")
 	for _, r := range rows {
 		duration := ""
 		if !r.StartedAt.IsZero() && !r.FinishedAt.IsZero() {
 			duration = r.FinishedAt.Sub(r.StartedAt).Round(time.Second).String()
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			formatTime(r.StartedAt), r.CampaignName, r.Phone, r.Outcome, r.HangupCause, duration, r.Uniqueid)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			formatTime(r.StartedAt), r.CampaignName, r.ListName, r.Phone, r.Outcome, r.HangupCause, duration, r.Uniqueid)
 	}
 	return w.Flush()
 }
@@ -361,6 +382,7 @@ func newLookupCmd(a *app) *cobra.Command {
 	var (
 		phoneFlags  []string
 		campaignRef string
+		listRef     string
 		limit       int
 	)
 	cmd := &cobra.Command{
@@ -382,13 +404,25 @@ touching SQLite by hand. --phone is a partial match after normalisation, so
 				return fmt.Errorf("--phone is required")
 			}
 			ctx := commandContext(cmd)
-			var campaignID int64
+			var (
+				campaignID int64
+				listID     int64
+			)
 			if campaignRef != "" {
 				c, err := st.ResolveCampaign(ctx, campaignRef)
 				if err != nil {
 					return err
 				}
 				campaignID = c.ID
+				if strings.TrimSpace(listRef) != "" {
+					l, err := st.ResolveList(ctx, c.ID, listRef)
+					if err != nil {
+						return err
+					}
+					listID = l.ID
+				}
+			} else if strings.TrimSpace(listRef) != "" {
+				return fmt.Errorf("--list needs --campaign: list names are only unique inside a campaign")
 			}
 			out := cmd.OutOrStdout()
 			for i, raw := range phoneFlags {
@@ -396,7 +430,7 @@ touching SQLite by hand. --phone is a partial match after normalisation, so
 				if i > 0 {
 					fmt.Fprintln(out)
 				}
-				if err := printLookup(cmd, st, campaignID, phone, limit); err != nil {
+				if err := printLookup(cmd, st, campaignID, listID, phone, limit); err != nil {
 					return err
 				}
 			}
@@ -405,14 +439,15 @@ touching SQLite by hand. --phone is a partial match after normalisation, so
 	}
 	cmd.Flags().StringSliceVar(&phoneFlags, "phone", nil, "phone number to audit, repeatable (required)")
 	cmd.Flags().StringVar(&campaignRef, "campaign", "", "limit the report to one campaign (default: all)")
+	cmd.Flags().StringVar(&listRef, "list", "", "limit the report to one list of --campaign")
 	cmd.Flags().IntVar(&limit, "limit", 50, "maximum call_logs and webhook rows per section")
 	return cmd
 }
 
-func printLookup(cmd *cobra.Command, st *store.Store, campaignID int64, phone string, limit int) error {
+func printLookup(cmd *cobra.Command, st *store.Store, campaignID, listID int64, phone string, limit int) error {
 	out := cmd.OutOrStdout()
 	ctx := commandContext(cmd)
-	leads, err := st.ListLeads(ctx, store.LeadFilter{CampaignID: campaignID, Phone: phone, Limit: limit})
+	leads, err := st.ListLeads(ctx, store.LeadFilter{CampaignID: campaignID, ListID: listID, Phone: phone, Limit: limit})
 	if err != nil {
 		return err
 	}
@@ -421,35 +456,37 @@ func printLookup(cmd *cobra.Command, st *store.Store, campaignID int64, phone st
 		fmt.Fprintln(out, "no lead matches this number")
 	} else {
 		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "LEAD_ID\tCAMPAIGN\tNAME\tSTATE\tATTEMPTS\tINTERESTED_AT\tUNIQUEID")
+		fmt.Fprintln(w, "LEAD_ID\tCAMPAIGN\tLIST\tNAME\tSTATE\tATTEMPTS\tINTERESTED_AT\tUNIQUEID")
 		for _, l := range leads {
 			interested := ""
 			if l.InterestedAt != nil {
 				interested = formatTime(*l.InterestedAt)
 			}
-			fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s\t%s\n",
-				l.ID, l.CampaignName, l.Name, l.State, l.Attempts, interested, l.LastUniqueid)
+			fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
+				l.ID, l.CampaignName, l.ListName, l.Name, l.State, l.Attempts, interested, l.LastUniqueid)
 		}
 		if err := w.Flush(); err != nil {
 			return err
 		}
 	}
 
-	calls, err := st.ListCallLogs(ctx, store.CallLogFilter{CampaignID: campaignID, Phone: phone, Limit: limit})
+	// Phone and outcome come from the snapshot inside call_logs, so this section
+	// still answers after the list (and therefore the lead) was deleted.
+	calls, err := st.ListCallLogs(ctx, store.CallLogFilter{CampaignID: campaignID, ListID: listID, Phone: phone, Limit: limit})
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "\ncalls: %d\n", len(calls))
 	if len(calls) > 0 {
 		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(w, "STARTED\tCAMPAIGN\tOUTCOME\tCAUSE\tDURATION\tUNIQUEID")
+		fmt.Fprintln(w, "STARTED\tCAMPAIGN\tLIST\tOUTCOME\tCAUSE\tDURATION\tUNIQUEID")
 		for _, c := range calls {
 			duration := ""
 			if !c.StartedAt.IsZero() && !c.FinishedAt.IsZero() {
 				duration = c.FinishedAt.Sub(c.StartedAt).Round(time.Second).String()
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-				formatTime(c.StartedAt), c.CampaignName, c.Outcome, c.HangupCause, duration, c.Uniqueid)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				formatTime(c.StartedAt), c.CampaignName, c.ListName, c.Outcome, c.HangupCause, duration, c.Uniqueid)
 		}
 		if err := w.Flush(); err != nil {
 			return err
@@ -465,14 +502,14 @@ func printLookup(cmd *cobra.Command, st *store.Store, campaignID int64, phone st
 		return nil
 	}
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tCAMPAIGN\tSTATE\tATTEMPTS\tCREATED\tSENT\tLAST_ERROR")
+	fmt.Fprintln(w, "ID\tCAMPAIGN\tLIST\tSTATE\tATTEMPTS\tCREATED\tSENT\tLAST_ERROR")
 	for _, h := range hooks {
 		sent := ""
 		if h.SentAt != nil {
 			sent = formatTime(*h.SentAt)
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%d\t%s\t%s\t%s\n",
-			h.ID, h.CampaignName, h.State, h.Attempts, formatTime(h.CreatedAt), sent, h.LastError)
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+			h.ID, h.CampaignName, h.ListName, h.State, h.Attempts, formatTime(h.CreatedAt), sent, h.LastError)
 	}
 	return w.Flush()
 }

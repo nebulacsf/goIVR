@@ -442,7 +442,10 @@ func (d *Dialer) auditReject(lead store.Lead, actionID, cause string) {
 	now := time.Now().UTC()
 	entry := store.CallLog{
 		CampaignID:  lead.CampaignID,
+		ListID:      lead.ListID,
 		LeadID:      lead.ID,
+		Phone:       lead.Phone,
+		Name:        lead.Name,
 		ActionID:    actionID,
 		Outcome:     outcomeOriginateRejected,
 		HangupCause: cause,
@@ -481,6 +484,7 @@ func (d *Dialer) originate(ctx context.Context, lead store.Lead) error {
 		"Variable", fmt.Sprintf("%s=%d", VarLeadID, lead.ID),
 	)
 	action.Add("Variable", fmt.Sprintf("%s=%d", VarCampaignID, lead.CampaignID))
+	action.Add("Variable", fmt.Sprintf("%s=%d", VarListID, lead.ListID))
 	if cfg.Originator != "" {
 		action.Set("CallerID", cfg.Originator)
 	}

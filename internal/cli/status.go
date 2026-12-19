@@ -68,6 +68,11 @@ type statusView struct {
 	HooksPending int
 	HooksDead    int
 
+	// Lists is the per-list breakdown of the campaign. It matters because a run
+	// only dials ACTIVE lists: PENDING leads parked in PAUSED ones make the run
+	// end while the counters still show PENDING > 0.
+	Lists []store.ListSummary
+
 	Now time.Time
 }
 
@@ -151,6 +156,10 @@ once, on exit.`,
 				if err != nil {
 					return statusView{}, nil, err
 				}
+				lists, err := st.ListRows(commandContext(cmd), c.ID)
+				if err != nil {
+					return statusView{}, nil, err
+				}
 				if !causesInit || stats.Failed != causesFailed || now.Sub(causesAt) >= causesCacheTTL {
 					causes, err = st.TopHangupCauses(commandContext(cmd), c.ID, 3)
 					if err != nil {
@@ -176,6 +185,7 @@ once, on exit.`,
 					CausesAt:     causesAt,
 					HooksPending: pendingHooks,
 					HooksDead:    deadHooks,
+					Lists:        lists,
 					Now:          now,
 				}
 				next := &statusSample{at: now, originated: freshOriginated(runs, now), finalized: finalized}
@@ -466,6 +476,13 @@ func buildStatusLines(v statusView, width int) []string {
 	// problem is the data or the carrier.
 	lines = append(lines, truncate("  Top Causes: "+causeSummary(v.Causes, v.Stats.Failed), width))
 
+	if block := listBlock(v.Lists); len(block) > 0 {
+		lines = append(lines, "")
+		for _, l := range block {
+			lines = append(lines, truncate(l, width))
+		}
+	}
+
 	if warnings := statusWarnings(v, live, cap); len(warnings) > 0 {
 		lines = append(lines, "")
 		for _, w := range warnings {
@@ -473,6 +490,23 @@ func buildStatusLines(v statusView, width int) []string {
 		}
 	}
 	return lines
+}
+
+// listBlock renders the per-list breakdown of the campaign. It is the answer to
+// "why did the run end with PENDING > 0": those leads belong to a list that is
+// not ACTIVE, so no run claims them.
+func listBlock(lists []store.ListSummary) []string {
+	if len(lists) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(lists)+1)
+	out = append(out, "LISTS")
+	for _, l := range lists {
+		out = append(out, fmt.Sprintf("  %-28s %-8s leads=%s pending=%s pressed1=%s calls=%s",
+			truncate(l.Name, 28), l.Status, humanCount(l.Total), humanCount(l.Pending),
+			humanCount(l.Interested), humanCount(l.Calls)))
+	}
+	return out
 }
 
 // statusWarnings lists the situations where the counters misrepresent the real

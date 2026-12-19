@@ -53,6 +53,20 @@ asynchronous webhook for each interested lead.
 Configuration and execution are separate: setup stores the whole campaign in
 SQLite and run only reads that row.
 
+A campaign is permanent configuration and a list is one upload of leads, so the
+daily workflow is "import a new list, retire the old ones" instead of creating a
+campaign per day:
+
+  goivr init
+  goivr setup --campaign promo --trunk PJSIP/troncal --cps 5 --max-channels 10
+  goivr import --campaign promo --list 2026-06-01 --create-list --file leads.csv
+  goivr lists pause --campaign promo --all-but-last   # retire yesterday's
+  goivr run --campaign promo            # dials every ACTIVE list, asks for y
+  goivr run --campaign promo --yes      # no prompt (systemd, cron)
+  goivr status --campaign promo
+  goivr lists --campaign promo
+  goivr export --campaign promo --only-interested --out interested.csv
+
 Typical flow:
   goivr init
   goivr import --campaign promo --file leads.csv --create
@@ -106,6 +120,7 @@ Logs go to stderr, so stdout stays machine-readable for status and export.`,
 		newStopCmd(a),
 		newStatusCmd(a),
 		newCampaignsCmd(a),
+		newListsCmd(a),
 		newLeadsCmd(a),
 		newCallsCmd(a),
 		newLookupCmd(a),

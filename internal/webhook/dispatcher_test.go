@@ -36,7 +36,7 @@ func enqueue(t *testing.T, st *store.Store, url string) store.WebhookItem {
 	if err != nil {
 		t.Fatalf("EnsureCampaign: %v", err)
 	}
-	if _, _, err := st.ImportLeads(ctx, camp.ID, []store.LeadInput{{Phone: "5551000009"}}); err != nil {
+	if _, _, err := st.ImportLeads(ctx, camp.ID, 0, []store.LeadInput{{Phone: "5551000009"}}); err != nil {
 		t.Fatalf("ImportLeads: %v", err)
 	}
 	leads, err := st.ClaimPendingLeads(ctx, camp.ID, 1)
@@ -44,7 +44,7 @@ func enqueue(t *testing.T, st *store.Store, url string) store.WebhookItem {
 		t.Fatalf("ClaimPendingLeads err=%v leads=%d", err, len(leads))
 	}
 	lead := leads[0]
-	if _, err := st.EnqueueWebhook(ctx, lead.ID, camp.ID, lead.Phone, url, `{"lead_id":1}`); err != nil {
+	if _, err := st.EnqueueWebhook(ctx, lead.ID, camp.ID, 0, "", lead.Phone, url, `{"lead_id":1}`); err != nil {
 		t.Fatalf("EnqueueWebhook: %v", err)
 	}
 	items, err := st.ClaimDueWebhooks(ctx, 1)
@@ -185,11 +185,11 @@ func TestWorkerDeliversQueuedJob(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureCampaign: %v", err)
 	}
-	if _, _, err := st.ImportLeads(ctx, camp.ID, []store.LeadInput{{Phone: "5551000010"}}); err != nil {
+	if _, _, err := st.ImportLeads(ctx, camp.ID, 0, []store.LeadInput{{Phone: "5551000010"}}); err != nil {
 		t.Fatalf("ImportLeads: %v", err)
 	}
 	leads, _ := st.ClaimPendingLeads(ctx, camp.ID, 1)
-	if _, err := st.EnqueueWebhook(ctx, leads[0].ID, camp.ID, leads[0].Phone, srv.URL, `{}`); err != nil {
+	if _, err := st.EnqueueWebhook(ctx, leads[0].ID, camp.ID, 0, "", leads[0].Phone, srv.URL, `{}`); err != nil {
 		t.Fatalf("EnqueueWebhook: %v", err)
 	}
 

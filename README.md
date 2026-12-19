@@ -24,6 +24,29 @@ CSV ──import──▶ SQLite(leads) ──run──▶ Dialer ──Originat
                                         └──▶ webhook_queue ──▶ POST JSON
 ```
 
+## Campañas y listas
+
+Igual que en Vicidial, hay dos niveles:
+
+- **`campaign`** es la configuración permanente: troncal, CPS, canales, webhook,
+  AMI. Se escribe con `setup` y no se cambia al subir leads.
+- **`list`** es una carga de leads dentro de una campaña (un día, un lote, un
+  proveedor). Su `status` decide si se marca: solo `ACTIVE` es elegible.
+
+El día a día es «subir la lista de hoy y retirar las de ayer»:
+
+```bash
+goivr import --campaign promo --list 2026-06-01 --create-list --file leads.csv
+goivr lists pause --campaign promo --all-but-last   # retira las anteriores
+goivr run --campaign promo --yes                    # marca todas las ACTIVE
+```
+
+Cada lista deduplica por `(list, phone)`, así que el mismo número puede volver a
+marcarse en una lista posterior; el importador avisa si un número ya está en
+otra lista `ACTIVE` de la campaña. Borrar una lista (`lists delete`) elimina sus
+leads pero **no** su historial: `call_logs` y `webhook_queue` guardan teléfono,
+nombre y lista dentro de la propia fila.
+
 ## Quickstart
 
 ```bash

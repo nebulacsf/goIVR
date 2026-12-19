@@ -18,6 +18,7 @@ import (
 const (
 	VarLeadID     = "LEAD_ID"
 	VarCampaignID = "CAMPAIGN_ID"
+	VarListID     = "LIST_ID"
 	// VarMarkedOne is set by the dialplan with Set(MARCA_UNO=1) when the callee
 	// presses 1. It is the redundant path for Asterisk builds where DTMFEnd is
 	// not emitted to AMI listeners.
@@ -33,7 +34,10 @@ const timeoutCause = "goivr: call timeout, no final AMI event"
 type callState struct {
 	leadID     int64
 	campaignID int64
+	listID     int64
+	listName   string
 	phone      string
+	leadName   string
 	actionID   string
 	uniqueid   string
 
@@ -117,7 +121,10 @@ func (c *Correlator) Register(actionID string, lead store.Lead) {
 	st := &callState{
 		leadID:     lead.ID,
 		campaignID: lead.CampaignID,
+		listID:     lead.ListID,
+		listName:   lead.ListName,
 		phone:      lead.Phone,
+		leadName:   lead.Name,
 		actionID:   actionID,
 		startedAt:  time.Now().UTC(),
 	}
@@ -200,7 +207,8 @@ func (c *Correlator) Active() []store.Lead {
 	defer c.mu.Unlock()
 	out := make([]store.Lead, 0, len(c.byAction))
 	for _, st := range c.byAction {
-		out = append(out, store.Lead{ID: st.leadID, CampaignID: st.campaignID, Phone: st.phone})
+		out = append(out, store.Lead{ID: st.leadID, CampaignID: st.campaignID, ListID: st.listID,
+			ListName: st.listName, Phone: st.phone, Name: st.leadName})
 	}
 	return out
 }
@@ -329,6 +337,11 @@ func (c *Correlator) onVarSet(ev *ami.Message) {
 		return
 	}
 
+	if strings.EqualFold(variable, VarListID) {
+		c.log.Debug("ami: list variable seen", "uniqueid", uniqueid, "value", value)
+		return
+	}
+
 	if !strings.EqualFold(variable, VarMarkedOne) || !isOne(value) {
 		return
 	}
@@ -404,6 +417,7 @@ func (c *Correlator) markInterested(st *callState, uniqueid, source string) {
 	}
 	st.interest = true
 	leadID, campaignID, phone := st.leadID, st.campaignID, st.phone
+	listID, listName := st.listID, st.listName
 	onInterested, webhookURL := c.onInterested, c.webhookURL
 	c.mu.Unlock()
 
@@ -415,8 +429,8 @@ func (c *Correlator) markInterested(st *callState, uniqueid, source string) {
 		return
 	}
 	if webhookURL != "" {
-		payload := webhookPayload(leadID, campaignID, phone, string(store.StateInterested))
-		if _, err := c.st.EnqueueWebhook(ctx, leadID, campaignID, phone, webhookURL, payload); err != nil {
+		payload := webhookPayload(leadID, campaignID, listID, listName, phone, string(store.StateInterested))
+		if _, err := c.st.EnqueueWebhook(ctx, leadID, campaignID, listID, listName, phone, webhookURL, payload); err != nil {
 			// The lead is already marked, so this is logged loudly but does not
 			// change the call outcome.
 			c.log.Error("dialer: could not enqueue webhook", "lead_id", leadID, "err", err)
@@ -533,7 +547,8 @@ func (c *Correlator) finish(st *callState, final store.LeadState, uniqueid, hang
 		uniqueid = st.uniqueid
 	}
 	leadID, campaignID, actionID, interest := st.leadID, st.campaignID, st.actionID, st.interest
-	phone := st.phone
+	phone, leadName := st.phone, st.leadName
+	listID := st.listID
 	if st.uniqueid != "" {
 		delete(c.byUnique, st.uniqueid)
 	}
@@ -560,7 +575,10 @@ func (c *Correlator) finish(st *callState, final store.LeadState, uniqueid, hang
 	}
 	entry := store.CallLog{
 		CampaignID:  campaignID,
+		ListID:      listID,
 		LeadID:      leadID,
+		Phone:       phone,
+		Name:        leadName,
 		ActionID:    actionID,
 		Uniqueid:    uniqueid,
 		Outcome:     string(final),
@@ -632,11 +650,15 @@ func parseLeadID(v string) int64 {
 	return id
 }
 
-// webhookPayload builds the JSON body posted for an interested lead.
-func webhookPayload(leadID, campaignID int64, phone, state string) string {
+// webhookPayload builds the JSON body posted for an interested lead. list_id and
+// list_name are additive fields: consumers that only read campaign_id/phone keep
+// working, and the list identifies which daily upload produced the lead.
+func webhookPayload(leadID, campaignID, listID int64, listName, phone, state string) string {
 	body := map[string]any{
 		"lead_id":     leadID,
 		"campaign_id": campaignID,
+		"list_id":     listID,
+		"list_name":   listName,
 		"phone":       phone,
 		"state":       state,
 		"timestamp":   time.Now().UTC().Format(time.RFC3339),

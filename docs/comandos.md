@@ -13,16 +13,17 @@ goivr [--db ruta] <comando> [flags]
 | Comando | Qué hace | Ejemplo |
 | --- | --- | --- |
 | `init` | Crea el fichero SQLite y aplica el esquema (idempotente) | `goivr init` |
-| `import` | Carga números desde uno o varios CSV en una campaña | `goivr import --campaign promo --create dir/*.csv` |
+| `import` | Carga números desde uno o varios CSV en una **lista** de la campaña; avisa si ya están en otra lista `ACTIVE` | `goivr import --campaign promo --list 2026-06-01 --create-list --file leads.csv` |
 | `setup` | Guarda **toda** la configuración de la campaña sin marcar; si hay un `run` vivo avisa de qué campos se aplican en caliente y cuáles exigen reiniciar | `goivr setup --campaign promo --trunk PJSIP/troncal_salida --cps 5` |
-| `run` | Marca los leads `PENDING` con la configuración guardada y entrega los webhooks. Se niega si otro `run` está marcando esa campaña (`--allow-duplicate-run` lo fuerza) | `goivr run --campaign promo --yes` |
+| `run` | Marca los leads `PENDING` de las listas `ACTIVE` con la configuración guardada y entrega los webhooks. Se niega si otro `run` está marcando esa campaña (`--allow-duplicate-run` lo fuerza) o si no hay ninguna lista `ACTIVE` | `goivr run --campaign promo --yes` |
 | `stop` | Detiene desde fuera un `run` en marcha: escribe la marca de parada y espera el drenado | `goivr stop --campaign promo` |
-| `status` | Progreso de **una** campaña (contadores por estado) y canales vivos; `--watch` lo refresca | `goivr status --campaign promo --watch` |
+| `status` | Progreso de **una** campaña (contadores por estado), canales vivos y desglose por lista; `--watch` lo refresca | `goivr status --campaign promo --watch` |
 | `campaigns` | Todas las campañas con leads, llamadas, marca 1 y webhooks | `goivr campaigns` |
-| `leads` | Leads de una campaña, filtrables por estado y teléfono | `goivr leads --campaign promo --state PENDING --limit 20` |
+| `lists` | Listas de una campaña con estado, origen y contadores; subcomandos `create`, `pause`, `activate`, `archive`, `delete` | `goivr lists --campaign promo` |
+| `leads` | Leads de una campaña, filtrables por lista, estado y teléfono | `goivr leads --campaign promo --list 2026-06-01 --state PENDING` |
 | `calls` | Intentos de llamada (`call_logs`), el más reciente primero | `goivr calls --phone 600111222` |
 | `lookup` | Ficha completa de un número: lead + llamadas + webhooks | `goivr lookup --phone 600111222` |
-| `reset` | Devuelve los leads de una campaña a `PENDING` para remarcar | `goivr reset --campaign promo --dry-run` |
+| `reset` | Devuelve los leads de una campaña (o de una lista) a `PENDING` para remarcar | `goivr reset --campaign promo --list 2026-06-01 --dry-run` |
 | `set-state` | Fuerza el estado de **un** lead | `goivr set-state --campaign promo --phone 600111222 --state PENDING` |
 | `export` | Vuelca los leads de una campaña o, con `--since`/`--until`, el histórico de `call_logs` por fecha (todas las campañas si no se pasa `--campaign`) | `goivr export --since $(date -d yesterday +%F) --until $(date -d yesterday +%F) --out ayer.csv` |
 | `version` | Imprime la versión del binario | `goivr version` |
@@ -43,12 +44,37 @@ Los logs van a **stderr** y los datos a **stdout**, así que
 
 | Tipo | Comandos | Toca la base |
 | --- | --- | --- |
-| Lectura | `status`, `campaigns`, `leads`, `calls`, `lookup`, `export`, `version` | No (solo `SELECT`; `export` escribe un CSV en disco) |
-| Escritura | `init`, `import`, `setup`, `run`, `stop`, `reset`, `set-state` | Sí |
+| Lectura | `status`, `campaigns`, `lists`, `leads`, `calls`, `lookup`, `export`, `version` | No (solo `SELECT`; `export` escribe un CSV en disco) |
+| Escritura | `init`, `import`, `setup`, `run`, `stop`, `reset`, `set-state`, `lists pause|activate|archive|delete|create` | Sí |
 
 Ninguno de los comandos de escritura **borra** filas: `call_logs` es la
 auditoría append-only y `webhook_queue` el outbox durable. Un `reset` cambia
-`leads.state` y `leads.updated_at` y deja ambas tablas intactas.
+`leads.state` y `leads.updated_at` y deja ambas tablas intactas. La única
+excepción es `lists delete`, que borra la lista y sus leads pero conserva
+`call_logs` y `webhook_queue`, porque ambas guardan teléfono, nombre y lista
+dentro de la propia fila y no cuelgan de `leads` por clave ajena.
+
+## Ciclo de vida de una lista
+
+| Estado | Se marca | Cómo se llega | Cómo se sale |
+| --- | --- | --- | --- |
+| `ACTIVE` | sí | `import --create-list`, `lists create`, `lists activate` | `lists pause`, `lists archive`, `lists delete` |
+| `PAUSED` | no | `lists pause` (reversible) | `lists activate` |
+| `ARCHIVED` | no | `lists archive` (terminal) | `lists activate` o `lists delete` |
+
+`lists pause --campaign promo --all-but-last` es el comando diario: deja
+`ACTIVE` solo la última lista creada y pausa las anteriores. Pausar una lista
+mientras un `run` está en marcha surte efecto en la siguiente reclamación de
+lote; las llamadas ya descolgadas terminan con normalidad.
+
+## Migración desde una base sin listas
+
+Al abrir una base v4 con el binario nuevo, la migración crea una lista `ACTIVE`
+por campaña con **el nombre de la campaña**, repunta todos sus leads a ella y
+rellena el teléfono, el nombre y la lista de los `call_logs` existentes. Un
+`goivr import --campaign promo --file leads.csv` sin `--list` sigue apuntando a
+esa misma lista, así que los scripts actuales no cambian. Conviene hacer copia
+antes: `sqlite3 goivr.db ".backup goivr-v4.db"`.
 
 Todos los comandos de lectura son seguros mientras `run` está trabajando sobre la
 misma base: SQLite se abre en WAL con `busy_timeout=5000`, así que lectores y

@@ -29,6 +29,11 @@ detalle de configuración, ver [configuracion.md](configuracion.md); para el dis
 | `in progress` mucho mayor que `--max-channels` | `DIALING` incluye el lote reclamado antes de tener canal, o hay dos `run` sobre la campaña | `goivr status --campaign x --watch`: ver [in progress vs max-channels](#in-progress-vs-max-channels) |
 | `status` enseña un `run` con latido `STALE` | el proceso murió sin limpiar `run_state` | el siguiente `run` lo purga al arrancar; comprueba con `ps -p <pid>` |
 | `campaign "x" does not exist` | falta `--create` en el primer import | `goivr import --campaign x --file leads.csv --create` |
+| `campaign "x" has no ACTIVE list` al lanzar `run` | todas sus listas están `PAUSED`/`ARCHIVED`, o nunca se importó nada | `goivr lists --campaign x`; `lists activate --campaign x --list <nombre>` o `import --create-list` |
+| `run` termina pero `status` sigue mostrando `PENDING > 0` | esos `PENDING` viven en listas `PAUSED`/`ARCHIVED`, que no se marcan | `goivr lists --campaign x` (columna `STATUS`); activar la lista o `reset` para otra pasada |
+| `campaign has no list "y"` en `import` | la lista no existe y no se pasó `--create-list` (el default solo auto-crea la lista con el nombre de la campaña) | añadir `--create-list` o `goivr lists create --campaign x --list y` |
+| `list "y" has N INTERESTED_1 lead(s)` en `lists delete` | borrar la lista eliminaría esas filas de `export --only-interested` | `goivr lists archive --campaign x --list y` o `--force` (los `call_logs` y los webhooks se conservan igualmente) |
+| `phone X matches N leads in campaign Y` en `set-state` | con dedup por lista el mismo número puede estar en varias listas | añadir `--list <nombre>` o usar `--lead-id` |
 | `no usable phone numbers found` | CSV con cabecera rara o números por debajo de `--min-digits` | `goivr import … --dry-run --min-digits 3` para ver qué se descarta |
 | Prefijo con espacios en el canal | `--number-prefix ' 69 '` en versiones anteriores a `setup` | ya se normaliza; comprueba con `setup --dry-run` |
 | Webhooks en `DEAD` | endpoint caído más de 5 intentos | revisar `last_error`; reencolar con el `UPDATE` de abajo |
@@ -234,9 +239,11 @@ No. Al arrancar, `run` revierte `DIALING`/`RINGING`/`IN_CALL` a `PENDING`. Los
 `call_logs` de esos intentos se quedan sin fila de cierre, que es lo esperado.
 
 **¿Se puede reimportar el mismo CSV?**
-Sí, y es inocuo: `UNIQUE(campaign_id, phone)` hace que todo salga como
-*duplicates skipped*. Para añadir números nuevos basta con un CSV con solo los
-nuevos.
+Sí, y es inocuo: `UNIQUE(list_id, phone)` hace que todo salga como
+*duplicates skipped* al reimportar en la misma lista. Para añadir números nuevos
+basta con un CSV con solo los nuevos. Si lo que quieres es volver a llamar a los
+mismos números de ayer, impórtalos en una lista nueva (`--list 2026-06-02
+--create-list`): el dedup es por lista, no por campaña.
 
 **¿Por qué el lead quedó `ANSWERED_NO_DTMF` si el cliente dice que pulsó 1?**
 Dos causas típicas: el audio usaba `Playback` (bloquea el canal, el dígito no

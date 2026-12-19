@@ -33,7 +33,7 @@ func newCorrelatorTestStore(t *testing.T) (*store.Store, store.Campaign, store.L
 	if err != nil {
 		t.Fatalf("EnsureCampaign: %v", err)
 	}
-	if _, _, err := st.ImportLeads(ctx, camp.ID, []store.LeadInput{{Phone: "5551000001"}}); err != nil {
+	if _, _, err := st.ImportLeads(ctx, camp.ID, 0, []store.LeadInput{{Phone: "5551000001"}}); err != nil {
 		t.Fatalf("ImportLeads: %v", err)
 	}
 	leads, err := st.ClaimPendingLeads(ctx, camp.ID, 1)
@@ -45,7 +45,7 @@ func newCorrelatorTestStore(t *testing.T) (*store.Store, store.Campaign, store.L
 
 func leadRow(t *testing.T, st *store.Store, campaignID, leadID int64) store.ExportRow {
 	t.Helper()
-	rows, err := st.ExportRows(context.Background(), campaignID, false)
+	rows, err := st.ExportRows(context.Background(), campaignID, 0, false)
 	if err != nil {
 		t.Fatalf("ExportRows: %v", err)
 	}

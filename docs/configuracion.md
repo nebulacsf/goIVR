@@ -140,15 +140,16 @@ dígito que cuenta es el que se pulse durante el `WaitExten` posterior.
 
 ### Variables inyectadas
 
-`goivr` envía `Variable: LEAD_ID=<id>` y `Variable: CAMPAIGN_ID=<id>` en el
-`Originate`. Están disponibles en el dialplan como `${LEAD_ID}` y
-`${CAMPAIGN_ID}`; no hay que declararlas. Se fijan con un solo guion bajo, así
-que **no se heredan** a los canales hijos de un `Dial()`.
+`goivr` envía `Variable: LEAD_ID=<id>`, `Variable: CAMPAIGN_ID=<id>` y
+`Variable: LIST_ID=<id>` en el `Originate`. Están disponibles en el dialplan
+como `${LEAD_ID}`, `${CAMPAIGN_ID}` y `${LIST_ID}`; no hay que declararlas. Se
+fijan con un solo guion bajo, así que **no se heredan** a los canales hijos de
+un `Dial()`.
 
 Para leerlas en un log del dialplan:
 
 ```ini
- same => n,NoOp(lead=${LEAD_ID} campaign=${CAMPAIGN_ID})
+ same => n,NoOp(lead=${LEAD_ID} campaign=${CAMPAIGN_ID} list=${LIST_ID})
 ```
 
 ### Detección del dígito `1`
@@ -256,6 +257,8 @@ application/json`:
 {
   "lead_id": 42,
   "campaign_id": 1,
+  "list_id": 7,
+  "list_name": "2026-06-01",
   "phone": "+34600111222",
   "state": "INTERESTED_1",
   "timestamp": "2026-01-15T09:30:12Z"
@@ -266,6 +269,8 @@ Notas de contrato:
 
 - `timestamp` es RFC3339 en UTC.
 - `phone` es el número de la base, sin prefijo de ruta.
+- `list_id` y `list_name` son aditivos: identifican la carga diaria que produjo
+  el lead. Un consumidor que solo lea `campaign_id`/`phone` sigue funcionando.
 - Se considera entregado cualquier estado `2xx`; el resto cuenta como fallo.
 - Si no se configuró `--webhook` ni `webhook_url` en la campaña, el lead **sí** se
   marca `INTERESTED_1` pero no se encola ningún job (así la cola no se llena de

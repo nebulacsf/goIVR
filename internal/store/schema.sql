@@ -3,6 +3,20 @@
 -- Every timestamp is stored as RFC3339 UTC text ("2006-01-02T15:04:05Z"), so
 -- lexicographic ordering equals chronological ordering and comparisons in
 -- WHERE clauses need no date parsing.
+--
+-- The model has two levels, as in Vicidial:
+--
+--   campaigns  configuration that never changes (trunk, CPS, webhook, AMI) and
+--              the unit `run` and `stop` operate on. It is never deleted, so
+--              every table may keep a foreign key to it.
+--   lists      one upload of leads inside a campaign (a day, a batch, a
+--              provider). `status` decides whether its PENDING leads may be
+--              dialed: only `lists.status = 'ACTIVE'` is eligible.
+--
+-- Deletion is what shapes the foreign keys below: `lists delete` removes the
+-- list and cascades into its leads, but the audit trail must survive that, so
+-- `call_logs` and `webhook_queue` are self-contained snapshots that carry the
+-- phone, the name and the list id inside the row and point at no lead at all.
 
 -- One row per campaign holds the whole `setup` configuration: the dialing
 -- parameters, the webhook wiring and the AMI credentials. `run` only reads this
@@ -32,12 +46,32 @@ CREATE TABLE IF NOT EXISTS campaigns (
     created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
--- One row per phone number inside a campaign. UNIQUE(campaign_id, phone) is
--- the deduplication key used by `goivr import`, and (campaign_id, state) is
--- the index that makes "give me the next pending leads" cheap.
+-- One row per uploaded batch of leads. The name is unique inside a campaign
+-- only: two campaigns may both have a list called "2026-06-01". `status` is
+-- ACTIVE (dialable), PAUSED (kept, temporarily not dialed) or ARCHIVED (kept
+-- for the record, terminal). Deleting a list is a real delete that cascades
+-- into its leads and leaves call_logs and webhook_queue untouched.
+CREATE TABLE IF NOT EXISTS lists (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
+    name        TEXT    NOT NULL,
+    status      TEXT    NOT NULL DEFAULT 'ACTIVE',
+    source      TEXT    NOT NULL DEFAULT '',
+    created_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    UNIQUE (campaign_id, name)
+);
+
+-- One row per phone number inside a list. UNIQUE(list_id, phone) is the
+-- deduplication key used by `goivr import`: the same number may be called
+-- again in a later list of the same campaign, which is the whole point of
+-- daily uploads. campaign_id stays denormalized so campaign-wide reporting
+-- stays a single index scan, and (list_id, state) is the index that makes
+-- "give me the next pending leads" cheap.
 CREATE TABLE IF NOT EXISTS leads (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     campaign_id   INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
+    list_id       INTEGER NOT NULL REFERENCES lists (id) ON DELETE CASCADE,
     phone         TEXT    NOT NULL,
     name          TEXT    NOT NULL DEFAULT '',
     state         TEXT    NOT NULL DEFAULT 'PENDING',
@@ -45,14 +79,21 @@ CREATE TABLE IF NOT EXISTS leads (
     last_uniqueid TEXT    NOT NULL DEFAULT '',
     interested_at TEXT,
     updated_at    TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-    UNIQUE (campaign_id, phone)
+    UNIQUE (list_id, phone)
 );
 
--- Append-only audit trail: one row per dial attempt.
+-- Append-only audit trail: one row per dial attempt. It is a self-contained
+-- fact, not a child of the lead: phone, name and list_id are snapshots taken
+-- at dial time, so the log outlives `lists delete` and keeps answering "what
+-- happened to this number". lead_id is kept as an informative reference with
+-- no foreign key, precisely so the deletion cannot cascade into the log.
 CREATE TABLE IF NOT EXISTS call_logs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     campaign_id  INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
-    lead_id      INTEGER NOT NULL REFERENCES leads (id) ON DELETE CASCADE,
+    list_id      INTEGER NOT NULL DEFAULT 0,
+    lead_id      INTEGER NOT NULL DEFAULT 0,
+    phone        TEXT    NOT NULL DEFAULT '',
+    name         TEXT    NOT NULL DEFAULT '',
     action_id    TEXT    NOT NULL DEFAULT '',
     uniqueid     TEXT    NOT NULL DEFAULT '',
     outcome      TEXT    NOT NULL DEFAULT '',
@@ -64,11 +105,15 @@ CREATE TABLE IF NOT EXISTS call_logs (
 -- Durable outbox: a webhook for an interested lead is written here in the
 -- same code path that marks the lead INTERESTED_1, so a crash or a dead
 -- endpoint can never lose the lead. Workers claim rows by
--- (state, next_attempt_at) and retry with a persisted backoff.
+-- (state, next_attempt_at) and retry with a persisted backoff. url, phone and
+-- payload all travel inside the row and there is no foreign key to leads, so a
+-- job queued for a since-deleted list is still delivered.
 CREATE TABLE IF NOT EXISTS webhook_queue (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    lead_id         INTEGER NOT NULL REFERENCES leads (id) ON DELETE CASCADE,
+    lead_id         INTEGER NOT NULL DEFAULT 0,
     campaign_id     INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
+    list_id         INTEGER NOT NULL DEFAULT 0,
+    list_name       TEXT    NOT NULL DEFAULT '',
     phone           TEXT    NOT NULL,
     url             TEXT    NOT NULL DEFAULT '',
     payload         TEXT    NOT NULL,
@@ -117,9 +162,12 @@ CREATE TABLE IF NOT EXISTS stop_request (
 );
 
 CREATE INDEX IF NOT EXISTS idx_leads_campaign_state ON leads (campaign_id, state);
+CREATE INDEX IF NOT EXISTS idx_leads_list_state     ON leads (list_id, state);
+CREATE INDEX IF NOT EXISTS idx_lists_campaign_status ON lists (campaign_id, status);
 CREATE INDEX IF NOT EXISTS idx_call_logs_lead       ON call_logs (lead_id);
 CREATE INDEX IF NOT EXISTS idx_call_logs_uniqueid   ON call_logs (uniqueid);
 CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_started ON call_logs (campaign_id, started_at);
+CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_phone   ON call_logs (campaign_id, phone);
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_due    ON webhook_queue (state, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_lead   ON webhook_queue (lead_id);
 CREATE INDEX IF NOT EXISTS idx_run_state_heartbeat  ON run_state (heartbeat_at);

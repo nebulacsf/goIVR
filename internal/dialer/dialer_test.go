@@ -140,7 +140,7 @@ func TestRunAbortsOnRejectedOriginate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureCampaign: %v", err)
 	}
-	if _, _, err := st.ImportLeads(ctx, camp.ID, []store.LeadInput{
+	if _, _, err := st.ImportLeads(ctx, camp.ID, 0, []store.LeadInput{
 		{Phone: "5551000001"},
 		{Phone: "5551000002"},
 		{Phone: "5551000003"},
@@ -211,7 +211,7 @@ func TestRunAbortsOnRejectedOriginate(t *testing.T) {
 
 	// Every lead is back in the queue: a refused Originate is a configuration
 	// error, not a phone outcome, so nothing may be burned.
-	rows, err := st.ExportRows(ctx, camp.ID, false)
+	rows, err := st.ExportRows(ctx, camp.ID, 0, false)
 	if err != nil {
 		t.Fatalf("ExportRows: %v", err)
 	}

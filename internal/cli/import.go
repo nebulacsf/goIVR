@@ -1,7 +1,10 @@
 package cli
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,15 +27,19 @@ type leadFileResult struct {
 func newImportCmd(a *app) *cobra.Command {
 	var (
 		campaignRef string
+		listName    string
 		fileFlags   []string
 		create      bool
+		createList  bool
+		warnOverlap bool
 		minDigits   int
 		dryRun      bool
 	)
 	cmd := &cobra.Command{
 		Use:   "import [flags] [file.csv ...]",
-		Short: "Import phone numbers from one or more CSV files into a campaign",
-		Long: `Reads one or more CSV files and inserts their phone numbers into a campaign.
+		Short: "Import phone numbers from one or more CSV files into a list of a campaign",
+		Long: `Reads one or more CSV files and inserts their phone numbers into a list of a
+campaign.
 
 Files are passed as positional arguments — a shell glob such as leads/*.csv is
 expanded by the shell before goivr sees it — or with --file, which is repeatable
@@ -43,7 +50,17 @@ Format: one phone per line in the first column; an optional second column holds
 the lead name. A header row is detected and skipped automatically (its first
 cell contains no digits). Numbers are normalised (spaces, dashes and parentheses
 are dropped) and de-duplicated across all files and against numbers that already
-exist in the campaign, so importing the same files twice is harmless.`,
+exist in the target list, so importing the same files twice is harmless.
+
+--list names the list the numbers land in. It defaults to the campaign's own
+name, which is the list the v4 -> v5 migration creates, so a script that never
+passes --list keeps working unchanged. Pass --list 2026-06-01 --create-list to
+publish today's list, and retire yesterday's with
+` + "`goivr lists pause --campaign promo --all-but-last`" + `.
+
+Numbers already present in another ACTIVE list of the same campaign are called
+twice in the same run; the importer counts them and warns, but never blocks,
+because whether that is wrong is a business decision.`,
 		Args: cobra.MinimumNArgs(0),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st, err := a.requireStore()
@@ -92,20 +109,48 @@ exist in the campaign, so importing the same files twice is harmless.`,
 				}
 			}
 
+			// The default target is the list named after the campaign: it is the
+			// list the v5 migration creates, so existing scripts keep landing on
+			// the same row without --list.
+			target := strings.TrimSpace(listName)
+			isDefault := target == ""
+			if isDefault {
+				target = c.Name
+			}
+			source := strings.Join(paths, ",")
+			list, err := pickImportList(ctx, st, c.ID, target, source, isDefault, createList, dryRun)
+			if err != nil {
+				return err
+			}
+
 			out := cmd.OutOrStdout()
 			multi := len(results) > 1
+
+			overlap := store.ListOverlap{}
+			if warnOverlap {
+				phones := make([]string, 0, totalLeads)
+				for _, r := range results {
+					for _, l := range r.leads {
+						phones = append(phones, l.Phone)
+					}
+				}
+				if overlap, err = st.CountOverlapWithActiveLists(ctx, c.ID, list.ID, phones); err != nil {
+					a.log.Debug("could not count list overlap", "err", err)
+				}
+			}
 
 			if dryRun {
 				fmt.Fprintf(out, "dry run: %d leads parsed, %d rows skipped", totalLeads, totalSkipped)
 				if multi {
 					fmt.Fprintf(out, " in %d files", len(results))
 				}
-				fmt.Fprintf(out, ", campaign %s (id %d)\n", c.Name, c.ID)
+				fmt.Fprintf(out, ", campaign %s (id %d), list %s (id %d)\n", c.Name, c.ID, list.Name, list.ID)
 				if multi {
 					for _, r := range results {
 						fmt.Fprintf(out, "  %s: parsed %d, malformed %d\n", r.path, len(r.leads), len(r.skipped))
 					}
 				}
+				printOverlap(out, overlap)
 				return nil
 			}
 
@@ -115,7 +160,7 @@ exist in the campaign, so importing the same files twice is harmless.`,
 				if len(r.leads) == 0 {
 					continue
 				}
-				n, d, err := st.ImportLeads(ctx, c.ID, r.leads)
+				n, d, err := st.ImportLeads(ctx, c.ID, list.ID, r.leads)
 				if err != nil {
 					return err
 				}
@@ -125,6 +170,7 @@ exist in the campaign, so importing the same files twice is harmless.`,
 			}
 
 			fmt.Fprintf(out, "campaign: %s (id %d)\n", c.Name, c.ID)
+			fmt.Fprintf(out, "list: %s (id %d)\n", list.Name, list.ID)
 			if multi {
 				fmt.Fprintf(out, "files: %d\n", len(results))
 			}
@@ -133,6 +179,7 @@ exist in the campaign, so importing the same files twice is harmless.`,
 			if totalSkipped > 0 {
 				fmt.Fprintf(out, "malformed rows skipped: %d\n", totalSkipped)
 			}
+			printOverlap(out, overlap)
 			if multi {
 				fmt.Fprintln(out, "per file:")
 				for _, r := range results {
@@ -162,11 +209,53 @@ exist in the campaign, so importing the same files twice is harmless.`,
 		},
 	}
 	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (required)")
+	cmd.Flags().StringVar(&listName, "list", "", "list to import into (default: a list named after the campaign)")
+	cmd.Flags().BoolVar(&createList, "create-list", false, "create --list when it does not exist")
+	cmd.Flags().BoolVar(&warnOverlap, "warn-overlap", true, "warn when numbers also exist in another ACTIVE list of the campaign")
 	cmd.Flags().StringArrayVar(&fileFlags, "file", nil, "CSV file with phone numbers, repeatable (paths can also be positional arguments)")
 	cmd.Flags().BoolVar(&create, "create", false, "create the campaign when it does not exist")
 	cmd.Flags().IntVar(&minDigits, "min-digits", 6, "reject numbers with fewer digits than this")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "parse and report without writing to the database")
 	return cmd
+}
+
+// pickImportList resolves the list the import lands in. Three cases:
+//
+//   - the list exists: it is used as is, whatever its status (importing into a
+//     paused list is how you top up yesterday's list without reactivating it);
+//   - the list is missing and --create-list was given: it is created ACTIVE;
+//   - the list is missing and this is the default target (no --list): the
+//     campaign-named list is created on the fly, which is what keeps a script
+//     written before lists existed working unchanged.
+//
+// Any other missing list is an error that names the flag that would create it.
+func pickImportList(ctx context.Context, st *store.Store, campaignID int64, name, source string, isDefault, createList, dryRun bool) (*store.List, error) {
+	existing, err := st.ListByName(ctx, campaignID, name)
+	if err == nil {
+		return existing, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if !isDefault && !createList {
+		return nil, fmt.Errorf("campaign has no list %q (add --create-list to create it, or see `goivr lists --campaign`): %w", name, err)
+	}
+	if dryRun {
+		// Nothing may be written: report the list that would be created.
+		return &store.List{CampaignID: campaignID, Name: name, Status: store.ListActive}, nil
+	}
+	return st.EnsureList(ctx, campaignID, name, source)
+}
+
+// printOverlap reports numbers that another ACTIVE list of the same campaign is
+// already going to call. It only warns: the store allows the duplicate.
+func printOverlap(out io.Writer, o store.ListOverlap) {
+	if o.Shared == 0 {
+		return
+	}
+	fmt.Fprintf(out, "warning: %d number(s) also exist in other ACTIVE list(s) of this campaign: %s\n",
+		o.Shared, strings.Join(o.Lists, ", "))
+	fmt.Fprintln(out, "         both lists will call them in the same run; `goivr lists pause` the one you do not want dialed")
 }
 
 // leadPaths merges the positional arguments with --file, keeps the order, drops

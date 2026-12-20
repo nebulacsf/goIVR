@@ -209,6 +209,9 @@ func (s *Store) ListRows(ctx context.Context, campaignID int64) ([]ListSummary, 
 	q := `SELECT ` + listColumns + `,
 	             COUNT(ld.id),
 	             COALESCE(SUM(ld.state = ?), 0),
+	             COALESCE(SUM(ld.state = ?), 0),
+	             COALESCE(SUM(ld.state = ?), 0),
+	             COALESCE(SUM(ld.state = ?), 0),
 	             COALESCE(SUM(ld.state IN (?, ?, ?)), 0),
 	             COALESCE(SUM(ld.state = ?), 0),
 	             COALESCE(SUM(ld.state = ?), 0),
@@ -221,6 +224,7 @@ func (s *Store) ListRows(ctx context.Context, campaignID int64) ([]ListSummary, 
 	      LEFT JOIN leads ld ON ld.list_id = l.id`
 	args := []any{
 		string(StatePending),
+		string(StateDialing), string(StateRinging), string(StateInCall),
 		string(StateDialing), string(StateRinging), string(StateInCall),
 		string(StateInterested), string(StateAnswered), string(StateNoAnswer),
 		string(StateBusy), string(StateFailed),
@@ -247,8 +251,8 @@ func (s *Store) ListRows(ctx context.Context, campaignID int64) ([]ListSummary, 
 		)
 		if err := rows.Scan(&r.ID, &r.CampaignID, &r.CampaignName, &r.Name, &status, &r.Source,
 			&createdAt, &updatedAt,
-			&r.Total, &r.Pending, &r.InProgress, &r.Interested, &r.AnsweredNoDtm,
-			&r.NoAnswer, &r.Busy, &r.Failed, &r.Calls); err != nil {
+			&r.Total, &r.Pending, &r.Dialing, &r.Ringing, &r.InCall, &r.InProgress,
+			&r.Interested, &r.AnsweredNoDtm, &r.NoAnswer, &r.Busy, &r.Failed, &r.Calls); err != nil {
 			return nil, err
 		}
 		r.Status = ListStatus(status)

@@ -262,6 +262,66 @@ func TestListCampaignsAggregates(t *testing.T) {
 	_ = leads
 }
 
+// The summary rows of `goivr campaigns` and the Lists tab must carry the
+// per-state transient breakdown, not just the combined InProgress: the TUI
+// tables show DIAL/RINGING/INCALL, and a zero there would read like nothing is
+// dialing while a run is saturating the trunk.
+func TestListCampaignsAndRowsSplitTransientStates(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	c, err := st.EnsureCampaign(ctx, "split")
+	if err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	inputs := []LeadInput{
+		{Phone: "5551000001"}, {Phone: "5551000002"}, {Phone: "5551000003"}, {Phone: "5551000004"},
+	}
+	if _, _, err := st.ImportLeads(ctx, c.ID, 0, inputs); err != nil {
+		t.Fatalf("ImportLeads: %v", err)
+	}
+	claimed, err := st.ClaimPendingLeads(ctx, c.ID, 4)
+	if err != nil || len(claimed) != 4 {
+		t.Fatalf("ClaimPendingLeads = %+v, err=%v", claimed, err)
+	}
+	// One stays DIALING (claimed, no channel), one rings, one is answered.
+	if err := st.MarkLeadProgress(ctx, claimed[1].ID, StateRinging, "uid-2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkLeadProgress(ctx, claimed[2].ID, StateInCall, "uid-3"); err != nil {
+		t.Fatal(err)
+	}
+
+	camps, err := st.ListCampaigns(ctx)
+	if err != nil {
+		t.Fatalf("ListCampaigns: %v", err)
+	}
+	if len(camps) != 1 {
+		t.Fatalf("got %d campaigns, want 1", len(camps))
+	}
+	got := camps[0].Stats
+	if got.Dialing != 2 || got.Ringing != 1 || got.InCall != 1 {
+		t.Fatalf("campaign breakdown = %+v, want 2/1/1", got)
+	}
+	if got.InProgress != got.Dialing+got.Ringing+got.InCall {
+		t.Fatalf("campaign InProgress = %d, want the sum of the breakdown %+v", got.InProgress, got)
+	}
+
+	lists, err := st.ListRows(ctx, c.ID)
+	if err != nil {
+		t.Fatalf("ListRows: %v", err)
+	}
+	if len(lists) != 1 {
+		t.Fatalf("got %d lists, want 1", len(lists))
+	}
+	ls := lists[0].Stats
+	if ls.Dialing != 2 || ls.Ringing != 1 || ls.InCall != 1 {
+		t.Fatalf("list breakdown = %+v, want 2/1/1", ls)
+	}
+	if ls.InProgress != ls.Dialing+ls.Ringing+ls.InCall {
+		t.Fatalf("list InProgress = %d, want the sum of the breakdown %+v", ls.InProgress, ls)
+	}
+}
+
 func TestListLeadsFilters(t *testing.T) {
 	st := newTestStore(t)
 	ctx := context.Background()

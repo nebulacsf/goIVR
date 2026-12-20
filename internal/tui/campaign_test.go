@@ -440,6 +440,63 @@ func TestCampaignPanelSurvivesNonKeyMessagesWithoutATable(t *testing.T) {
 // blinkMsg mimics the cursor tick bubbles emits; the panel only has to ignore it.
 type blinkMsg struct{}
 
+// The Lists tab empty state is the first thing an operator sees on a fresh
+// campaign: it has to distinguish importing a CSV (i) from creating an empty
+// list (n), or the two hints drift apart again.
+func TestListsEmptyStateDistinguishesImportFromCreate(t *testing.T) {
+	p := newCampaignPanel("promo")
+	for _, want := range []string{" i ", " n "} {
+		if !strings.Contains(p.lists.empty, want) {
+			t.Errorf("lists empty state %q does not mention %q", p.lists.empty, want)
+		}
+	}
+	if !strings.Contains(p.lists.empty, "import") || !strings.Contains(p.lists.empty, "create") {
+		t.Errorf("lists empty state %q must name both actions", p.lists.empty)
+	}
+}
+
+// The Lists tab keeps the same three transient columns as the campaigns table,
+// so the two tables cannot drift apart: LIVE/NA/BUSY out, DIAL/RINGING/INCALL
+// in.
+func TestListsTableShowsTransientBreakdownInsteadOfNAAndBusy(t *testing.T) {
+	p := newCampaignPanel("promo")
+	p.applyLists([]store.ListSummary{{
+		List: store.List{ID: 7, CampaignID: 1, Name: "2026-06-01", Status: store.ListActive},
+		Stats: store.Stats{
+			Total: 10, Pending: 4, InProgress: 6,
+			Dialing: 3, Ringing: 2, InCall: 1,
+			NoAnswer: 7, Busy: 8,
+		},
+		Calls: 12,
+	}})
+
+	titles := make([]string, 0, len(p.listCols))
+	for _, c := range p.listCols {
+		titles = append(titles, c.Title)
+	}
+	joined := strings.Join(titles, " ")
+	for _, want := range []string{"DIAL", "RINGING", "INCALL"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("header %q is missing %q", joined, want)
+		}
+	}
+	for _, gone := range []string{"NA", "BUSY", "LIVE"} {
+		for _, title := range titles {
+			if title == gone {
+				t.Errorf("header %q still has the dropped column %q", joined, gone)
+			}
+		}
+	}
+
+	cells := p.lists.tbl.Rows()[0]
+	// ID, LIST, STATUS, LEADS, PEND, DIAL, RINGING, INCALL, ...
+	for i, want := range map[int]string{5: "3", 6: "2", 7: "1"} {
+		if cells[i] != want {
+			t.Errorf("cell %d (%s) = %q, want %q", i, titles[i], cells[i], want)
+		}
+	}
+}
+
 // press on the campaign screen must not be swallowed by the global keymap: the
 // dashboard's own scroll keys are tab actions.
 func TestOverviewKeysAreNotGlobal(t *testing.T) {

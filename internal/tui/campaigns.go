@@ -37,11 +37,11 @@ func newCampaignsPanel() *campaignsPanel {
 		"RUN", 6,
 		"LEADS", 7,
 		"PEND", 7,
-		"LIVE", 6,
+		"DIAL", 5,
+		"RINGING", 7,
+		"INCALL", 6,
 		"1", 5,
 		"ANSWER", 7,
-		"NA", 6,
-		"BUSY", 6,
 		"FAIL", 6,
 		"CALLS", 7,
 		"HOOKS", 6,
@@ -49,7 +49,7 @@ func newCampaignsPanel() *campaignsPanel {
 	)
 	return &campaignsPanel{
 		cols: cols,
-		tbl:  newTableView(cols, "no campaigns yet: press n to import the first lead list, or : to run any command"),
+		tbl:  newTableView(cols, "no campaigns yet: press i to import the first lead list, or : to run any command"),
 	}
 }
 
@@ -82,10 +82,10 @@ func (p *campaignsPanel) help(*Model) screenKeys {
 	b := newBindings()
 	return hints(
 		group(b.Enter, b.Create, b.Delete, b.Import, b.Setup, b.Export, b.Run, b.Stop),
-		group(b.Activate, key.NewBinding(key.WithKeys("N"), key.WithHelp("N", "rename")),
-			key.NewBinding(key.WithKeys("C"), key.WithHelp("C", "clone")),
+		group(b.Activate, key.NewBinding(key.WithKeys("N"), key.WithHelp("N", "rename selected")),
+			key.NewBinding(key.WithKeys("C"), key.WithHelp("C", "clone selected")),
 			b.Webhooks, b.Runs, b.Maint),
-		group(b.Up, b.Down, b.NewItem, b.Refresh, b.Palette, b.Help, b.Quit),
+		group(b.Up, b.Down, b.Refresh, b.Palette, b.Help, b.Quit),
 	)
 }
 
@@ -108,8 +108,8 @@ func (p *campaignsPanel) applyData(d campaignsData) {
 		}
 		rows = append(rows, row(p.cols,
 			itoa64(c.ID), c.Name, string(c.Status), runBadge, humanInt(c.Total), humanInt(c.Pending),
-			humanInt(c.InProgress), humanInt(c.Interested), humanInt(c.AnsweredNoDtm),
-			humanInt(c.NoAnswer), humanInt(c.Busy), humanInt(c.Failed),
+			humanInt(c.Dialing), humanInt(c.Ringing), humanInt(c.InCall),
+			humanInt(c.Interested), humanInt(c.AnsweredNoDtm), humanInt(c.Failed),
 			humanInt(c.Calls), humanInt(c.HooksPending+c.HooksDead), configured))
 		ids = append(ids, c.Name)
 	}
@@ -138,7 +138,9 @@ func (p *campaignsPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		return m.push(newCampaignPanel(name))
-	case key.Matches(k, b.NewItem):
+	case key.Matches(k, b.Import), key.Matches(k, b.NewItem):
+		// i is the key the footer advertises; n stays bound as an alias so the
+		// habit of pressing it here does not break, but it is not announced.
 		return m.push(newFormPanel(m, []string{"import"}, "import leads", nil))
 	case key.Matches(k, b.Create):
 		return m.push(newFormPanel(m, []string{"campaigns", "create"}, "create campaign", nil))
@@ -243,7 +245,9 @@ type campaignImpactMsg struct {
 }
 
 func (p *campaignsPanel) view(m *Model) string {
-	p.tbl.resize(m.bodyWidth(), m.bodyHeight())
+	// The hint line below the table is part of the fixed layout, so the table
+	// itself gives up a row for it.
+	p.tbl.resize(m.bodyWidth(), m.bodyHeight()-1)
 	out := p.tbl.view(m)
 	if len(p.data.rows) == 0 {
 		return out
@@ -259,5 +263,12 @@ func (p *campaignsPanel) view(m *Model) string {
 	if m.activeCampaign == "" {
 		m.activeCampaign = "-"
 	}
-	return out + "\n\n" + m.th.dim.Render(summary+", as of "+formatClock(p.data.taken))
+	// The rename/clone/archive/delete keys only exist once a campaign is
+	// selected, so they are announced here instead of in the one-line footer,
+	// which would wrap on an 80-column terminal.
+	hint := summary + ", as of " + formatClock(p.data.taken)
+	if name := p.tbl.selectedID(); name != "" {
+		hint += "   (N) rename  (C) clone  (a/A) activate/archive  (d) delete  (enter) open " + name
+	}
+	return out + "\n" + m.th.dim.Render(hint)
 }

@@ -157,11 +157,11 @@ func newCampaignPanel(name string) *campaignPanel {
 		"STATUS", 9,
 		"LEADS", 7,
 		"PEND", 7,
-		"LIVE", 6,
+		"DIAL", 5,
+		"RINGING", 7,
+		"INCALL", 6,
 		"1", 5,
 		"ANSWER", 7,
-		"NA", 6,
-		"BUSY", 6,
 		"FAIL", 6,
 		"CALLS", 7,
 		"CREATED", 19,
@@ -207,7 +207,7 @@ func newCampaignPanel(name string) *campaignPanel {
 		callLimit: 100,
 		runLimit:  50,
 	}
-	p.lists = newTableView(listCols, "this campaign has no lists yet: press n to import a CSV into one")
+	p.lists = newTableView(listCols, "this campaign has no lists yet: press i to import a CSV into one, or n to create an empty list")
 	p.leads = newTableView(leadCols, "no leads match the current filters: press f to clear them")
 	p.calls = newTableView(callCols, "no calls logged for the current filters")
 	p.runs = newTableView(runCols, "no executions recorded yet: each `goivr run` writes one row here")
@@ -573,9 +573,9 @@ func (p *campaignPanel) applyLists(rows []store.ListSummary) {
 	for _, l := range rows {
 		out = append(out, row(p.listCols,
 			itoa64(l.ID), l.Name, string(l.Status), humanInt(l.Total), humanInt(l.Pending),
-			humanInt(l.InProgress), humanInt(l.Interested), humanInt(l.AnsweredNoDtm),
-			humanInt(l.NoAnswer), humanInt(l.Busy), humanInt(l.Failed), humanInt(l.Calls),
-			formatTS(l.CreatedAt), l.Source))
+			humanInt(l.Dialing), humanInt(l.Ringing), humanInt(l.InCall),
+			humanInt(l.Interested), humanInt(l.AnsweredNoDtm), humanInt(l.Failed),
+			humanInt(l.Calls), formatTS(l.CreatedAt), l.Source))
 		ids = append(ids, l.Name)
 	}
 	p.lists.setRows(out, ids)

@@ -246,6 +246,134 @@ func TestCampaignsTableShowsStatusAndLifecycleKeysBridgeTheCommands(t *testing.T
 	}
 }
 
+// The root screen must honour the key its own footer advertises: i imports.
+// n stays bound as an alias so an operator used to it is not left pressing a
+// dead key, but it is not what the help promises.
+func TestCampaignsImportKeyIsIAndNAliasesIt(t *testing.T) {
+	for _, key := range []string{"i", "n"} {
+		m, _ := campaignsModel(t)
+		press(m, key)
+		form, ok := m.top().(*formPanel)
+		if !ok {
+			t.Fatalf("%s opened %T, want the import form", key, m.top())
+		}
+		if got, want := strings.Join(form.path, " "), "import"; got != want {
+			t.Errorf("%s opened the form %q, want %q", key, got, want)
+		}
+	}
+}
+
+// The footer is what the operator reads first, so it must advertise i for
+// importing and stay silent about the n alias.
+func TestCampaignsFooterAdvertisesImportOnlyThroughI(t *testing.T) {
+	m, _ := campaignsModel(t)
+	help := m.top().help(m)
+	keys := make([]string, 0, len(help.ShortHelp()))
+	for _, bnd := range help.ShortHelp() {
+		keys = append(keys, bnd.Help().Key)
+	}
+	joined := strings.Join(keys, " ")
+	if !strings.Contains(joined, "i") {
+		t.Errorf("footer %q does not offer i", joined)
+	}
+	for _, g := range help.FullHelp() {
+		for _, bnd := range g {
+			for _, k := range bnd.Keys() {
+				if k == "n" {
+					t.Errorf("help still announces n for %q: the alias must stay undocumented", bnd.Help().Desc)
+				}
+			}
+		}
+	}
+}
+
+// With a campaign selected the screen has to name the keys that act on it,
+// because rename/clone only live in the full help behind '?'.
+func TestCampaignsViewNamesTheSelectedCampaignKeys(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, ok := m.top().(*campaignsPanel)
+	if !ok {
+		t.Fatalf("root screen is %T, want the campaigns table", m.top())
+	}
+	root.applyData(campaignsData{
+		rows:  []store.CampaignSummary{{Campaign: *camp}},
+		runs:  map[int64]int{},
+		taken: time.Now().UTC(),
+	})
+	view := root.view(m)
+	for _, want := range []string{"rename", "promo"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("root view does not mention %q:\n%s", want, view)
+		}
+	}
+
+	// With no row there is nothing to rename, so the hint must not promise it.
+	root.applyData(campaignsData{taken: time.Now().UTC()})
+	if view := root.view(m); strings.Contains(view, "rename") {
+		t.Errorf("root view promises rename with no campaign selected:\n%s", view)
+	}
+}
+
+// The transient counters of the table are the per-state breakdown, so DIAL
+// (claimed, no channel), RINGING and INCALL are visible without opening the
+// campaign; NA and BUSY left the table because they are retryable outcomes the
+// Overview still reports.
+func TestCampaignsTableShowsTransientBreakdownInsteadOfNAAndBusy(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, ok := m.top().(*campaignsPanel)
+	if !ok {
+		t.Fatalf("root screen is %T, want the campaigns table", m.top())
+	}
+	root.applyData(campaignsData{
+		rows: []store.CampaignSummary{{
+			Campaign: *camp,
+			Stats: store.Stats{
+				Total: 10, Pending: 4, InProgress: 6,
+				Dialing: 3, Ringing: 2, InCall: 1,
+				NoAnswer: 7, Busy: 8,
+			},
+		}},
+		runs:  map[int64]int{},
+		taken: time.Now().UTC(),
+	})
+
+	titles := make([]string, 0, len(root.cols))
+	for _, c := range root.cols {
+		titles = append(titles, c.Title)
+	}
+	joined := strings.Join(titles, " ")
+	for _, want := range []string{"DIAL", "RINGING", "INCALL"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("header %q is missing %q", joined, want)
+		}
+	}
+	for _, gone := range []string{"NA", "BUSY", "LIVE"} {
+		for _, title := range titles {
+			if title == gone {
+				t.Errorf("header %q still has the dropped column %q", joined, gone)
+			}
+		}
+	}
+
+	cells := root.tbl.tbl.Rows()[0]
+	// ID, NAME, STATUS, RUN, LEADS, PEND, DIAL, RINGING, INCALL, ...
+	for i, want := range map[int]string{6: "3", 7: "2", 8: "1"} {
+		if cells[i] != want {
+			t.Errorf("cell %d (%s) = %q, want %q", i, titles[i], cells[i], want)
+		}
+	}
+}
+
 // The root footer must announce the three new panels, or nobody would find them.
 func TestCampaignsHelpNamesTheAdminPanels(t *testing.T) {
 	m, _ := campaignsModel(t)

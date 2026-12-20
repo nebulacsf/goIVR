@@ -137,6 +137,9 @@ func (s *Store) ListCampaigns(ctx context.Context) ([]CampaignSummary, error) {
 		        c.trunk <> '',
 		        COUNT(l.id),
 		        COALESCE(SUM(l.state = ?), 0),
+		        COALESCE(SUM(l.state = ?), 0),
+		        COALESCE(SUM(l.state = ?), 0),
+		        COALESCE(SUM(l.state = ?), 0),
 		        COALESCE(SUM(l.state IN (?, ?, ?)), 0),
 		        COALESCE(SUM(l.state = ?), 0),
 		        COALESCE(SUM(l.state = ?), 0),
@@ -154,6 +157,7 @@ func (s *Store) ListCampaigns(ctx context.Context) ([]CampaignSummary, error) {
 		 GROUP BY c.id
 		 ORDER BY c.id`,
 		string(StatePending),
+		string(StateDialing), string(StateRinging), string(StateInCall),
 		string(StateDialing), string(StateRinging), string(StateInCall),
 		string(StateInterested), string(StateAnswered), string(StateNoAnswer),
 		string(StateBusy), string(StateFailed),
@@ -174,8 +178,9 @@ func (s *Store) ListCampaigns(ctx context.Context) ([]CampaignSummary, error) {
 		)
 		if err := rows.Scan(&c.ID, &c.Name, &c.Trunk, &c.Context, &c.Exten, &c.WebhookURL, &ts,
 			&c.Configured,
-			&c.Total, &c.Pending, &c.InProgress, &c.Interested, &c.AnsweredNoDtm,
-			&c.NoAnswer, &c.Busy, &c.Failed, &c.Calls, &c.HooksPending, &c.HooksDead,
+			&c.Total, &c.Pending, &c.Dialing, &c.Ringing, &c.InCall, &c.InProgress,
+			&c.Interested, &c.AnsweredNoDtm, &c.NoAnswer, &c.Busy, &c.Failed,
+			&c.Calls, &c.HooksPending, &c.HooksDead,
 			&status, &lastAt, &lastState); err != nil {
 			return nil, err
 		}

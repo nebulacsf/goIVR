@@ -1141,9 +1141,9 @@ ni `cron`.
 
 | Pantalla | Qué muestra | Teclas |
 | --- | --- | --- |
-| Campañas (inicio) | Una fila por campaña con estado, contadores y `RUN` = run vivo | `enter` detalle · `c` crear · `C` clonar · `N` renombrar · `a`/`A` activar/archivar · `d` borrar · `n` importar · `s` setup · `e` export · `R` run · `x` stop · `w` webhooks · `u` runs · `m` mantenimiento |
+| Campañas (inicio) | Una fila por campaña con estado, contadores (`DIAL`/`RINGING`/`INCALL` = desglose de claims vivos, ver leyenda) y `RUN` = run vivo. Bajo la tabla, una línea indica las teclas de la campaña seleccionada (`N` renombrar, `C` clonar, `a`/`A` activar/archivar, `d` borrar) | `enter` detalle · `c` crear · `C` clonar · `N` renombrar · `a`/`A` activar/archivar · `d` borrar · `i` importar · `s` setup · `e` export · `R` run · `x` stop · `w` webhooks · `u` runs · `m` mantenimiento |
 | Campaña · Overview | Dashboard en vivo: barra de progreso (finalizados / total, pendientes, ETA), barra de canales (`live`/`max-channels`, cola esperando semáforo), pipeline (`Dialing`/`Ringing`/`In call (IVR)`), outcomes con porcentajes (pressed 1, answered sin 1, no answer, busy, failed), salud (ASR, conversión, CPS observado frente al configurado, webhooks), ranking de causas, listas y avisos. Se refresca solo cada 2 s | `i` importar · `R` run · `x` stop · `↑/↓` línea · `pgup/pgdn` página · `g`/`G` inicio/fin |
-| Campaña · Lists | Listas con estado, contadores y origen | `p` pausar · `a` activar · `A` archivar · `d` borrar · `P` pausar todas menos la última · `n` crear |
+| Campaña · Lists | Listas con estado, contadores (mismo desglose `DIAL`/`RINGING`/`INCALL` que la tabla de campañas) y origen | `p` pausar · `a` activar · `A` archivar · `d` borrar · `P` pausar todas menos la última · `i` importar · `n` crear |
 | Campaña · Leads | Leads con filtros de estado, teléfono y lista | `f`/`F`/`L` filtros · `S` set-state · `X` reset · `enter` lookup |
 | Campaña · Calls | `call_logs` con filtros de outcome, teléfono y fecha | `o`/`F`/`s` filtros · `enter` lookup |
 | Campaña · Runs | Historial de ejecuciones de la campaña con estado derivado | `f` filtro de estado · `x` stop de la campaña · `enter` `runs show` |
@@ -1156,6 +1156,22 @@ ni `cron`.
 
 Globales: `esc` o `q` atrás, `?` ayuda, `r` refrescar, `:` paleta, `ctrl+c`
 salir.
+
+Los contadores de las tablas de **Campañas** y de la pestaña **Lists** separan los
+tres estados transitorios, que son adyacentes: `DIAL + RINGING + INCALL` es el
+total de leads reclamados (lo que `goivr status` imprime como `IN_PROGRESS`).
+
+| Columna | Contenido |
+| --- | --- |
+| `DIAL` | Leads `DIALING`: reclamados de SQLite esperando un canal libre del semáforo. Pueden superar `max-channels` sin que nada esté roto |
+| `RINGING` | Llamadas sonando en Asterisk (evento AMI observado) |
+| `INCALL` | Llamadas contestadas y en curso en el IVR. `RINGING + INCALL` son los canales realmente ocupados |
+| `1` / `ANSWER` / `FAIL` | Pulsaron `1`, contestaron sin pulsar nada y fallo de originación |
+
+`NA` (`NO_ANSWER`) y `BUSY` ya no tienen columna en esas tablas: son resultados
+reintentables y se leen en el bloque `OUTCOMES` del Overview y en la salida de
+`goivr status`. El detalle completo sigue disponible por lead en la pestaña
+**Leads** y en `goivr campaigns`.
 
 El Overview es el dashboard de la campaña: se refresca solo cada 2 s y el CPS
 observado y el ETA salen del delta entre dos refrescos consecutivos (la primera

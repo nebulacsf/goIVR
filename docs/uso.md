@@ -884,7 +884,7 @@ ni `cron`.
 | Pantalla | Qué muestra | Teclas |
 | --- | --- | --- |
 | Campañas (inicio) | Una fila por campaña con contadores, `RUN` = run vivo | `enter` detalle · `n` importar · `s` setup · `e` export · `R` run · `x` stop |
-| Campaña · Overview | Contadores, latidos de run, CPS observado, ETA, ranking de causas, listas `ACTIVE` | `i` importar · `R` run · `x` stop |
+| Campaña · Overview | Dashboard en vivo: barra de progreso (finalizados / total, pendientes, ETA), barra de canales (`live`/`max-channels`, cola esperando semáforo), pipeline (`Dialing`/`Ringing`/`In call (IVR)`), outcomes con porcentajes (pressed 1, answered sin 1, no answer, busy, failed), salud (ASR, conversión, CPS observado frente al configurado, webhooks), ranking de causas, listas y avisos. Se refresca solo cada 2 s | `i` importar · `R` run · `x` stop · `↑/↓` línea · `pgup/pgdn` página · `g`/`G` inicio/fin |
 | Campaña · Lists | Listas con estado, contadores y origen | `p` pausar · `a` activar · `A` archivar · `d` borrar · `P` pausar todas menos la última · `n` crear |
 | Campaña · Leads | Leads con filtros de estado, teléfono y lista | `f`/`F`/`L` filtros · `S` set-state · `X` reset · `enter` lookup |
 | Campaña · Calls | `call_logs` con filtros de outcome, teléfono y fecha | `o`/`F`/`s` filtros · `enter` lookup |
@@ -894,6 +894,19 @@ ni `cron`.
 
 Globales: `esc` o `q` atrás, `?` ayuda, `r` refrescar, `:` paleta, `ctrl+c`
 salir.
+
+El Overview es el dashboard de la campaña: se refresca solo cada 2 s y el CPS
+observado y el ETA salen del delta entre dos refrescos consecutivos (la primera
+lectura muestra `measuring` y usa la ventana de `call_logs`, igual que `goivr
+status` de un disparo). En un terminal de menos de ~32 filas el contenido no cabe
+y se desplaza con las teclas de scroll, que nunca empujan la barra de estado
+fuera de la pantalla.
+
+`status --watch` **no** se ejecuta desde los formularios: dentro de Bubble Tea
+sería un bucle infinito de redibujado con su propio manejador de `SIGINT`. El
+formulario de `status` lo rechaza con un mensaje que remite al Overview o a
+lanzarlo en un terminal aparte; `status` sin `--watch` sí funciona y muestra su
+salida tal cual.
 
 ### Formularios derivados de los flags
 

@@ -50,6 +50,35 @@ var bridgedOut = map[string]string{
 	"tui": "tui cannot be started from inside the TUI",
 }
 
+// watchRefusal explains why `status --watch` is not run in-process. The flag
+// turns the command into an endless redraw loop with its own signal handler and
+// frame: inside Bubble Tea it would never return, the captured-output screen
+// would never open, and its SIGINT handler would fight the interface's own
+// keyboard handling for Ctrl-C.
+const watchRefusal = "status --watch is not run inside the TUI: it redraws a terminal frame in an endless loop. " +
+	"Drop --watch to read the dashboard once, or watch the campaign from the Overview tab (it refreshes by itself), " +
+	"or run `goivr status --campaign <name> --watch` in a terminal outside the interface"
+
+// wantsWatch reports whether the arguments of a `status` invocation turn the
+// command into a redraw loop. Both `--watch` and its explicit form are matched,
+// with the shorthand pflag also accepts.
+func wantsWatch(args []string) bool {
+	for _, a := range args[1:] {
+		switch {
+		case a == "--watch", a == "-w":
+			return true
+		case strings.HasPrefix(a, "--watch="):
+			// --watch=false is a plain one-shot read and must keep working.
+			v := strings.TrimPrefix(a, "--watch=")
+			return !strings.EqualFold(v, "false") && v != "0"
+		case a == "--":
+			// Everything after the terminator is positional; status takes none.
+			return false
+		}
+	}
+	return false
+}
+
 // Run executes `args` (the command path followed by its flags) and captures both
 // streams. The error is returned exactly as the command produced it, so the TUI
 // shows the message a terminal would have shown.
@@ -61,6 +90,10 @@ func (b *bridge) Run(args []string) tui.Result {
 	}
 	if reason, ok := bridgedOut[args[0]]; ok {
 		res.Err = fmt.Errorf("%s: %s", args[0], reason)
+		return res
+	}
+	if args[0] == "status" && wantsWatch(args) {
+		res.Err = fmt.Errorf("%s", watchRefusal)
 		return res
 	}
 	var stdout, stderr bytes.Buffer

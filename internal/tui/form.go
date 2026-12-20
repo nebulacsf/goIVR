@@ -2,6 +2,7 @@ package tui
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -44,11 +45,15 @@ var extraRequired = map[string][][2]string{
 	"export":    {{"campaign", "since"}, {"campaign", "until"}},
 }
 
-// formField is one flag turned into a widget.
+// formField is one flag turned into a widget. A boolean is a switch with a bool
+// of its own and hasInput false: it never owns a textinput, so there is no
+// cursor to focus and nothing to leave at its zero value.
 type formField struct {
 	spec     FlagSpec
 	ti       textinput.Model
 	isBool   bool
+	hasInput bool
+	value    bool
 	required bool
 	touched  bool
 }
@@ -71,32 +76,37 @@ type formPanel struct {
 func newFormPanel(m *Model, path []string, label string, preset map[string]string) *formPanel {
 	p := &formPanel{path: append([]string{}, path...), label: label}
 	req := requiredSet(path)
-	reqOneOf := extraRequired[strings.Join(path, " ")]
 
 	for _, spec := range m.deps.Bridge.Flags(path...) {
 		if spec.Global {
 			continue
 		}
 		f := &formField{spec: spec, isBool: spec.Type == "bool", required: req[spec.Name]}
+		if f.isBool {
+			// A boolean needs no text widget: its value comes from the preset or
+			// from pflag's default, and toggling writes the bool directly.
+			raw := spec.Default
+			if v, ok := preset[spec.Name]; ok {
+				raw = v
+				f.touched = true
+			}
+			f.value = parseBool(raw)
+			p.fields = append(p.fields, f)
+			continue
+		}
+		f.hasInput = true
 		initial := ""
 		if v, ok := preset[spec.Name]; ok {
 			initial = v
 			f.touched = true
 		}
-		if f.isBool {
-			if initial == "" {
-				initial = spec.Default
-			}
-			f.ti.SetValue(initial)
-		} else {
-			ti := textinput.New()
-			ti.Prompt = "> "
-			ti.CharLimit = 512
-			ti.Placeholder = placeholderFor(spec)
-			ti.SetValue(initial)
-			ti.CursorEnd()
-			f.ti = ti
-		}
+		ti := textinput.New()
+		ti.Prompt = "> "
+		ti.CharLimit = 512
+		ti.Placeholder = placeholderFor(spec)
+		ti.SetValue(initial)
+		ti.CursorEnd()
+		f.ti = ti
 		p.fields = append(p.fields, f)
 	}
 	// Required flags first: an operator opening `lists delete` wants --campaign
@@ -117,8 +127,6 @@ func newFormPanel(m *Model, path []string, label string, preset map[string]strin
 		}
 		return a.spec.Name < b.spec.Name
 	})
-	_ = reqOneOf
-
 	p.keys = hints(
 		group(
 			key.NewBinding(key.WithKeys("tab", "down"), key.WithHelp("tab", "next field")),
@@ -129,7 +137,10 @@ func newFormPanel(m *Model, path []string, label string, preset map[string]strin
 		),
 	)
 	if len(p.fields) > 0 {
-		p.fields[0].ti.Focus()
+		// The first field is not necessarily a text field: going through
+		// setFocus is what keeps the initial focus from calling Focus() on a
+		// boolean, which owns no textinput at all.
+		p.setFocus(0)
 	}
 	return p
 }
@@ -160,6 +171,8 @@ func (p *formPanel) init(*Model) tea.Cmd    { return textinput.Blink }
 func (p *formPanel) refresh(*Model) tea.Cmd { return nil }
 func (p *formPanel) help(*Model) screenKeys { return p.keys }
 
+// focusField moves the cursor and reports the blink command of the field that
+// took it, so the cursor of a text field keeps blinking after a jump.
 func (p *formPanel) focusField(i int) tea.Cmd {
 	if len(p.fields) == 0 {
 		return nil
@@ -170,9 +183,25 @@ func (p *formPanel) focusField(i int) tea.Cmd {
 	if i >= len(p.fields) {
 		i = 0
 	}
-	p.fields[p.focus].ti.Blur()
+	p.setFocus(i)
+	if f := p.fields[p.focus]; f.hasInput {
+		return f.ti.Focus()
+	}
+	return nil
+}
+
+// setFocus points the cursor at field i without producing a command. Focus and
+// Blur are only ever called on a field that owns a textinput: a boolean is just
+// a switch, and calling Focus on its zero textinput is what panicked when
+// wrapping around to the last field of `setup`.
+func (p *formPanel) setFocus(i int) {
+	if len(p.fields) == 0 || i < 0 || i >= len(p.fields) {
+		return
+	}
+	if cur := p.fields[p.focus]; cur.hasInput {
+		cur.ti.Blur()
+	}
 	p.focus = i
-	return p.fields[p.focus].ti.Focus()
 }
 
 func (p *formPanel) update(m *Model, msg tea.Msg) tea.Cmd {
@@ -207,9 +236,8 @@ func (p *formPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 	case "shift+tab", "up":
 		return p.focusField(p.focus - 1)
 	case " ":
-		f := p.fields[p.focus]
-		if f.isBool {
-			f.ti.SetValue(boolStr(!f.boolValue()))
+		if f := p.fields[p.focus]; f.isBool {
+			f.value = !f.value
 			f.touched = true
 			return nil
 		}
@@ -220,7 +248,7 @@ func (p *formPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 		// form can be filled without leaving the home row.
 		f := p.fields[p.focus]
 		if f.isBool {
-			f.ti.SetValue(boolStr(!f.boolValue()))
+			f.value = !f.value
 			f.touched = true
 			return nil
 		}
@@ -326,9 +354,9 @@ func (p *formPanel) renderField(m *Model, f *formField, focused bool) string {
 		style = m.th.required
 	}
 	left := padRight(label, 22)
-	value := f.ti.View()
-	if f.isBool && !focused {
-		value = boolMark(f.boolValue())
+	value := boolMark(f.value)
+	if f.hasInput {
+		value = f.ti.View()
 	}
 	line := style.Render(left) + value
 	if !f.touched && !focused {
@@ -348,7 +376,7 @@ func formArgs(path []string, fields []*formField) []string {
 			continue
 		}
 		if f.isBool {
-			if f.boolValue() {
+			if f.value {
 				args = append(args, "--"+f.spec.Name)
 			}
 			continue
@@ -387,7 +415,7 @@ func validateRequired(path []string, fields []*formField) error {
 	values := map[string]string{}
 	for _, f := range fields {
 		if f.isBool {
-			values[f.spec.Name] = boolStr(f.boolValue())
+			values[f.spec.Name] = strconv.FormatBool(f.value)
 			continue
 		}
 		values[f.spec.Name] = strings.TrimSpace(f.ti.Value())
@@ -413,15 +441,15 @@ func (e flagError) Error() string { return "--" + e.name + " is required" }
 
 func errMissingFlag(name string) error { return flagError{name: name} }
 
-func (f *formField) boolValue() bool {
-	return strings.EqualFold(strings.TrimSpace(f.ti.Value()), "true")
-}
-
-func boolStr(v bool) string {
-	if v {
-		return "true"
+// parseBool is the one place where a preset or a pflag default is read as a
+// boolean: "true"/"1"/"t"/"yes" mean on and anything else off, which is what
+// pflag itself accepts for a bool flag.
+func parseBool(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "t", "yes":
+		return true
 	}
-	return "false"
+	return false
 }
 
 func boolMark(v bool) string {

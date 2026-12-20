@@ -13,7 +13,8 @@ import (
 )
 
 // overviewData is one refresh of the Overview tab: everything `goivr status
-// --watch` shows, read with the same store calls that command uses.
+// --watch` shows, read with the same store calls that command uses, plus the
+// derived values the view needs so it stays a pure function of the data.
 type overviewData struct {
 	campaign *store.Campaign
 	stats    store.Stats
@@ -25,6 +26,46 @@ type overviewData struct {
 	hooksD   int
 	lists    []store.ListSummary
 	taken    time.Time
+
+	// finalized is Total - Pending - InProgress; answered is the subset the
+	// callee actually picked up (the denominator of the conversion ratio).
+	finalized int
+	answered  int
+
+	// cap is the channel ceiling to compare live calls against: the running
+	// semaphore when a heartbeat exists, the stored value otherwise.
+	cap int
+
+	// observed and finalizedPerSec come from the delta between two refreshes,
+	// computed on the event loop; both are unset on the first one.
+	observed         float64
+	observedSet      bool
+	finalizedPerSec  float64
+	finalizedRateSet bool
+
+	// eta is the remaining time at the current finalization rate.
+	eta    time.Duration
+	etaSet bool
+
+	// warnings lists the situations where the counters misrepresent the real
+	// concurrency (dead heartbeats, several runs, live calls over the cap, a
+	// stored max-channels the live process does not use).
+	warnings []string
+}
+
+// overviewSample is the pair of counters one refresh read, kept so the next
+// refresh can derive the observed CPS and the finalization rate from their
+// delta. It holds no presentation state, only what the arithmetic needs.
+type overviewSample struct {
+	at         time.Time
+	originated int
+	finalized  int
+}
+
+// overviewResult bundles a refresh with the sample the next one diffs against.
+type overviewResult struct {
+	data   overviewData
+	sample overviewSample
 }
 
 // leadsData is one refresh of the Leads tab.
@@ -66,6 +107,13 @@ type campaignPanel struct {
 	tab int
 
 	overview overviewData
+	// overviewPrev is the previous refresh, kept so the next one can derive the
+	// observed CPS and the finalization rate from the delta. It only ever moves
+	// inside handleData, on the event loop.
+	overviewPrev *overviewSample
+	// overviewTop is the first visible line of the Overview dashboard: the
+	// panel is taller than a 24-row terminal, so it scrolls like the run log.
+	overviewTop int
 
 	lists    tableView
 	listCols []table.Column
@@ -175,7 +223,8 @@ func (p *campaignPanel) helpForTab() screenKeys {
 	default:
 		return hints(
 			group(b.Run, b.Stop, b.Import),
-			group(b.Tab, b.Refresh, b.Back, b.Help, b.Quit),
+			group(b.Tab, b.Up, b.Down, key.NewBinding(key.WithKeys("pgup", "pgdown"), key.WithHelp("pgup/pgdn", "page")),
+				b.Refresh, b.Back, b.Help, b.Quit),
 		)
 	}
 }
@@ -186,7 +235,7 @@ func (p *campaignPanel) helpForTab() screenKeys {
 func (p *campaignPanel) refresh(m *Model) tea.Cmd {
 	switch p.tab {
 	case tabOverview:
-		return fetch("campaign-overview", func(ctx context.Context) (overviewData, error) {
+		return fetch("campaign-overview", func(ctx context.Context) (overviewResult, error) {
 			return p.loadOverview(ctx, m)
 		})
 	case tabLists:
@@ -251,47 +300,173 @@ func (p *campaignPanel) refresh(m *Model) tea.Cmd {
 
 // loadOverview reads every counter the Overview tab prints. It mirrors the
 // collect closure of `status`: same store calls, same window, so the TUI and
-// the CLI cannot show different numbers for the same moment.
-func (p *campaignPanel) loadOverview(ctx context.Context, m *Model) (overviewData, error) {
+// the CLI cannot show different numbers for the same moment. It returns the
+// sample the next refresh diffs against, and does not compute the delta
+// itself: that happens on the event loop, where the previous sample lives.
+func (p *campaignPanel) loadOverview(ctx context.Context, m *Model) (overviewResult, error) {
 	c, err := m.deps.Store.CampaignByName(ctx, p.name)
 	if err != nil {
-		return overviewData{}, err
+		return overviewResult{}, err
 	}
 	now := time.Now().UTC()
 	stats, err := m.deps.Store.CampaignStats(ctx, c.ID)
 	if err != nil {
-		return overviewData{}, err
+		return overviewResult{}, err
 	}
 	runs, err := m.deps.Store.ListRunStates(ctx, c.ID)
 	if err != nil {
-		return overviewData{}, err
+		return overviewResult{}, err
 	}
-	fresh := 0
+	fresh, cap := 0, c.MaxChannels
 	for _, r := range runs {
-		if now.Sub(r.HeartbeatAt) <= m.deps.HeartbeatTTL {
-			fresh++
+		if now.Sub(r.HeartbeatAt) > m.deps.HeartbeatTTL {
+			continue
+		}
+		fresh++
+		// The process reports the semaphore it is really using; the stored row
+		// may already have been edited, and that gap is one of the warnings.
+		if r.MaxChannels > 0 {
+			cap = r.MaxChannels
 		}
 	}
 	rate, err := m.deps.Store.CallRateSince(ctx, c.ID, now.Add(-5*time.Minute))
 	if err != nil {
-		return overviewData{}, err
+		return overviewResult{}, err
 	}
 	causes, err := m.deps.Store.TopHangupCauses(ctx, c.ID, 3)
 	if err != nil {
-		return overviewData{}, err
+		return overviewResult{}, err
 	}
 	hooksP, hooksD, err := m.deps.Store.WebhookQueueDepth(ctx)
 	if err != nil {
-		return overviewData{}, err
+		return overviewResult{}, err
 	}
 	lists, err := m.deps.Store.ListRows(ctx, c.ID)
 	if err != nil {
-		return overviewData{}, err
+		return overviewResult{}, err
 	}
-	return overviewData{
-		campaign: c, stats: stats, runs: runs, fresh: fresh, rate: rate,
-		causes: causes, hooksP: hooksP, hooksD: hooksD, lists: lists, taken: now,
+	finalized := stats.Total - stats.Pending - stats.InProgress
+	if finalized < 0 {
+		finalized = 0
+	}
+	data := overviewData{
+		campaign:  c,
+		stats:     stats,
+		runs:      runs,
+		fresh:     fresh,
+		rate:      rate,
+		causes:    causes,
+		hooksP:    hooksP,
+		hooksD:    hooksD,
+		lists:     lists,
+		taken:     now,
+		finalized: finalized,
+		answered:  stats.Interested + stats.AnsweredNoDtm,
+		cap:       cap,
+	}
+	data.warnings = overviewWarnings(data, m.deps.HeartbeatTTL)
+	// With no previous sample yet the ETA falls back to the call_logs window,
+	// which is the best estimate a single look can give (same fallback as
+	// one-shot `goivr status`).
+	if rate.Total > 0 {
+		data.finalizedPerSec = float64(rate.Total) / (5 * 60)
+		data.finalizedRateSet = true
+	}
+	if stats.Pending == 0 {
+		data.eta, data.etaSet = 0, true
+	} else if data.finalizedRateSet && data.finalizedPerSec > 0 {
+		data.eta = time.Duration(float64(stats.Pending)/data.finalizedPerSec) * time.Second
+		data.etaSet = true
+	}
+	return overviewResult{
+		data: data,
+		sample: overviewSample{
+			at:         now,
+			originated: freshOriginated(runs, now, m.deps.HeartbeatTTL),
+			finalized:  finalized,
+		},
 	}, nil
+}
+
+// freshOriginated sums the originated counter of the live runs only: a stale
+// row belongs to a killed process and its counter would make the delta jump.
+func freshOriginated(runs []store.RunState, now time.Time, ttl time.Duration) int {
+	total := 0
+	for _, r := range runs {
+		if now.Sub(r.HeartbeatAt) <= ttl {
+			total += r.Originated
+		}
+	}
+	return total
+}
+
+// applySample folds a new sample into the data, deriving the observed CPS, the
+// finalization rate and the ETA from the delta with the previous one. It runs on
+// the event loop: prev is owned by the panel, so this is also where the state
+// stays single-threaded.
+func (d *overviewData) applySample(prev *overviewSample, next overviewSample) {
+	if prev != nil {
+		// A tiny dt is two refreshes landing together; a negative originated or
+		// finalized delta means the run restarted or a stale heartbeat was just
+		// dropped, and dividing it would report a negative rate.
+		if dt := next.at.Sub(prev.at).Seconds(); dt > 0.5 {
+			if delta := next.originated - prev.originated; delta >= 0 {
+				d.observed = float64(delta) / dt
+				d.observedSet = true
+			}
+			if delta := next.finalized - prev.finalized; delta >= 0 {
+				d.finalizedPerSec = float64(delta) / dt
+				d.finalizedRateSet = true
+			}
+		}
+	}
+	if prev == nil && !d.finalizedRateSet && d.rate.Total > 0 {
+		// The first refresh has nothing to diff: fall back to the call_logs
+		// window, which is the best estimate a single look can give. Same
+		// fallback one-shot `goivr status` uses.
+		d.finalizedPerSec = float64(d.rate.Total) / (5 * 60)
+		d.finalizedRateSet = d.finalizedPerSec > 0
+	}
+	switch {
+	case d.stats.Pending == 0:
+		d.eta, d.etaSet = 0, true
+	case d.finalizedRateSet && d.finalizedPerSec > 0:
+		d.eta = time.Duration(float64(d.stats.Pending)/d.finalizedPerSec) * time.Second
+		d.etaSet = true
+	default:
+		d.eta, d.etaSet = 0, false
+	}
+}
+
+// overviewWarnings lists the situations where the counters misrepresent the
+// real concurrency. It mirrors statusWarnings of internal/cli, recomputed from
+// the data the tab already has: the alternative would be to import cli, which
+// this package must not do.
+func overviewWarnings(d overviewData, ttl time.Duration) []string {
+	var out []string
+	if d.fresh == 0 && len(d.runs) > 0 {
+		out = append(out, itoa(len(d.runs))+" stale heartbeat(s) from a killed process: nothing is dialing this campaign")
+	}
+	if d.fresh > 1 {
+		out = append(out, itoa(d.fresh)+" run processes on this campaign: --max-channels is per process, so up to "+
+			itoa(d.fresh*d.cap)+" real channels")
+	}
+	if live := d.stats.Ringing + d.stats.InCall; live > d.cap && d.cap > 0 {
+		out = append(out, "live calls ("+itoa(live)+") exceed max-channels ("+itoa(d.cap)+"): another process may be dialing, or AMI events are missing")
+	}
+	if d.fresh > 0 && d.campaign != nil {
+		for _, r := range d.runs {
+			if d.taken.Sub(r.HeartbeatAt) > ttl {
+				continue
+			}
+			if r.MaxChannels != 0 && r.MaxChannels != d.campaign.MaxChannels {
+				out = append(out, "stored max-channels ("+itoa(d.campaign.MaxChannels)+") differs from the live run's ("+
+					itoa(r.MaxChannels)+", pid "+itoa(r.PID)+"): applied on the next heartbeat tick, or restart run")
+			}
+			break
+		}
+	}
+	return out
 }
 
 func (p *campaignPanel) update(m *Model, msg tea.Msg) tea.Cmd {
@@ -301,7 +476,13 @@ func (p *campaignPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 	case tea.KeyMsg:
 		return p.handleKey(m, d)
 	}
-	return p.activeTable().update(msg)
+	// Overview and Config have no table, so every non-key message (a cursor
+	// blink left in flight by a form that has already closed, a stray tick) is
+	// dropped here instead of dereferencing a nil *tableView.
+	if t := p.activeTable(); t != nil {
+		return t.update(msg)
+	}
+	return nil
 }
 
 func (p *campaignPanel) handleData(m *Model, d dataMsg) tea.Cmd {
@@ -311,7 +492,16 @@ func (p *campaignPanel) handleData(m *Model, d dataMsg) tea.Cmd {
 	}
 	switch d.key {
 	case "campaign-overview":
-		p.overview, _ = d.data.(overviewData)
+		res, _ := d.data.(overviewResult)
+		data := res.data
+		// The delta between two refreshes is what turns the raw counters into
+		// an observed CPS and a real finalization rate. It is computed here,
+		// on the event loop, because the previous sample belongs to the panel
+		// and must not be touched from the goroutine that read the database.
+		data.applySample(p.overviewPrev, res.sample)
+		prev := res.sample
+		p.overviewPrev = &prev
+		p.overview = data
 	case "campaign-lists":
 		rows, _ := d.data.([]store.ListSummary)
 		p.applyLists(rows)
@@ -424,6 +614,24 @@ func (p *campaignPanel) overviewAction(m *Model, k tea.KeyMsg, b bindings) (tea.
 		return bridgeCmd(m.deps.Bridge, "stop "+p.name, []string{"stop", "--campaign", p.name}), true
 	case key.Matches(k, key.NewBinding(key.WithKeys("i"))):
 		return m.push(newFormPanel(m, []string{"import"}, "import leads", map[string]string{"campaign": p.name})), true
+	case key.Matches(k, b.Up):
+		p.scrollOverview(-1, m)
+		return nil, true
+	case key.Matches(k, b.Down):
+		p.scrollOverview(1, m)
+		return nil, true
+	case key.Matches(k, key.NewBinding(key.WithKeys("pgup"))):
+		p.scrollOverview(-p.overviewWindow(m), m)
+		return nil, true
+	case key.Matches(k, key.NewBinding(key.WithKeys("pgdown"))):
+		p.scrollOverview(p.overviewWindow(m), m)
+		return nil, true
+	case key.Matches(k, key.NewBinding(key.WithKeys("home", "g"))):
+		p.overviewTop = 0
+		return nil, true
+	case key.Matches(k, key.NewBinding(key.WithKeys("end", "G"))):
+		p.scrollOverview(len(p.overviewLines(m)), m)
+		return nil, true
 	}
 	return nil, false
 }
@@ -666,92 +874,286 @@ func (p *campaignPanel) callFilterLine() string {
 		"   (o) outcome  (F) phone  (s) since"
 }
 
-// overviewView is the live dashboard: the counters broken down the way `status`
-// breaks them, the run heartbeats, the observed rate, the ETA and the hangup
-// cause ranking that tells a bad list from a saturated trunk.
-func (p *campaignPanel) overviewView(m *Model) string {
+// overviewLines builds the whole live dashboard: the header with the stored
+// configuration and the live PID, the progress bar, the channel bar with the
+// pipeline, the outcome table beside the health block, the list breakdown and
+// the warnings. It is a pure function of overviewData, so a test can render it
+// without a store or a terminal.
+func (p *campaignPanel) overviewLines(m *Model) []string {
 	o := p.overview
 	if o.campaign == nil {
-		return m.th.dim.Render("loading…")
+		return []string{m.th.dim.Render("loading…")}
 	}
-	s := o.stats
-	finalized := s.Total - s.Pending - s.InProgress
-	if finalized < 0 {
-		finalized = 0
+	width := m.bodyWidth()
+	c, s := o.campaign, o.stats
+	cap := o.cap
+	if cap <= 0 {
+		cap = c.MaxChannels
 	}
+	live := s.Ringing + s.InCall
+	idSuffix := "  id " + itoa64(c.ID)
 	lines := []string{
-		m.th.title.Render(o.campaign.Name) + m.th.dim.Render("  id "+itoa64(o.campaign.ID)),
-		"",
-		"leads      " + humanInt(s.Total) + "   pending " + humanInt(s.Pending) +
-			"   live " + humanInt(s.InProgress) +
-			" (dialing " + itoa(s.Dialing) + ", ringing " + itoa(s.Ringing) + ", in call " + itoa(s.InCall) + ")",
-		"outcomes   pressed 1 " + humanInt(s.Interested) +
-			"   answered no 1 " + humanInt(s.AnsweredNoDtm) +
-			"   no answer " + humanInt(s.NoAnswer) +
-			"   busy " + humanInt(s.Busy) +
-			"   failed " + humanInt(s.Failed),
-		"progress   finalized " + humanInt(finalized) + " of " + humanInt(s.Total) +
-			"   webhooks pending " + itoa(o.hooksP) + " dead " + itoa(o.hooksD),
+		m.th.title.Render(truncateStr(c.Name, max(8, width-len([]rune(idSuffix))))) + m.th.dim.Render(idSuffix),
+		truncateStr("CPS="+trimFloat(c.CPS)+" (obs "+observedText(o)+")  max-channels="+itoa(cap)+
+			"  batch="+itoa(batchOf(c))+"  timeout="+formatDuration(c.CallTimeout)+"  "+
+			runPIDText(o, m), width),
 		"",
 	}
-	// Run heartbeats: this is what `status --watch` adds on top of the counters.
+
+	// --- progress ---------------------------------------------------------
+	done := 0.0
+	if s.Total > 0 {
+		done = float64(o.finalized) / float64(s.Total)
+	}
+	eta := "ETA unknown"
+	switch {
+	case s.Pending == 0 && s.Total > 0:
+		eta = "done"
+	case o.etaSet:
+		eta = "ETA ~" + o.eta.Round(time.Second).String()
+	}
+	lines = append(lines, barLine("PROGRESS  [", "] "+percent(done)+"  ("+commaInt(o.finalized)+" / "+
+		commaInt(s.Total)+" finalized │ "+commaInt(s.Pending)+" to go │ "+eta+")", done, width))
+	lines = append(lines, "")
+
+	// --- live pipeline ----------------------------------------------------
+	occ := 0.0
+	if cap > 0 {
+		occ = float64(live) / float64(cap)
+	}
+	lines = append(lines, truncateStr("LIVE PIPELINE ("+humanInt(s.InProgress)+" active claims)", width))
+	lines = append(lines, barLine("  Channels: [",
+		"] "+itoa(live)+"/"+itoa(cap)+" ("+percent(occ)+")   Queue waiting channel: "+humanInt(s.Dialing),
+		occ, width))
+	lines = append(lines, "  Ringing: "+humanInt(s.Ringing)+"   │  In call (IVR): "+humanInt(s.InCall))
+	if s.Dialing > cap && cap > 0 {
+		// Expected, not a problem: the batch is claimed before a slot is free.
+		lines = append(lines, truncateStr("  Queue ahead of the semaphore: "+humanInt(s.Dialing)+
+			" claims vs "+itoa(cap)+" channels (normal: the batch is claimed first)", width))
+	}
+	for _, r := range o.runs {
+		if o.taken.Sub(r.HeartbeatAt) > m.deps.HeartbeatTTL {
+			continue
+		}
+		lines = append(lines, truncateStr("  run pid "+itoa(r.PID)+": slots "+itoa(r.SlotsUsed)+"/"+itoa(r.MaxChannels)+
+			"  in flight "+itoa(r.InFlight)+"  originated "+itoa(r.Originated)+
+			"  interested "+itoa(r.Interested)+"  heartbeat "+formatAge(o.taken.Sub(r.HeartbeatAt))+" ago", width))
+	}
 	if o.fresh == 0 {
-		lines = append(lines, m.th.dim.Render("no live run: nothing is being dialed for this campaign"))
-	} else {
-		for _, r := range o.runs {
-			if o.taken.Sub(r.HeartbeatAt) > m.deps.HeartbeatTTL {
-				continue
-			}
-			lines = append(lines, m.th.badgeRun.Render("run pid "+itoa(r.PID))+
-				"  channels "+itoa(r.SlotsUsed)+"/"+itoa(r.MaxChannels)+
-				"  in flight "+itoa(r.InFlight)+
-				"  originated "+itoa(r.Originated)+
-				"  interested "+itoa(r.Interested)+
-				"  heartbeat "+formatAge(o.taken.Sub(r.HeartbeatAt))+" ago")
-		}
-		lines = append(lines, m.th.dim.Render("(press R to open the run screen, x to stop it)"))
+		lines = append(lines, m.th.dim.Render("  no live run: nothing is being dialed for this campaign"))
 	}
 	lines = append(lines, "")
-	rate := "call_logs window: " + itoa(o.rate.Total) + " attempts in the last 5m"
+
+	// --- outcomes next to the health block --------------------------------
+	asr, conv := 0.0, 0.0
+	if o.finalized > 0 {
+		asr = float64(o.answered) / float64(o.finalized)
+	}
+	if o.answered > 0 {
+		conv = float64(s.Interested) / float64(o.answered)
+	}
+	share := func(count, total int) float64 {
+		if total <= 0 {
+			return 0
+		}
+		return float64(count) / float64(total)
+	}
+	outcomes := []string{
+		"[★] Pressed 1:        " + humanInt(s.Interested) + " (" + percent(conv) + " ans / " + percent(share(s.Interested, s.Total)) + " tot)",
+		"[·] Answered (no 1):  " + humanInt(s.AnsweredNoDtm) + " (" + percent(share(s.AnsweredNoDtm, s.Total)) + ")",
+		"[·] No Answer:        " + humanInt(s.NoAnswer) + " (" + percent(share(s.NoAnswer, s.Total)) + ")",
+		"[·] Busy:             " + humanInt(s.Busy) + " (" + percent(share(s.Busy, s.Total)) + ")",
+		"[!] Failed:           " + humanInt(s.Failed) + " (" + percent(share(s.Failed, o.finalized)) + " fin)",
+	}
+	window := "5m"
+	calls5m := humanInt(o.rate.Total)
 	if o.rate.Total > 0 {
-		perSec := float64(o.rate.Total) / (5 * 60)
-		rate += "  (~" + trimFloat(perSec) + "/s)"
+		calls5m += " (~" + trimFloat(float64(o.rate.Total)/(5*60)) + "/s)"
 	}
-	lines = append(lines, rate)
-	if s.Pending > 0 && o.rate.Total > 0 {
-		perSec := float64(o.rate.Total) / (5 * 60)
-		if perSec > 0 {
-			eta := time.Duration(float64(s.Pending)/perSec) * time.Second
-			lines = append(lines, "eta at that rate: "+eta.Round(time.Second).String())
+	health := []string{
+		"ASR (Answer Rate):   " + percent(asr),
+		"Conversion (of ans): " + percent(conv),
+		"Observed CPS:        " + observedText(o) + " / " + trimFloat(c.CPS),
+		"Calls (" + window + "):        " + calls5m,
+		"Webhooks Queued:     " + itoa(o.hooksP),
+		"Webhooks Dead:       " + itoa(o.hooksD),
+	}
+	leftWidth := width * 48 / 100
+	if leftWidth < 30 {
+		leftWidth = 30
+	}
+	if leftWidth > 52 {
+		leftWidth = 52
+	}
+	const gap = "  "
+	rightWidth := width - leftWidth - len(gap)
+	if rightWidth < 24 {
+		rightWidth = 24
+	}
+	lines = append(lines, truncateStr(padRight("OUTCOMES (Finalized: "+humanInt(o.finalized)+")", leftWidth)+
+		gap+"HEALTH & RATES (Last "+window+": "+humanInt(o.rate.Total)+")", width))
+	for i := 0; i < len(outcomes) || i < len(health); i++ {
+		left, right := "", ""
+		if i < len(outcomes) {
+			left = outcomes[i]
 		}
+		if i < len(health) {
+			right = health[i]
+		}
+		// Each column is truncated before joining so the right one is never cut
+		// mid-number by the frame width.
+		lines = append(lines, truncateStr(padRight(truncateStr("  "+left, leftWidth), leftWidth)+
+			gap+truncateStr(right, rightWidth), width))
 	}
-	lines = append(lines, "")
+	// The cause ranking needs the whole width: it is the line that tells a bad
+	// lead list apart from a saturated trunk.
 	if len(o.causes) == 0 {
-		lines = append(lines, m.th.dim.Render("no hangup cause recorded yet"))
+		lines = append(lines, m.th.dim.Render("  Top Causes: none yet"))
 	} else {
 		parts := make([]string, 0, len(o.causes))
-		for _, c := range o.causes {
-			value := c.Value
+		for _, cause := range o.causes {
+			value := cause.Value
 			if value == "" {
 				value = "(none)"
 			}
-			parts = append(parts, value+" ×"+itoa(c.Count))
+			parts = append(parts, value+"("+percent(share(cause.Count, s.Failed))+")")
 		}
-		lines = append(lines, "top hangup causes: "+strings.Join(parts, "   "))
+		lines = append(lines, truncateStr("  Top Causes: "+strings.Join(parts, " "), width))
 	}
 	lines = append(lines, "")
+
+	// --- lists ------------------------------------------------------------
 	active := 0
 	for _, l := range o.lists {
 		if l.Status == store.ListActive {
 			active++
 		}
 	}
-	lines = append(lines, "lists: "+itoa(len(o.lists))+" total, "+itoa(active)+" ACTIVE (only ACTIVE ones are dialed)")
-	if active == 0 {
+	lines = append(lines, "LISTS ("+itoa(len(o.lists))+" total, "+itoa(active)+" ACTIVE; only ACTIVE ones are dialed)")
+	const maxLists = 8
+	for i, l := range o.lists {
+		if i >= maxLists {
+			lines = append(lines, m.th.dim.Render("  … and "+itoa(len(o.lists)-maxLists)+" more (Lists tab)"))
+			break
+		}
+		lines = append(lines, truncateStr("  "+padRight(l.Name, 24)+" "+padRight(string(l.Status), 8)+
+			" leads="+humanInt(l.Total)+" pending="+humanInt(l.Pending)+
+			" pressed1="+humanInt(l.Interested)+" calls="+humanInt(l.Calls), width))
+	}
+	if active == 0 && len(o.lists) > 0 {
 		lines = append(lines, m.th.bannerErr.Render("no ACTIVE list: a run would refuse to start"))
 	}
-	lines = append(lines, "", m.th.dim.Render("as of "+formatClock(o.taken)+" · (i) import  (R) run  (x) stop"))
-	return strings.Join(lines, "\n")
+
+	// --- warnings ---------------------------------------------------------
+	if len(o.warnings) > 0 {
+		lines = append(lines, "")
+		for _, w := range o.warnings {
+			lines = append(lines, m.th.badgeWarn.Render("⚠ "+truncateStr(w, width-2)))
+		}
+	}
+
+	lines = append(lines, "", m.th.dim.Render("as of "+formatClock(o.taken)+" · (i) import  (R) run  (x) stop  (↑/↓) scroll"))
+	return lines
+}
+
+// overviewView draws the dashboard into the body window, scrolling when the
+// content is taller than the terminal. A 24-row terminal cannot fit the whole
+// frame together with the header, the help line and the status bar, and pushing
+// the status bar off screen would hide the campaign and the last refresh.
+func (p *campaignPanel) overviewView(m *Model) string {
+	all := p.overviewLines(m)
+	height := p.overviewWindow(m)
+	scrollable := len(all) > height
+	if scrollable {
+		height-- // one line for the position indicator
+	}
+	if p.overviewTop < 0 {
+		p.overviewTop = 0
+	}
+	if p.overviewTop > len(all)-height {
+		p.overviewTop = max(0, len(all)-height)
+	}
+	end := min(len(all), p.overviewTop+height)
+	visible := append([]string{}, all[p.overviewTop:end]...)
+	if scrollable {
+		indicator := "rows " + itoa(p.overviewTop+1) + "-" + itoa(end) + " of " + itoa(len(all)) +
+			"   (↑/↓ line, pgup/pgdn page)"
+		visible = append(visible, m.th.dim.Render(indicator))
+	}
+	return strings.Join(visible, "\n")
+}
+
+// overviewWindow is how many dashboard lines fit in the body: the tab strip and
+// its blank line are outside bodyHeight, and the root's own frame stays reserved.
+func (p *campaignPanel) overviewWindow(m *Model) int {
+	height := m.bodyHeight() - 3
+	if height < 5 {
+		height = 5
+	}
+	return height
+}
+
+// scrollOverview moves the dashboard window by delta lines, clamped to the
+// content, and is the only place that touches overviewTop from a key.
+func (p *campaignPanel) scrollOverview(delta int, m *Model) {
+	total := len(p.overviewLines(m))
+	maxTop := max(0, total-p.overviewWindow(m))
+	p.overviewTop += delta
+	if p.overviewTop < 0 {
+		p.overviewTop = 0
+	}
+	if p.overviewTop > maxTop {
+		p.overviewTop = maxTop
+	}
+}
+
+// observedText renders the CPS measured between two refreshes, or why there is
+// none yet.
+func observedText(o overviewData) string {
+	switch {
+	case o.observedSet:
+		return trimFloat(o.observed)
+	case o.fresh > 0:
+		return "measuring"
+	default:
+		return "n/a"
+	}
+}
+
+// runPIDText is the PID block of the header: one live process, several of them
+// or none at all.
+func runPIDText(o overviewData, m *Model) string {
+	if len(o.runs) == 0 {
+		return "PID=— (no live run)"
+	}
+	live := 0
+	var first store.RunState
+	for _, r := range o.runs {
+		if o.taken.Sub(r.HeartbeatAt) > m.deps.HeartbeatTTL {
+			continue
+		}
+		if live == 0 {
+			first = r
+		}
+		live++
+	}
+	if live == 0 {
+		return "PID=— (" + itoa(len(o.runs)) + " stale heartbeat(s))"
+	}
+	s := "PID=" + itoa(first.PID) + " (up " + formatAge(o.taken.Sub(first.StartedAt)) + ")"
+	if extra := live - 1; extra > 0 {
+		s += " +" + itoa(extra) + " more (!)"
+	}
+	return s
+}
+
+// batchOf is the effective claim size: the configured one, or the dialer
+// default of 2x the channel cap when setup left it at 0.
+func batchOf(c *store.Campaign) int {
+	if c.BatchSize > 0 {
+		return c.BatchSize
+	}
+	return c.MaxChannels * 2
 }
 
 func (p *campaignPanel) configView(m *Model) string {

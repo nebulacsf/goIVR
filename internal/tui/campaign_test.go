@@ -1,0 +1,457 @@
+package tui
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"goivr/internal/store"
+)
+
+// overviewFixture builds the data one refresh of the Overview dashboard holds.
+// It is constructed directly (no store, no terminal) because the view is meant
+// to be a pure function of this value.
+func overviewFixture(now time.Time) overviewData {
+	camp := &store.Campaign{
+		ID: 1, Name: "promo", CPS: 10, MaxChannels: 100,
+		CallTimeout: 120 * time.Second, CreatedAt: now.Add(-time.Hour),
+	}
+	stats := store.Stats{
+		Total: 2000, Pending: 700, InProgress: 260,
+		Dialing: 160, Ringing: 60, InCall: 40,
+		Interested: 15, AnsweredNoDtm: 120, NoAnswer: 20, Busy: 5, Failed: 900,
+	}
+	runs := []store.RunState{{
+		CampaignID: 1, PID: 4242, MaxChannels: 100,
+		HeartbeatAt: now.Add(-2 * time.Second),
+		StartedAt:   now.Add(-10 * time.Minute),
+		Originated:  500, Interested: 12, InFlight: 100, SlotsUsed: 100,
+	}}
+	return overviewData{
+		campaign:  camp,
+		stats:     stats,
+		runs:      runs,
+		fresh:     1,
+		rate:      store.CallRate{Since: now.Add(-5 * time.Minute), Total: 300},
+		causes:    []store.HangupCauseStat{{Value: "NO_ANSWER", Count: 600}, {Value: "USER_BUSY", Count: 100}},
+		hooksP:    3,
+		hooksD:    1,
+		lists:     []store.ListSummary{{Name: "2026-06-01", Status: store.ListActive, Total: 2000, Pending: 700, Interested: 15, Calls: 1200}},
+		taken:     now,
+		finalized: 1040,
+		answered:  135,
+		cap:       100,
+	}
+}
+
+// overviewPanel builds a campaign panel showing the Overview tab with the given
+// data already loaded, so the tests exercise the real rendering path.
+func overviewPanel(t *testing.T, data overviewData) (*Model, *campaignPanel) {
+	t.Helper()
+	m := testModel(t, nil)
+	p := newCampaignPanel("promo")
+	p.tab = tabOverview
+	p.overview = data
+	m.push(p)
+	return m, p
+}
+
+// The first refresh has no previous sample, so there is nothing to diff: the
+// observed CPS must stay unset instead of reporting a made-up rate.
+func TestFirstSampleReportsNoObservedCPS(t *testing.T) {
+	now := time.Now().UTC()
+	d := overviewFixture(now)
+	d.applySample(nil, overviewSample{at: now, originated: 500, finalized: 1040})
+
+	if d.observedSet {
+		t.Fatalf("first refresh set an observed CPS of %v, want it unset", d.observed)
+	}
+	if got := observedText(d); got != "measuring" {
+		t.Errorf("observedText on a live run with no delta = %q, want \"measuring\"", got)
+	}
+	// The ETA still falls back to the call_logs window, like one-shot `status`.
+	if !d.etaSet {
+		t.Error("the first refresh left the ETA unset despite a 300-calls/5min window")
+	}
+}
+
+// The second refresh derives the observed CPS and the finalization rate from
+// the delta of the two counters.
+func TestSecondSampleDerivesObservedCPSAndETA(t *testing.T) {
+	t0 := time.Now().UTC()
+	d := overviewFixture(t0)
+	// 5 s later: 20 more originated, 50 more finalized, 100 leads still pending.
+	d.stats.Pending = 100
+	d.finalized = 1040
+	prev := overviewSample{at: t0, originated: 500, finalized: 990}
+	next := overviewSample{at: t0.Add(5 * time.Second), originated: 520, finalized: 1040}
+	d.finalized = next.finalized
+	d.applySample(&prev, next)
+
+	if !d.observedSet {
+		t.Fatal("second refresh left the observed CPS unset")
+	}
+	if got, want := d.observed, 4.0; got != want {
+		t.Errorf("observed CPS = %v, want %v (20 originated / 5 s)", got, want)
+	}
+	if !d.finalizedRateSet || d.finalizedPerSec != 10 {
+		t.Fatalf("finalizedPerSec = %v (set %v), want 10", d.finalizedPerSec, d.finalizedRateSet)
+	}
+	// 100 pending at 10/s is 10 s of ETA.
+	if !d.etaSet || d.eta != 10*time.Second {
+		t.Errorf("eta = %v (set %v), want 10s", d.eta, d.etaSet)
+	}
+	if got := observedText(d); got != "4" {
+		t.Errorf("observedText = %q, want \"4\"", got)
+	}
+}
+
+// A negative delta means the run restarted or a stale heartbeat was just
+// dropped: dividing it would report a negative rate on screen.
+func TestNegativeDeltaIsDiscarded(t *testing.T) {
+	t0 := time.Now().UTC()
+	d := overviewFixture(t0)
+	prev := overviewSample{at: t0, originated: 900, finalized: 1040}
+	next := overviewSample{at: t0.Add(5 * time.Second), originated: 10, finalized: 900}
+	d.applySample(&prev, next)
+
+	if d.observedSet {
+		t.Errorf("a negative originated delta produced an observed CPS of %v", d.observed)
+	}
+	if d.finalizedRateSet {
+		t.Errorf("a negative finalized delta produced a rate of %v", d.finalizedPerSec)
+	}
+}
+
+// Two refreshes landing together must not be divided: dt below half a second is
+// noise, not a measurement.
+func TestTinyDeltaIsNotAMeasurement(t *testing.T) {
+	t0 := time.Now().UTC()
+	d := overviewFixture(t0)
+	prev := overviewSample{at: t0, originated: 500, finalized: 1040}
+	next := overviewSample{at: t0.Add(100 * time.Millisecond), originated: 900, finalized: 2040}
+	d.applySample(&prev, next)
+
+	if d.observedSet {
+		t.Errorf("a 100 ms delta produced an observed CPS of %v", d.observed)
+	}
+}
+
+// Once every lead is done the ETA reads "done" instead of extrapolating.
+func TestNoPendingMeansDoneETA(t *testing.T) {
+	t0 := time.Now().UTC()
+	d := overviewFixture(t0)
+	d.stats.Pending = 0
+	d.applySample(nil, overviewSample{at: t0, originated: 500, finalized: 1040})
+	if !d.etaSet || d.eta != 0 {
+		t.Fatalf("eta = %v (set %v), want 0/done", d.eta, d.etaSet)
+	}
+}
+
+// barLine must always fit the width it is given, whatever the prefix, suffix or
+// fraction: that is what keeps the dashboard inside the terminal.
+func TestBarLineFitsTheWidth(t *testing.T) {
+	for _, width := range []int{40, 60, 80, 100, 120, 160} {
+		for _, fraction := range []float64{-0.5, 0, 0.25, 0.5, 1, 1.5} {
+			line := barLine("PROGRESS  [", "] 100.0%  (1,040 / 2,000 finalized │ 700 to go │ ETA ~1m 10s)", fraction, width)
+			if n := len([]rune(line)); n > width {
+				t.Errorf("width %d fraction %v: barLine is %d runes wide: %q", width, fraction, n, line)
+			}
+			if !strings.Contains(line, "█") && !strings.Contains(line, "░") {
+				t.Errorf("width %d fraction %v: barLine has no bar: %q", width, fraction, line)
+			}
+		}
+	}
+}
+
+// The bar itself must fill the requested number of cells and clamp a fraction
+// outside [0,1] instead of overflowing the row.
+func TestBarClampsAndFills(t *testing.T) {
+	if got := bar(0.5, 10); got != "█████░░░░░" {
+		t.Errorf("bar(0.5, 10) = %q", got)
+	}
+	if got := bar(-1, 8); got != strings.Repeat("░", 8) {
+		t.Errorf("bar(-1, 8) = %q, want a full row of empty cells", got)
+	}
+	if got := bar(2, 8); got != strings.Repeat("█", 8) {
+		t.Errorf("bar(2, 8) = %q, want a full row of filled cells", got)
+	}
+	if got := bar(0.5, 2); len([]rune(got)) != 4 {
+		t.Errorf("bar(0.5, 2) = %q, want the minimum of 4 cells", got)
+	}
+}
+
+// The dashboard must show the four blocks the operator asked for: a progress
+// bar, the live pipeline, the outcomes, and the observed CPS against the
+// configured one.
+func TestOverviewViewShowsBarsPipelineOutcomesAndCPS(t *testing.T) {
+	now := time.Now().UTC()
+	d := overviewFixture(now)
+	d.applySample(
+		&overviewSample{at: now, originated: 480, finalized: 1000},
+		overviewSample{at: now.Add(5 * time.Second), originated: 530, finalized: 1040},
+	)
+	m, p := overviewPanel(t, d)
+	view := strings.Join(p.overviewLines(m), "\n")
+
+	for _, want := range []string{
+		"PROGRESS",
+		"█",
+		"1,040 / 2,000 finalized",
+		"to go",
+		"ETA ~",
+		"Channels:",
+		"100/100",
+		"Ringing: 60",
+		"In call (IVR): 40",
+		"Pressed 1:        15",
+		"Answered (no 1):  120",
+		"No Answer:        20",
+		"Busy:             5",
+		"Failed:           900",
+		"ASR (Answer Rate)",
+		"Conversion (of ans)",
+		"Observed CPS:        10",
+		"run pid 4242",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("the Overview dashboard does not contain %q:\n%s", want, view)
+		}
+	}
+	// The observed CPS is shown against the configured one (10), not alone.
+	if !strings.Contains(view, "Observed CPS:        10 / 10") {
+		t.Errorf("the observed CPS is not paired with the configured one:\n%s", view)
+	}
+}
+
+// The dashboard must not emit a line wider than the body: everything is sized
+// from bodyWidth, so a long campaign name or a big count shrinks the bar.
+func TestOverviewViewRespectsBodyWidth(t *testing.T) {
+	now := time.Now().UTC()
+	for _, w := range []int{60, 80, 100, 140} {
+		d := overviewFixture(now)
+		d.campaign.Name = strings.Repeat("x", 60)
+		d.causes = []store.HangupCauseStat{{Value: strings.Repeat("Y", 60), Count: 5}}
+		d.warnings = []string{strings.Repeat("w", 200)}
+		m, p := overviewPanel(t, d)
+		m.w = w
+		for _, line := range p.overviewLines(m) {
+			if n := len([]rune(line)); n > m.bodyWidth() {
+				t.Errorf("width %d: line is %d runes wide: %q", w, n, line)
+			}
+		}
+	}
+}
+
+// The warnings are the actionable part of `status`: a dead heartbeat, several
+// runs on the campaign, live calls over the cap, a stored max-channels the live
+// process does not use.
+func TestOverviewWarningsCoverTheMisleadingCases(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("stale heartbeat", func(t *testing.T) {
+		d := overviewFixture(now)
+		d.fresh = 0
+		d.runs[0].HeartbeatAt = now.Add(-time.Minute)
+		got := overviewWarnings(d, 15*time.Second)
+		if len(got) != 1 || !strings.Contains(got[0], "stale heartbeat") {
+			t.Errorf("warnings = %v, want one about the stale heartbeat", got)
+		}
+	})
+
+	t.Run("several runs", func(t *testing.T) {
+		d := overviewFixture(now)
+		second := d.runs[0]
+		second.PID = 9999
+		d.runs = append(d.runs, second)
+		d.fresh = 2
+		got := overviewWarnings(d, 15*time.Second)
+		joined := strings.Join(got, "\n")
+		if !strings.Contains(joined, "2 run processes") || !strings.Contains(joined, "200 real channels") {
+			t.Errorf("warnings = %v, want one about two runs doubling the channels", got)
+		}
+	})
+
+	t.Run("live over cap", func(t *testing.T) {
+		d := overviewFixture(now)
+		d.cap = 10
+		got := overviewWarnings(d, 15*time.Second)
+		if !strings.Contains(strings.Join(got, "\n"), "exceed max-channels") {
+			t.Errorf("warnings = %v, want one about live calls over the cap", got)
+		}
+	})
+
+	t.Run("stored cap differs from the live one", func(t *testing.T) {
+		d := overviewFixture(now)
+		d.runs[0].MaxChannels = 50
+		d.campaign.MaxChannels = 100
+		got := overviewWarnings(d, 15*time.Second)
+		if !strings.Contains(strings.Join(got, "\n"), "differs from the live run") {
+			t.Errorf("warnings = %v, want one about the max-channels gap", got)
+		}
+	})
+
+	t.Run("healthy campaign has none", func(t *testing.T) {
+		d := overviewFixture(now)
+		if got := overviewWarnings(d, 15*time.Second); len(got) != 0 {
+			t.Errorf("warnings = %v, want none on a healthy campaign", got)
+		}
+	})
+}
+
+// Scrolling has to stay inside the content: the offset is clamped at both ends
+// and never leaves the last page blank. The terminal is 24 rows, where the
+// dashboard no longer fits and scrolling is what keeps the frame intact.
+func TestOverviewScrollStaysInRange(t *testing.T) {
+	now := time.Now().UTC()
+	m, p := overviewPanel(t, overviewFixture(now))
+	m.h = 24
+	total := len(p.overviewLines(m))
+	if total <= p.overviewWindow(m) {
+		t.Fatalf("fixture renders %d lines, not taller than the %d-line window: the test proves nothing",
+			total, p.overviewWindow(m))
+	}
+
+	p.scrollOverview(-5, m)
+	if p.overviewTop != 0 {
+		t.Errorf("scrolling up past the start left the offset at %d", p.overviewTop)
+	}
+	p.scrollOverview(10000, m)
+	maxTop := total - p.overviewWindow(m)
+	if p.overviewTop != maxTop {
+		t.Errorf("scrolling past the end left the offset at %d, want %d", p.overviewTop, maxTop)
+	}
+	// The rendered window must still report its position and never panic.
+	view := p.overviewView(m)
+	if !strings.Contains(view, "rows ") {
+		t.Errorf("a scrollable dashboard does not show its position:\n%s", view)
+	}
+}
+
+// The scroll keys reach the dashboard through the real key path, and a key that
+// is not a scroll key must not move it.
+func TestOverviewScrollKeysMoveTheWindow(t *testing.T) {
+	now := time.Now().UTC()
+	m, p := overviewPanel(t, overviewFixture(now))
+	m.h = 24
+	if p.overviewTop != 0 {
+		t.Fatalf("setup: offset starts at %d", p.overviewTop)
+	}
+
+	press(m, "down")
+	if p.overviewTop != 1 {
+		t.Errorf("down left the offset at %d, want 1", p.overviewTop)
+	}
+	press(m, "up")
+	if p.overviewTop != 0 {
+		t.Errorf("up left the offset at %d, want 0", p.overviewTop)
+	}
+	press(m, "G")
+	if p.overviewTop == 0 {
+		t.Error("G did not jump to the end of the dashboard")
+	}
+	press(m, "g")
+	if p.overviewTop != 0 {
+		t.Errorf("g left the offset at %d, want 0", p.overviewTop)
+	}
+}
+
+// A dashboard taller than the terminal must not push the status bar off screen:
+// the body is windowed, so the frame keeps its header, help line and footer.
+func TestOverviewHeightFitsTheBody(t *testing.T) {
+	now := time.Now().UTC()
+	m, p := overviewPanel(t, overviewFixture(now))
+	m.h = 24
+	lines := strings.Split(p.overviewView(m), "\n")
+	body := m.bodyHeight() - 3 // the tab strip and its blank line
+	if len(lines) > body {
+		t.Errorf("the dashboard renders %d lines for a %d-line body on a 24-row terminal", len(lines), body)
+	}
+}
+
+// handleData is where the sample delta is applied: two refreshes through the
+// real message path must produce an observed CPS.
+func TestHandleOverviewDataAppliesTheSampleDelta(t *testing.T) {
+	now := time.Now().UTC()
+	m, p := overviewPanel(t, overviewData{})
+
+	first := overviewFixture(now)
+	first.observedSet = false
+	p.handleData(m, dataMsg{
+		key:  "campaign-overview",
+		data: overviewResult{data: first, sample: overviewSample{at: now, originated: 500, finalized: 1040}},
+	})
+	if p.overview.observedSet {
+		t.Fatal("the first refresh produced an observed CPS")
+	}
+	if p.overviewPrev == nil || p.overviewPrev.originated != 500 {
+		t.Fatalf("the first refresh did not keep its sample: %+v", p.overviewPrev)
+	}
+
+	second := overviewFixture(now.Add(5 * time.Second))
+	p.handleData(m, dataMsg{
+		key: "campaign-overview",
+		data: overviewResult{
+			data:   second,
+			sample: overviewSample{at: now.Add(5 * time.Second), originated: 520, finalized: 1040},
+		},
+	})
+	if !p.overview.observedSet || p.overview.observed != 4 {
+		t.Fatalf("the second refresh produced observed CPS %v (set %v), want 4",
+			p.overview.observed, p.overview.observedSet)
+	}
+	if p.overviewPrev.originated != 520 {
+		t.Errorf("the sample was not rotated: %+v", p.overviewPrev)
+	}
+}
+
+// A message that is neither a key nor a dataMsg must not reach a table that does
+// not exist: closing the setup form leaves a cursor blink in flight, and it lands
+// on Overview or Config, the two tabs with no table at all.
+func TestCampaignPanelSurvivesNonKeyMessagesWithoutATable(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name string
+		tab  int
+	}{
+		{"overview", tabOverview},
+		{"config", tabConfig},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, p := overviewPanel(t, overviewFixture(now))
+			p.tab = tc.tab
+			if p.activeTable() != nil {
+				t.Fatalf("tab %s has a table: the test proves nothing", tc.name)
+			}
+			// Any non-key message does it; blinkMsg stands for the one a closed
+			// form leaves behind.
+			for _, msg := range []tea.Msg{blinkMsg{}, struct{ stray bool }{true}} {
+				m.Update(msg)
+			}
+			if _, still := m.top().(*campaignPanel); !still {
+				t.Fatalf("a non-key message left the campaign screen: %T", m.top())
+			}
+		})
+	}
+}
+
+// blinkMsg mimics the cursor tick bubbles emits; the panel only has to ignore it.
+type blinkMsg struct{}
+
+// press on the campaign screen must not be swallowed by the global keymap: the
+// dashboard's own scroll keys are tab actions.
+func TestOverviewKeysAreNotGlobal(t *testing.T) {
+	now := time.Now().UTC()
+	m, p := overviewPanel(t, overviewFixture(now))
+	m.h = 24 // the terminal where the dashboard scrolls at all
+	press(m, "down")
+	if _, still := m.top().(*campaignPanel); !still {
+		t.Fatalf("down left the campaign screen: %T", m.top())
+	}
+	if p.overviewTop == 0 {
+		t.Error("down was swallowed before reaching the dashboard")
+	}
+	_ = tea.KeyMsg{}
+}

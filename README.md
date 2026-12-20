@@ -110,6 +110,17 @@ decidiendo. Las pantallas son Campañas (inicio), Campaña (Overview · Lists ·
 Leads · Calls · Config), Run y la paleta de comandos (`:`). Los formularios se
 generan interrogando a `pflag`, de modo que un flag nuevo aparece solo.
 
+La pestaña **Overview** es el dashboard en vivo: barra de progreso
+(finalizados / total, pendientes, ETA), barra de canales (`live`/`max-channels` y
+cola esperando semáforo), pipeline (`Dialing`/`Ringing`/`In call (IVR)`), los
+outcomes con porcentajes (pressed 1, answered sin 1, no answer, busy, failed), el
+bloque de salud (ASR, conversión, **CPS observado frente al configurado**,
+webhooks) y los avisos que explican un número raro. Se refresca solo cada 2 s y
+se desplaza con las teclas de scroll cuando el terminal es corto. `status
+--watch` no se ejecuta dentro de la interfaz —sería un bucle infinito de
+redibujado—: el formulario lo rechaza y remite al Overview o a un terminal
+aparte.
+
 `run` se lanza como hijo supervisado en una sesión nueva con su salida volcada en
 el panel: `s` escribe la marca de `stop`, cerrar la pantalla no detiene la
 campaña y salir de la TUI con un hijo vivo pregunta si dejarlo marcando o

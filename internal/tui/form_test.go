@@ -76,9 +76,9 @@ func TestFormArgsEmitsBooleansOnlyWhenTrue(t *testing.T) {
 	}
 	_, form, byName := formFor(t, []string{"reset"}, specs, map[string]string{"campaign": "promo"})
 	byName["dry-run"].touched = true
-	byName["dry-run"].ti.SetValue("true")
+	byName["dry-run"].value = true
 	byName["force"].touched = true
-	byName["force"].ti.SetValue("false")
+	byName["force"].value = false
 
 	got := strings.Join(formArgs(form.path, form.fields), " ")
 	want := "reset --campaign promo --dry-run"
@@ -239,6 +239,121 @@ func TestFormWithoutFlagsSurvivesAnyKey(t *testing.T) {
 	}
 	if form.err != "" {
 		t.Errorf("a key on a flagless form produced the error %q", form.err)
+	}
+}
+
+// Wrapping backwards from the first field of `setup` lands on its last flag,
+// which is the boolean --dry-run. That used to call Focus() on a textinput that
+// was never built and panicked; the boolean must be reachable and toggleable.
+func TestFormWrapsBackOntoBooleanFieldWithoutPanicking(t *testing.T) {
+	specs := []FlagSpec{
+		{Name: "campaign", Type: "string", Usage: "campaign id or name"},
+		{Name: "trunk", Type: "string"},
+		{Name: "cps", Type: "float64", Default: "1"},
+		{Name: "dry-run", Type: "bool", Default: "false"},
+	}
+	m, form, byName := formFor(t, []string{"setup"}, specs, nil)
+	m.push(form)
+	if form.fields[0].spec.Name != "campaign" {
+		t.Fatalf("setup opens on %q, want the --campaign text field", form.fields[0].spec.Name)
+	}
+
+	// The exact sequence the operator used: shift+tab (or up) from the first
+	// field wraps to the boolean at the end.
+	for _, k := range []string{"shift+tab", "up"} {
+		press(m, k)
+		if got := form.fields[form.focus].spec.Name; got != "dry-run" {
+			t.Fatalf("%s from the first field focused %q, want the --dry-run switch", k, got)
+		}
+		if form.fields[form.focus].hasInput {
+			t.Fatalf("the boolean field %q claims a textinput", form.fields[form.focus].spec.Name)
+		}
+		// Forward again from the switch, back to the first text field, so the
+		// next key of the sequence starts where the operator was.
+		press(m, "tab")
+		if got := form.fields[form.focus].spec.Name; got != "campaign" {
+			t.Fatalf("tab from the boolean focused %q, want the first text field", got)
+		}
+		if !form.fields[form.focus].hasInput {
+			t.Error("the focused text field is not marked as owning an input")
+		}
+	}
+
+	// Land on the switch again to exercise the toggle keys.
+	press(m, "shift+tab")
+	if got := form.fields[form.focus].spec.Name; got != "dry-run" {
+		t.Fatalf("shift+tab from the first field focused %q, want the --dry-run switch", got)
+	}
+
+	// Space and enter both flip the switch, and the value is what formArgs reads.
+	press(m, " ")
+	if !byName["dry-run"].value {
+		t.Fatal("space did not turn --dry-run on")
+	}
+	press(m, "enter")
+	if byName["dry-run"].value {
+		t.Fatal("enter did not turn --dry-run back off")
+	}
+	press(m, "enter")
+	if !byName["dry-run"].value || !byName["dry-run"].touched {
+		t.Fatalf("enter left --dry-run at value=%v touched=%v, want true/true",
+			byName["dry-run"].value, byName["dry-run"].touched)
+	}
+	if got := strings.Join(formArgs(form.path, form.fields), " "); got != "setup --dry-run" {
+		t.Fatalf("formArgs = %q, want %q", got, "setup --dry-run")
+	}
+
+	// Moving forward from the boolean must return to the first text field and
+	// give its cursor back, with no panic on the way.
+	press(m, "tab")
+	if got := form.fields[form.focus].spec.Name; got != "campaign" {
+		t.Fatalf("tab from the boolean focused %q, want the first text field", got)
+	}
+	if !form.fields[form.focus].hasInput {
+		t.Error("the focused text field is not marked as owning an input")
+	}
+}
+
+// A form whose every flag is a boolean used to panic on open: the initial focus
+// called Focus() on the first field's empty textinput.
+func TestFormOfOnlyBooleansOpens(t *testing.T) {
+	specs := []FlagSpec{
+		{Name: "force", Type: "bool", Default: "false"},
+		{Name: "dry-run", Type: "bool", Default: "false"},
+	}
+	m, form, byName := formFor(t, []string{"lists", "delete"}, specs, nil)
+	m.push(form)
+	if form.focus != 0 {
+		t.Fatalf("form opened at field %d, want the first switch", form.focus)
+	}
+	press(m, "tab")
+	press(m, " ")
+	if !byName["force"].value && !byName["dry-run"].value {
+		t.Fatal("space on the second switch toggled nothing")
+	}
+	// No text field exists, so the form must render without touching any.
+	if view := form.view(m); !strings.Contains(view, "[x]") {
+		t.Errorf("form view does not mark the toggled switch:\n%s", view)
+	}
+}
+
+// A boolean set in the preset arrives on, and one left untouched keeps the
+// pflag default, so a prefilled `setup` form sends what it shows.
+func TestFormBooleanPresetIsParsed(t *testing.T) {
+	specs := []FlagSpec{
+		{Name: "campaign", Type: "string"},
+		{Name: "dry-run", Type: "bool", Default: "false"},
+		{Name: "force", Type: "bool", Default: "true"},
+	}
+	_, form, byName := formFor(t, []string{"reset"}, specs, map[string]string{"dry-run": "true"})
+	if !byName["dry-run"].value || !byName["dry-run"].touched {
+		t.Errorf("preset true left the switch at value=%v touched=%v", byName["dry-run"].value, byName["dry-run"].touched)
+	}
+	if !byName["force"].value {
+		t.Error("a bool flag defaulting to true opened switched off")
+	}
+	if !strings.Contains(strings.Join(formArgs(form.path, form.fields), " "), "--dry-run") {
+		t.Errorf("formArgs = %v, want it to carry --dry-run", formArgs(form.path, form.fields))
 	}
 }
 

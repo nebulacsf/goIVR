@@ -59,6 +59,79 @@ func TestBridgeRefusesRunAndTui(t *testing.T) {
 	}
 }
 
+// `status --watch` is an endless redraw loop with its own signal handler: driven
+// in-process it would never return, so the bridge refuses it and points at the
+// one-shot form instead of hanging the interface.
+func TestBridgeRefusesStatusWatch(t *testing.T) {
+	b, _ := newTestBridge(t)
+	for _, args := range [][]string{
+		{"status", "--campaign", "promo", "--watch"},
+		{"status", "--campaign", "promo", "--watch=true"},
+		{"status", "--watch", "--campaign", "promo"},
+		{"status", "--campaign", "promo", "-w"},
+	} {
+		res := b.Run(args)
+		if res.Err == nil {
+			t.Fatalf("%v through the bridge returned no error", args)
+		}
+		msg := res.Err.Error()
+		if !strings.Contains(msg, "--watch") {
+			t.Errorf("error for %v = %q, want it to name --watch", args, msg)
+		}
+		// The message has to say what to do instead, not just refuse.
+		if !strings.Contains(msg, "Overview") {
+			t.Errorf("error for %v = %q, want it to point at the Overview tab", args, msg)
+		}
+	}
+	// An explicit --watch=false is a plain one-shot read and must keep working:
+	// it gets as far as resolving the campaign (which does not exist in this
+	// throwaway database), so the refusal must not be what stopped it.
+	if res := b.Run([]string{"init"}); res.Err != nil {
+		t.Fatalf("setup: init through the bridge: %v", res.Err)
+	}
+	oneShot := b.Run([]string{"status", "--campaign", "promo", "--watch=false"})
+	if oneShot.Err == nil {
+		t.Fatal("status --campaign promo succeeded on a database with no such campaign")
+	}
+	if strings.Contains(oneShot.Err.Error(), "not run inside the TUI") {
+		t.Fatalf("status --watch=false was refused as a watch loop: %v", oneShot.Err)
+	}
+	if !strings.Contains(oneShot.Err.Error(), "promo") {
+		t.Errorf("status --watch=false failed with %q, want it to report the missing campaign", oneShot.Err)
+	}
+}
+
+// wantsWatch is the gate behind the refusal: it must match every spelling of the
+// flag pflag accepts and nothing else, or the TUI would refuse a read that is
+// safe to run.
+func TestWantsWatchMatchesEverySpelling(t *testing.T) {
+	yes := [][]string{
+		{"status", "--watch"},
+		{"status", "--watch=true"},
+		{"status", "--watch=1"},
+		{"status", "-w"},
+		{"status", "--campaign", "promo", "--watch"},
+	}
+	for _, args := range yes {
+		if !wantsWatch(args) {
+			t.Errorf("wantsWatch(%v) = false, want true", args)
+		}
+	}
+	no := [][]string{
+		{"status"},
+		{"status", "--campaign", "promo"},
+		{"status", "--watch=false"},
+		{"status", "--watch=0"},
+		{"status", "--interval", "5s"},
+		{"status", "--", "--watch"},
+	}
+	for _, args := range no {
+		if wantsWatch(args) {
+			t.Errorf("wantsWatch(%v) = true, want false", args)
+		}
+	}
+}
+
 // Every operator command must be visible to the palette, with the flags pflag
 // itself reports, so a new flag appears in the TUI with no change here.
 func TestBridgeIntrospectsEveryCommandAndFlag(t *testing.T) {

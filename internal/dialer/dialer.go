@@ -62,6 +62,19 @@ type Config struct {
 	// disables the durable counter update: the heartbeat is still written, so
 	// a bare dialer (tests) keeps working without a test run row.
 	RunID int64
+	// AutoReset is the auto-reset policy: when the run has no PENDING lead left
+	// and no call in flight, the leads of the ACTIVE lists that are not
+	// PENDING/INTERESTED_1/ANSWERED_NO_DTMF go back to PENDING and the same run
+	// keeps dialing instead of exiting.
+	AutoReset bool
+	// AutoResetLimit caps how many recycle passes one execution may do. Zero
+	// means no limit: with AutoReset true the run then only ends with
+	// `goivr stop`, a signal or an aborting error.
+	AutoResetLimit int
+	// MaxAttempts is the campaign retry budget. When AutoReset is on, the
+	// recycle leaves alone the leads that already spent it, so the auto-reset
+	// cannot undo the retry policy the operator configured.
+	MaxAttempts int
 }
 
 func (c *Config) applyDefaults() {
@@ -127,6 +140,12 @@ type Dialer struct {
 	originated atomic.Int64
 	interested atomic.Int64
 	completed  atomic.Int64
+	// autoResets counts the recycle passes this execution performed; it is what
+	// AutoResetLimit is compared against and what `runs` persists.
+	autoResets atomic.Int64
+	// autoResetLimitHit records that the run stopped because it ran out of
+	// recycle passes, so the caller can say so in `runs`.
+	autoResetLimitHit atomic.Bool
 
 	// pid and startedAt identify this run in the run_state heartbeat.
 	pid       int
@@ -339,8 +358,15 @@ func (d *Dialer) originateLoop(ctx context.Context) error {
 				}
 				continue
 			}
-			d.log.Debug("dialer: campaign finished, no pending leads")
-			return nil
+			// The queue is exhausted and nothing is on the wire: the auto-reset
+			// policy hands the leads of the ACTIVE lists back to PENDING so this
+			// same run dials them again, bounded by AutoResetLimit.
+			if done, err := d.maybeAutoReset(ctx); err != nil {
+				return err
+			} else if done {
+				return nil
+			}
+			continue
 		}
 
 		for i, lead := range leads {
@@ -382,6 +408,52 @@ func (d *Dialer) originateLoop(ctx context.Context) error {
 		}
 	}
 }
+
+// maybeAutoReset applies the auto-reset policy when the queue is exhausted.
+// It reports done=true when the run must stop: AutoReset is off, or the
+// execution already used its AutoResetLimit passes. With AutoResetLimit == 0
+// there is no limit, so it returns done=false forever and the run only ends
+// with `goivr stop`, a signal or an aborting error.
+func (d *Dialer) maybeAutoReset(ctx context.Context) (done bool, err error) {
+	cfg := d.current()
+	if !cfg.AutoReset {
+		d.log.Debug("dialer: campaign finished, no pending leads")
+		return true, nil
+	}
+	if used := d.autoResets.Load(); cfg.AutoResetLimit > 0 && used >= int64(cfg.AutoResetLimit) {
+		d.autoResetLimitHit.Store(true)
+		d.log.Info("dialer: auto-reset limit reached, campaign finished",
+			"auto_resets", used, "auto_reset_limit", cfg.AutoResetLimit)
+		return true, nil
+	}
+	// The queue is exhausted and nothing is on the wire, so the auto-reset
+	// policy can safely hand leads back to PENDING.
+	n, err := d.st.AutoResetCampaign(ctx, cfg.CampaignID, cfg.MaxAttempts)
+	if err != nil {
+		if ctx.Err() != nil {
+			return true, nil
+		}
+		return false, fmt.Errorf("dialer: auto reset leads: %w", err)
+	}
+	if n == 0 {
+		// Nothing to recycle: the ACTIVE lists have nothing but PENDING,
+		// INTERESTED_1 and ANSWERED_NO_DTMF leads left. Repeating the query
+		// would only burn SQLite reads, so the run ends here.
+		d.log.Debug("dialer: campaign finished, auto-reset found no lead to recycle")
+		return true, nil
+	}
+	used := d.autoResets.Add(1)
+	d.log.Info("dialer: auto-reset applied, leads back in the queue",
+		"count", n, "auto_resets", used, "auto_reset_limit", cfg.AutoResetLimit)
+	return false, nil
+}
+
+// AutoResets reports how many auto-reset passes this execution performed.
+func (d *Dialer) AutoResets() int64 { return d.autoResets.Load() }
+
+// AutoResetLimitReached reports whether the run stopped because it used all
+// the auto-reset passes the campaign allows.
+func (d *Dialer) AutoResetLimitReached() bool { return d.autoResetLimitHit.Load() }
 
 // revertLeads returns claimed-but-never-dialed leads to PENDING.
 func (d *Dialer) revertLeads(leads []store.Lead) {

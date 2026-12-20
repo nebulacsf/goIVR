@@ -100,6 +100,7 @@ el siguiente latido (≤ 5 s), para los campos recargables:
 | `--trunk`, `--context`, `--exten`, `--number-prefix`, `--originator` | `--ami-host`, `--ami-port`, `--ami-user`, `--ami-secret` |
 | `--cps`, `--max-channels`, `--batch-size` | `--webhook-workers` |
 | `--call-timeout`, `--drain-timeout`, `--webhook` | |
+| `--auto-reset`, `--auto-reset-limit` | |
 
 Los de la derecha se deciden al construir el proceso (el cliente AMI y el pool de
 webhooks), así que `setup` los guarda pero no los aplica: los lista por stderr

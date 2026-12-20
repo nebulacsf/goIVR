@@ -112,6 +112,11 @@ it must not burn the rest of the lead list.`,
 				DrainTimeout: camp.DrainTimeout,
 				CallTimeout:  camp.CallTimeout,
 				Originator:   camp.Originator,
+				// The auto-reset policy travels in the snapshot so a `setup`
+				// that changes it while the run dials is applied in hot.
+				AutoReset:      camp.AutoReset,
+				AutoResetLimit: camp.AutoResetLimit,
+				MaxAttempts:    camp.MaxAttempts,
 				// status --watch polls every 5 s, so the heartbeat has to be at
 				// least as fresh as the view.
 				HeartbeatInterval: 5 * time.Second,
@@ -224,6 +229,7 @@ it must not burn the rest of the lead list.`,
 				if liveDialer != nil {
 					o, i, c := liveDialer.Stats()
 					outcome.Originated, outcome.Interested, outcome.Completed = int(o), int(i), int(c)
+					outcome.AutoResets = int(liveDialer.AutoResets())
 				}
 				finCtx, cancelFin := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancelFin()
@@ -359,7 +365,14 @@ it must not burn the rest of the lead list.`,
 			}
 			cancelClear()
 
-			status, reason := runOutcome(runErr, ctx.Err(), stopBy, "")
+			// When the run stopped because it used every auto-reset pass the
+			// campaign allows, the history must say so instead of the generic
+			// "no pending leads left": the two end for opposite reasons.
+			note := ""
+			if liveDialer != nil && liveDialer.AutoResetLimitReached() {
+				note = fmt.Sprintf("auto-reset limit reached (%d)", liveDialer.AutoResets())
+			}
+			status, reason := runOutcome(runErr, ctx.Err(), stopBy, note)
 			finish(status, reason, stopBy)
 			if runErr != nil {
 				return runErr

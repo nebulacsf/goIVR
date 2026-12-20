@@ -14,7 +14,7 @@ goivr [--db ruta] <comando> [flags]
 | --- | --- | --- |
 | `init` | Crea el fichero SQLite y aplica el esquema (idempotente) | `goivr init` |
 | `import` | Carga números desde uno o varios CSV en una **lista** de la campaña; avisa si ya están en otra lista `ACTIVE` | `goivr import --campaign promo --list 2026-06-01 --create-list --file leads.csv` |
-| `setup` | Guarda **toda** la configuración de la campaña sin marcar; si hay un `run` vivo avisa de qué campos se aplican en caliente y cuáles exigen reiniciar. `--max-attempts` / `--retry-outcomes` definen la política de reintentos | `goivr setup --campaign promo --trunk PJSIP/troncal_salida --cps 5` |
+| `setup` | Guarda **toda** la configuración de la campaña sin marcar; si hay un `run` vivo avisa de qué campos se aplican en caliente y cuáles exigen reiniciar. `--max-attempts` / `--retry-outcomes` definen la política de reintentos y `--auto-reset` / `--auto-reset-limit` el auto-reset de las listas `ACTIVE` al agotarse la cola | `goivr setup --campaign promo --trunk PJSIP/troncal_salida --cps 5` |
 | `run` | Marca los leads `PENDING` de las listas `ACTIVE` con la configuración guardada y entrega los webhooks. Se niega si otro `run` está marcando esa campaña (`--allow-duplicate-run` lo fuerza) o si no hay ninguna lista `ACTIVE` | `goivr run --campaign promo --yes` |
 | `stop` | Detiene desde fuera un `run` en marcha: escribe la marca de parada y espera el drenado | `goivr stop --campaign promo` |
 | `status` | Progreso de **una** campaña (contadores por estado), canales vivos y desglose por lista; `--watch` lo refresca | `goivr status --campaign promo --watch` |

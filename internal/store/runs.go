@@ -60,6 +60,9 @@ type Run struct {
 	Originated  int
 	Interested  int
 	Completed   int
+	// AutoResets is how many recycle passes the auto-reset policy performed
+	// during this execution.
+	AutoResets  int
 	CPS         float64
 	MaxChannels int
 }
@@ -181,6 +184,7 @@ type RunOutcome struct {
 	Originated int
 	Interested int
 	Completed  int
+	AutoResets int
 	FinishedAt time.Time
 }
 
@@ -203,10 +207,10 @@ func (s *Store) FinishRun(ctx context.Context, id int64, out RunOutcome) error {
 	stamp := out.FinishedAt.UTC().Format(timeLayout)
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE runs SET finished_at = ?, heartbeat_at = ?, status = ?, stop_reason = ?, stop_by = ?,
-		        originated = ?, interested = ?, completed = ?
+		        originated = ?, interested = ?, completed = ?, auto_resets = ?
 		 WHERE id = ? AND finished_at IS NULL`,
 		stamp, stamp, string(out.Status), truncate(out.StopReason, 500), truncate(out.StopBy, 200),
-		out.Originated, out.Interested, out.Completed, id)
+		out.Originated, out.Interested, out.Completed, out.AutoResets, id)
 	if err != nil {
 		return fmt.Errorf("store: finish run %d: %w", id, err)
 	}
@@ -214,7 +218,8 @@ func (s *Store) FinishRun(ctx context.Context, id int64, out RunOutcome) error {
 }
 
 const runColumns = `id, campaign_id, campaign_name, pid, started_at, heartbeat_at, finished_at,
-	status, stop_reason, stop_by, originated, interested, completed, cps, max_channels`
+	status, stop_reason, stop_by, originated, interested, completed, auto_resets,
+	cps, max_channels`
 
 // RunByID loads one execution row.
 func (s *Store) RunByID(ctx context.Context, id int64) (*Run, error) {
@@ -322,7 +327,7 @@ func scanRun(src rowScanner) (*Run, error) {
 	)
 	if err := src.Scan(&r.ID, &r.CampaignID, &r.CampaignName, &r.PID, &started, &heartbeat,
 		&finishedAt, &status, &r.StopReason, &r.StopBy,
-		&r.Originated, &r.Interested, &r.Completed, &r.CPS, &r.MaxChannels); err != nil {
+		&r.Originated, &r.Interested, &r.Completed, &r.AutoResets, &r.CPS, &r.MaxChannels); err != nil {
 		return nil, err
 	}
 	r.StartedAt, _ = time.Parse(timeLayout, started)

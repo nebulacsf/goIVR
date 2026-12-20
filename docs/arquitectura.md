@@ -198,7 +198,7 @@ campaigns(id, name UNIQUE, trunk, context, exten, webhook_url,
           cps, max_channels, number_prefix, originator, batch_size,
           drain_timeout_s, call_timeout_s, webhook_workers,
           ami_host, ami_port, ami_user, ami_secret,
-          status, max_attempts, retry_outcomes,
+          status, max_attempts, retry_outcomes, auto_reset, auto_reset_limit,
           configured_at, created_at)
 lists(id, campaign_id → campaigns, name, status, source,
       created_at, updated_at, UNIQUE(campaign_id, name))
@@ -214,7 +214,7 @@ run_state(campaign_id, pid, run_id, started_at, heartbeat_at, originated,
           PRIMARY KEY (campaign_id, pid))
 runs(id, campaign_id, campaign_name, pid, started_at, heartbeat_at, finished_at,
      status, stop_reason, stop_by, originated, interested, completed,
-     cps, max_channels)
+     auto_resets, cps, max_channels)
 
 CREATE INDEX idx_leads_campaign_state      ON leads (campaign_id, state);
 CREATE INDEX idx_leads_list_state          ON leads (list_id, state);
@@ -262,6 +262,23 @@ viven en el bucle del dialer: cada arranque de `run` llama a `RevertRetryable`,
 que devuelve a `PENDING` los leads en los estados configurados con
 `attempts < max_attempts`, junto a `RevertTransientStates`. El backoff es
 natural (una pasada por ejecución) y `attempts` sigue siendo la verdad.
+
+Las columnas v8 son el **auto-reset**: `campaigns.auto_reset` (0/1, `DEFAULT 1`)
+y `campaigns.auto_reset_limit` (`DEFAULT 0` = sin límite), más
+`runs.auto_resets` con las pasadas que hizo una ejecución. A diferencia de los
+reintentos, el auto-reset sí vive en el bucle del dialer: cuando
+`ClaimPendingLeads` no devuelve nada y `correlator.InFlight()` es 0,
+`originateLoop` llama a `Store.AutoResetCampaign` y sigue marcando en el mismo
+proceso. Ese método devuelve a `PENDING` los leads de las listas `ACTIVE` que no
+sean `PENDING`, `INTERESTED_1` ni `ANSWERED_NO_DTMF`, deja intactos los de
+listas `PAUSED`/`ARCHIVED`, omite el reciclado entero si detecta algún estado
+transitorio y, con `max_attempts > 0`, también excluye los leads con
+`attempts >= max_attempts`. Sin `updated_at` de por medio: los leads que el run
+acaba de marcar son justamente los que tiene que reciclar. Con
+`auto_reset_limit` 0 (infinito) el bucle sólo sale por `goivr stop`, señal o
+error abortable; con un tope, al agotarlo el run termina como `COMPLETED` con
+`stop_reason = "auto-reset limit reached (N)"`. Ambos campos son recargables en
+caliente (viajan en el snapshot del dialer y en `ApplyConfig`).
 
 El DDL completo y comentado, fuente de verdad del esquema, es
 [`../internal/store/schema.sql`](../internal/store/schema.sql). Se embebe en el

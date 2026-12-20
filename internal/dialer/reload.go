@@ -52,6 +52,8 @@ func (d *Dialer) ApplyConfig(camp *store.Campaign) []Change {
 	next.BatchSize = camp.BatchSize
 	next.DrainTimeout = camp.DrainTimeout
 	next.CallTimeout = camp.CallTimeout
+	next.AutoReset = camp.AutoReset
+	next.AutoResetLimit = camp.AutoResetLimit
 	// Same normalisation the constructor applies, so a reload can never install
 	// a value the initial load would have rejected or clamped.
 	next.applyDefaults()
@@ -72,6 +74,8 @@ func (d *Dialer) ApplyConfig(camp *store.Campaign) []Change {
 	add("batch_size", strconv.Itoa(cur.BatchSize), strconv.Itoa(next.BatchSize))
 	add("drain_timeout", cur.DrainTimeout.String(), next.DrainTimeout.String())
 	add("call_timeout", cur.CallTimeout.String(), next.CallTimeout.String())
+	add("auto_reset", strconv.FormatBool(cur.AutoReset), strconv.FormatBool(next.AutoReset))
+	add("auto_reset_limit", strconv.Itoa(cur.AutoResetLimit), strconv.Itoa(next.AutoResetLimit))
 
 	urlFrom := ""
 	if p := d.webhookURL.Load(); p != nil {

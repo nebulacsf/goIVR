@@ -38,6 +38,11 @@ func setupDefaults() store.Campaign {
 		// failures a second pass can win: BUSY and NO_ANSWER.
 		MaxAttempts:   0,
 		RetryOutcomes: []store.LeadState{store.StateBusy, store.StateNoAnswer},
+		// The auto-reset policy is on by default and unlimited: when a run
+		// exhausts its PENDING leads it recycles the ACTIVE lists and keeps
+		// dialing until it is stopped.
+		AutoReset:      true,
+		AutoResetLimit: 0,
 		AMI: store.AMIConfig{
 			Host: "127.0.0.1",
 			Port: 5038,
@@ -70,6 +75,9 @@ func newSetupCmd(a *app) *cobra.Command {
 
 		maxAttempts   int
 		retryOutcomes string
+
+		autoReset      bool
+		autoResetLimit int
 
 		dryRun bool
 	)
@@ -180,6 +188,12 @@ $GOIVR_AMI_SECRET, and --ami-secret defaults to that variable too.`,
 				}
 				cfg.RetryOutcomes = states
 			}
+			if changed("auto-reset") {
+				cfg.AutoReset = autoReset
+			}
+			if changed("auto-reset-limit") {
+				cfg.AutoResetLimit = autoResetLimit
+			}
 
 			// Normalisation and validation happen before anything is written.
 			cfg.Trunk = strings.TrimSpace(cfg.Trunk)
@@ -229,6 +243,9 @@ $GOIVR_AMI_SECRET, and --ami-secret defaults to that variable too.`,
 			}
 			if cfg.MaxAttempts < 0 {
 				return fmt.Errorf("--max-attempts must be >= 0 (0 disables retrying)")
+			}
+			if cfg.AutoResetLimit < 0 {
+				return fmt.Errorf("--auto-reset-limit must be >= 0 (0 means no limit)")
 			}
 			// INTERESTED_1 and ANSWERED_NO_DTMF are terminal verdicts about the
 			// callee, not failed attempts: retrying them would call somebody
@@ -291,7 +308,7 @@ $GOIVR_AMI_SECRET, and --ami-secret defaults to that variable too.`,
 					"note: campaign %s is being dialed right now by pid %d; the change is stored now, and pid %d applies it within %s\n",
 					saved.Name, live.PID, live.PID, setupReloadInterval)
 				fmt.Fprintf(errOut,
-					"      reloadable in hot: --trunk --context --exten --number-prefix --originator --cps --max-channels --batch-size --call-timeout --drain-timeout --webhook\n")
+					"      reloadable in hot: --trunk --context --exten --number-prefix --originator --cps --max-channels --batch-size --call-timeout --drain-timeout --webhook --auto-reset --auto-reset-limit\n")
 				fmt.Fprintf(errOut,
 					"      requires a new `goivr run` (restart): %s\n", strings.Join(dialer.RestartOnlyFlags, " "))
 			}
@@ -329,6 +346,10 @@ $GOIVR_AMI_SECRET, and --ami-secret defaults to that variable too.`,
 		"total attempts a lead may have; 0 disables retrying (the states to retry are set by --retry-outcomes)")
 	cmd.Flags().StringVar(&retryOutcomes, "retry-outcomes", "BUSY,NO_ANSWER",
 		"comma separated states a run start sends back to PENDING while attempts < --max-attempts")
+	cmd.Flags().BoolVar(&autoReset, "auto-reset", true,
+		"when a run exhausts its PENDING leads, recycle the ACTIVE lists back to PENDING and keep dialing")
+	cmd.Flags().IntVar(&autoResetLimit, "auto-reset-limit", 0,
+		"how many auto-reset passes one run may do (0 means no limit)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the configuration that would be stored and exit")
 
 	return cmd
@@ -384,6 +405,18 @@ func printCampaignConfig(out io.Writer, c *store.Campaign, header string) {
 	fmt.Fprintf(out, "  ami:             %s@%s:%d secret=%s\n", c.AMI.User, c.AMI.Host, c.AMI.Port, maskSecret(c.AMI.Secret))
 	fmt.Fprintf(out, "  max-attempts:    %s\n", attempts)
 	fmt.Fprintf(out, "  retry-outcomes:  %s\n", retry)
+	// The policy is printed in words, not as a 0/1 column, so a review of
+	// `setup --dry-run` or `run` says what the run will do.
+	autoReset := "on"
+	if !c.AutoReset {
+		autoReset = "off"
+	}
+	resetLimit := strconv.Itoa(c.AutoResetLimit)
+	if c.AutoResetLimit <= 0 {
+		resetLimit = "0 (no limit)"
+	}
+	fmt.Fprintf(out, "  auto-reset:      %s\n", autoReset)
+	fmt.Fprintf(out, "  auto-reset-limit: %s\n", resetLimit)
 	if c.ConfiguredAt != nil {
 		fmt.Fprintf(out, "  configured-at:   %s\n", formatTime(*c.ConfiguredAt))
 	}

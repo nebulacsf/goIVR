@@ -194,6 +194,8 @@ goivr setup \
 | `--ami-secret` | `$GOIVR_AMI_SECRET` | Secreto AMI; se guarda en la base y **nunca se imprime** (`set`/`unset`) |
 | `--max-attempts` | `0` | Intentos totales que puede tener un lead; `0` desactiva los reintentos |
 | `--retry-outcomes` | `BUSY,NO_ANSWER` | Estados que el arranque de un `run` devuelve a `PENDING` mientras `attempts < max-attempts` |
+| `--auto-reset` | `true` | Agotada la cola, recicla a `PENDING` las listas `ACTIVE` y el mismo `run` sigue marcando |
+| `--auto-reset-limit` | `0` | Cuántas pasadas de auto-reset puede hacer una ejecución; `0` significa **sin límite** |
 | `--dry-run` | `false` | Imprime la configuración que se guardaría y no escribe nada |
 
 ### Política de reintentos
@@ -216,6 +218,47 @@ goivr setup --campaign promo --max-attempts 0     # desactivar los reintentos
 `INTERESTED_1` y `ANSWERED_NO_DTMF` se rechazan como `--retry-outcomes`: son
 veredictos sobre el destinatario, no intentos fallidos. Los estados transitorios
 (`DIALING`, `RINGING`, `IN_CALL`) también: los escribe solo el correlador.
+
+### Auto-reset
+
+`--auto-reset` (por defecto **on**) resuelve el otro extremo del ciclo: cuando el
+`run` se queda sin `PENDING` que reclamar y no tiene ninguna llamada en vuelo, en
+vez de terminar devuelve a `PENDING` los leads de las listas `ACTIVE` y sigue
+marcando en el mismo proceso. No hay que reiniciar nada.
+
+```bash
+goivr setup --campaign promo --auto-reset=false        # terminar al agotar la cola
+goivr setup --campaign promo --auto-reset-limit 3      # como mucho 3 reciclados por run
+goivr setup --campaign promo --auto-reset-limit 0      # sin límite (default)
+```
+
+Qué se recicla y qué no:
+
+- Vuelven a `PENDING` los estados terminados de listas `ACTIVE` (`NO_ANSWER`,
+  `BUSY`, `FAILED`…).
+- **No** se tocan `INTERESTED_1` (quien ya pulsó `1` no se vuelve a llamar ni
+  genera un segundo webhook) ni `ANSWERED_NO_DTMF`, ni los leads de listas
+  `PAUSED`/`ARCHIVED`, ni los que ya estaban `PENDING`.
+- Con `--max-attempts N` tampoco se reciclan los leads con `attempts >= N`: el
+  auto-reset no anula el presupuesto de intentos configurado.
+- Si hay algún lead en `DIALING`/`RINGING`/`IN_CALL`, el reciclado se omite en esa
+  vuelta en vez de arriesgar una llamada duplicada.
+- `attempts`, `last_uniqueid` e `interested_at` quedan como están: son historia.
+
+`--auto-reset-limit` cuenta las pasadas **por ejecución** (no de por vida de la
+campaña). Con `0` (el default) no hay tope: un `run` con auto-reset on y límite 0
+**sólo termina** con `goivr stop`, `SIGTERM`/Ctrl-C o un error que aborte
+(`Originate` rechazado por Asterisk). El número de pasadas queda en
+`runs.auto_resets` y `goivr runs show` lo imprime; si la parada fue por el tope,
+`stop_reason` lo dice (`auto-reset limit reached (N)`).
+
+```bash
+goivr stop --campaign promo      # la forma normal de terminar un run sin límite
+goivr runs show --id 12          # cuántos auto-resets hizo esa ejecución
+```
+
+Un `setup` que cambie `--auto-reset` o `--auto-reset-limit` mientras el `run`
+marca se aplica en caliente, en el siguiente latido, sin reiniciar.
 
 ### Precedencia de parámetros
 

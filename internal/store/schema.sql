@@ -31,6 +31,13 @@
 -- record, refused by run and import). `max_attempts` and `retry_outcomes` are
 -- the retry policy applied when a run starts: with max_attempts > 0 the leads in
 -- retry_outcomes whose attempts counter is still below it go back to PENDING.
+--
+-- `auto_reset` and `auto_reset_limit` are the auto-reset policy: when a run has
+-- no PENDING lead left and no call in flight, the leads of the ACTIVE lists that
+-- are not PENDING/INTERESTED_1/ANSWERED_NO_DTMF go back to PENDING and the same
+-- run keeps dialing. auto_reset_limit counts those recycle passes per execution:
+-- 0 means no limit, so the run only ends with `goivr stop`, a signal or an
+-- aborting error.
 CREATE TABLE IF NOT EXISTS campaigns (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     name            TEXT    NOT NULL UNIQUE,
@@ -54,6 +61,8 @@ CREATE TABLE IF NOT EXISTS campaigns (
     status          TEXT    NOT NULL DEFAULT 'ACTIVE',
     max_attempts    INTEGER NOT NULL DEFAULT 0,
     retry_outcomes  TEXT    NOT NULL DEFAULT 'BUSY,NO_ANSWER',
+    auto_reset      INTEGER NOT NULL DEFAULT 1,
+    auto_reset_limit INTEGER NOT NULL DEFAULT 0,
     created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -186,7 +195,8 @@ CREATE TABLE IF NOT EXISTS runs (
     interested    INTEGER NOT NULL DEFAULT 0,
     completed     INTEGER NOT NULL DEFAULT 0,
     cps           REAL    NOT NULL DEFAULT 0,
-    max_channels  INTEGER NOT NULL DEFAULT 0
+    max_channels  INTEGER NOT NULL DEFAULT 0,
+    auto_resets   INTEGER NOT NULL DEFAULT 0
 );
 
 -- External stop channel: `goivr stop` writes one row per campaign and the `run`

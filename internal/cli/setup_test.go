@@ -169,6 +169,70 @@ func TestSetupStoresConfigurationAndRunReadsIt(t *testing.T) {
 	}
 }
 
+// The auto-reset policy is stored by `setup` and shown in its report: on and
+// unlimited by default, and only changed when the flag is actually passed.
+func TestSetupStoresAutoResetPolicy(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := newSetupCmd(a)
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("setup %v: %v", args, err)
+		}
+		return out.String()
+	}
+
+	out := run("--campaign", "promo", "--trunk", "PJSIP/troncal_salida")
+	camp, err := a.st.CampaignByName(ctx, "promo")
+	if err != nil {
+		t.Fatalf("CampaignByName: %v", err)
+	}
+	if !camp.AutoReset || camp.AutoResetLimit != 0 {
+		t.Errorf("defaults = auto_reset %v limit %d, want on/0", camp.AutoReset, camp.AutoResetLimit)
+	}
+	if !strings.Contains(out, "auto-reset:      on") || !strings.Contains(out, "auto-reset-limit: 0 (no limit)") {
+		t.Errorf("report does not show the defaults:\n%s", out)
+	}
+
+	// A flag that is not passed keeps the stored value, so --auto-reset off
+	// then a --cps change stays off.
+	run("--campaign", "promo", "--auto-reset=false", "--auto-reset-limit", "2")
+	camp, err = a.st.CampaignByName(ctx, "promo")
+	if err != nil {
+		t.Fatalf("CampaignByName after update: %v", err)
+	}
+	if camp.AutoReset || camp.AutoResetLimit != 2 {
+		t.Errorf("stored policy = auto_reset %v limit %d, want off/2", camp.AutoReset, camp.AutoResetLimit)
+	}
+	out = run("--campaign", "promo", "--cps", "4")
+	camp, err = a.st.CampaignByName(ctx, "promo")
+	if err != nil {
+		t.Fatalf("CampaignByName after cps change: %v", err)
+	}
+	if camp.AutoReset || camp.AutoResetLimit != 2 {
+		t.Errorf("policy after an unrelated setup = auto_reset %v limit %d, want off/2", camp.AutoReset, camp.AutoResetLimit)
+	}
+	if !strings.Contains(out, "auto-reset:      off") {
+		t.Errorf("report does not show auto-reset off:\n%s", out)
+	}
+
+	if err := newSetupCmd(a).Flags().Parse([]string{}); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newSetupCmd(a)
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"--campaign", "promo", "--auto-reset-limit", "-1"})
+	if err := cmd.Execute(); err == nil {
+		t.Fatal("setup accepted a negative --auto-reset-limit")
+	}
+}
+
 func TestSetupRequiresTrunkOnNewCampaign(t *testing.T) {
 	a := newTestApp(t)
 	cmd := newSetupCmd(a)

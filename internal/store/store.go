@@ -35,7 +35,10 @@ var schemaSQL string
 //	    only its heartbeat, plus a run_id linking the two), campaigns gain
 //	    status / max_attempts / retry_outcomes. Purely additive: no table is
 //	    rebuilt and every default reproduces the previous behaviour.
-const schemaVersion = 7
+//	v8: auto-reset policy. `campaigns` gains auto_reset (0/1, default 1) and
+//	    auto_reset_limit (default 0 = no limit) and `runs` gains auto_resets,
+//	    the number of recycle passes one execution performed. Additive too.
+const schemaVersion = 8
 
 // ErrNotFound is returned when a campaign or lead lookup fails.
 var ErrNotFound = errors.New("store: not found")
@@ -79,7 +82,14 @@ type Campaign struct {
 	// retry", which is the behaviour every pre-v7 campaign keeps.
 	MaxAttempts   int
 	RetryOutcomes []LeadState
-	ConfiguredAt  *time.Time
+	// AutoReset and AutoResetLimit are the auto-reset policy: when a run has
+	// nothing left to claim and no call in flight, the leads of the ACTIVE lists
+	// that are not PENDING, INTERESTED_1 or ANSWERED_NO_DTMF go back to PENDING
+	// and the same run keeps dialing. AutoResetLimit caps how many of those
+	// passes one execution may do; 0 means no limit.
+	AutoReset      bool
+	AutoResetLimit int
+	ConfiguredAt   *time.Time
 	CreatedAt     time.Time
 }
 
@@ -282,6 +292,11 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateRunHistory(ctx); err != nil {
 		return err
 	}
+	// v8 is additive as well: the auto-reset policy columns of `campaigns` and
+	// the auto_resets counter of `runs`.
+	if err := s.migrateAutoReset(ctx); err != nil {
+		return err
+	}
 	for _, stmt := range indexes {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("store: apply schema index: %w\nstatement: %s", err, stmt)
@@ -435,7 +450,7 @@ const campaignColumns = `id, name, trunk, context, exten, webhook_url,
 	cps, max_channels, number_prefix, originator, batch_size,
 	drain_timeout_s, call_timeout_s, webhook_workers,
 	ami_host, ami_port, ami_user, ami_secret, configured_at,
-	status, max_attempts, retry_outcomes, created_at`
+	status, max_attempts, retry_outcomes, auto_reset, auto_reset_limit, created_at`
 
 // CampaignByID loads a campaign by primary key.
 func (s *Store) CampaignByID(ctx context.Context, id int64) (*Campaign, error) {
@@ -455,6 +470,7 @@ func (s *Store) queryCampaign(ctx context.Context, query string, arg any) (*Camp
 		configuredAt sql.NullString
 		status       string
 		retryRaw     string
+		autoReset    int64
 		createdAt    string
 		err          error
 	)
@@ -463,7 +479,7 @@ func (s *Store) queryCampaign(ctx context.Context, query string, arg any) (*Camp
 		&c.CPS, &c.MaxChannels, &c.NumberPrefix, &c.Originator, &c.BatchSize,
 		&drainSecs, &callSecs, &c.HookWorkers,
 		&c.AMI.Host, &c.AMI.Port, &c.AMI.User, &c.AMI.Secret, &configuredAt,
-		&status, &c.MaxAttempts, &retryRaw, &createdAt)
+		&status, &c.MaxAttempts, &retryRaw, &autoReset, &c.AutoResetLimit, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -476,6 +492,13 @@ func (s *Store) queryCampaign(ctx context.Context, query string, arg any) (*Camp
 	c.Status = CampaignStatus(status)
 	if c.Status == "" || !c.Status.Valid() {
 		c.Status = CampaignStatusActive
+	}
+	// The column is an integer flag: any non-zero value means ON, so a value
+	// written by hand with an unexpected number still does not silently
+	// disable the policy.
+	c.AutoReset = autoReset != 0
+	if c.AutoResetLimit < 0 {
+		c.AutoResetLimit = 0
 	}
 	c.RetryOutcomes = parseRetryOutcomes(retryRaw)
 	if configuredAt.Valid && configuredAt.String != "" {
@@ -586,13 +609,13 @@ func (s *Store) SaveCampaignConfig(ctx context.Context, c *Campaign) error {
 		        cps = ?, max_channels = ?, number_prefix = ?, originator = ?, batch_size = ?,
 		        drain_timeout_s = ?, call_timeout_s = ?, webhook_workers = ?,
 		        ami_host = ?, ami_port = ?, ami_user = ?, ami_secret = ?,
-		        max_attempts = ?, retry_outcomes = ?, configured_at = ?
+		        max_attempts = ?, retry_outcomes = ?, auto_reset = ?, auto_reset_limit = ?, configured_at = ?
 		 WHERE id = ?`,
 		c.Trunk, c.Context, c.Exten, c.WebhookURL,
 		c.CPS, c.MaxChannels, c.NumberPrefix, c.Originator, c.BatchSize,
 		int64(c.DrainTimeout/time.Second), int64(c.CallTimeout/time.Second), c.HookWorkers,
 		c.AMI.Host, c.AMI.Port, c.AMI.User, c.AMI.Secret,
-		c.MaxAttempts, formatRetryOutcomes(c.RetryOutcomes), now,
+		c.MaxAttempts, formatRetryOutcomes(c.RetryOutcomes), boolToInt(c.AutoReset), c.AutoResetLimit, now,
 		c.ID)
 	if err != nil {
 		return fmt.Errorf("store: save campaign config: %w", err)
@@ -634,6 +657,8 @@ func (s *Store) UpsertCampaignConfig(ctx context.Context, c *Campaign) (*Campaig
 	existing.AMI = c.AMI
 	existing.MaxAttempts = c.MaxAttempts
 	existing.RetryOutcomes = c.RetryOutcomes
+	existing.AutoReset = c.AutoReset
+	existing.AutoResetLimit = c.AutoResetLimit
 	if err := s.SaveCampaignConfig(ctx, existing); err != nil {
 		return nil, err
 	}
@@ -876,6 +901,69 @@ func (s *Store) RevertRetryable(ctx context.Context, campaignID int64, states []
 		return 0, fmt.Errorf("store: revert retryable states: %w", err)
 	}
 	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// AutoResetCampaign moves the leads of the ACTIVE lists of a campaign back to
+// PENDING so the same run can dial them again once it has no pending lead left.
+// It is the auto-reset policy: it recycles every state except PENDING itself
+// (rewriting it would only touch updated_at), INTERESTED_1 and ANSWERED_NO_DTMF
+// (terminal verdicts about the callee: calling them again would dial somebody
+// who already pressed 1 or already picked up), and leaves the leads of PAUSED
+// or ARCHIVED lists untouched, the same way ClaimPendingLeads ignores them.
+//
+// A lead in DIALING/RINGING/IN_CALL belongs to the AMI correlator of a live
+// call; reverting it would dial it twice, so the call refuses and moves nothing.
+// It is the caller's job to invoke this only when it has no call in flight.
+// With maxAttempts > 0 the leads that already spent their attempt budget
+// (attempts >= maxAttempts) are left as they are, so the auto-reset cannot undo
+// the retry policy the operator configured.
+//
+// attempts, last_uniqueid and interested_at are history and are never touched.
+// There is deliberately no updated_at cutoff: the leads a run just dialed are
+// the ones it has to recycle, so a recency guard would exclude the whole queue.
+func (s *Store) AutoResetCampaign(ctx context.Context, campaignID int64, maxAttempts int) (int64, error) {
+	if campaignID <= 0 {
+		return 0, nil
+	}
+	now := nowStr()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("store: auto reset: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// A transient state means a dialer holds the lead in memory: refusing here
+	// is what keeps an auto-reset from duplicating a live call.
+	var transient int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM leads WHERE campaign_id = ? AND state IN (?, ?, ?)`,
+		campaignID, string(StateDialing), string(StateRinging), string(StateInCall)).Scan(&transient); err != nil {
+		return 0, fmt.Errorf("store: auto reset: check transient leads: %w", err)
+	}
+	if transient > 0 {
+		return 0, nil
+	}
+
+	query := `UPDATE leads SET state = ?, updated_at = ?
+	  WHERE campaign_id = ? AND state NOT IN (?, ?, ?)
+	    AND list_id IN (SELECT id FROM lists WHERE campaign_id = ? AND status = ?)`
+	args := []any{string(StatePending), now, campaignID,
+		string(StatePending), string(StateInterested), string(StateAnswered),
+		campaignID, string(ListActive)}
+	if maxAttempts > 0 {
+		query += ` AND attempts < ?`
+		args = append(args, maxAttempts)
+	}
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("store: auto reset leads: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("store: auto reset commit: %w", err)
+	}
 	return n, nil
 }
 
@@ -1185,6 +1273,14 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max]
+}
+
+// boolToInt stores a boolean flag in an INTEGER column as 0/1.
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func scanLead(rows *sql.Rows) (*Lead, error) {

@@ -76,6 +76,15 @@ pierde al reiniciar. `setup --max-attempts N --retry-outcomes BUSY,NO_ANSWER`
 activa la política de reintentos: cada arranque de `run` devuelve a `PENDING` los
 leads en esos estados con intentos disponibles (`0`, el default, no reintenta).
 
+`--auto-reset` (por defecto **on**) recicla las listas `ACTIVE` cuando el `run`
+agota la cola: sin `PENDING` que reclamar y sin llamadas en vuelo, los leads
+vuelven a `PENDING` y el mismo proceso sigue marcando. Nunca se reciclan
+`INTERESTED_1` ni `ANSWERED_NO_DTMF`, ni los leads de listas `PAUSED`/`ARCHIVED`,
+ni (con `--max-attempts N`) los que ya gastaron `attempts >= N`.
+`--auto-reset-limit N` limita las pasadas **por ejecución**; `0` (el default) es
+sin límite, así que un `run` así sólo termina con `goivr stop`, `SIGTERM` o un
+error que aborte. `goivr runs show --id N` imprime las pasadas (`auto-resets`).
+
 ## Quickstart
 
 ```bash

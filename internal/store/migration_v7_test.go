@@ -27,8 +27,8 @@ func TestMigrateV6ToV7AddsColumnsWithSafeDefaults(t *testing.T) {
 	if err := st.DB().QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("user_version: %v", err)
 	}
-	if version != schemaVersion || schemaVersion != 7 {
-		t.Fatalf("user_version = %d, schemaVersion = %d, want 7", version, schemaVersion)
+	if version != schemaVersion || schemaVersion < 7 {
+		t.Fatalf("user_version = %d, schemaVersion = %d, want at least 7", version, schemaVersion)
 	}
 
 	// The campaign kept its row and got the defaults of the new columns.

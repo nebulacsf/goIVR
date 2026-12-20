@@ -144,6 +144,7 @@ was never given a run_id column in the audit trail.`,
 			fmt.Fprintf(out, "  originated:  %d\n", r.Originated)
 			fmt.Fprintf(out, "  pressed 1:   %d\n", r.Interested)
 			fmt.Fprintf(out, "  completed:   %d\n", r.Completed)
+			fmt.Fprintf(out, "  auto-resets: %d\n", r.AutoResets)
 			fmt.Fprintf(out, "  cps:         %s\n", formatCPS(r.CPS))
 			fmt.Fprintf(out, "  max-channel: %d\n", r.MaxChannels)
 			if r.StopReason != "" {

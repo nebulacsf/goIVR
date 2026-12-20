@@ -7,8 +7,11 @@
 -- The model has two levels, as in Vicidial:
 --
 --   campaigns  configuration that never changes (trunk, CPS, webhook, AMI) and
---              the unit `run` and `stop` operate on. It is never deleted, so
---              every table may keep a foreign key to it.
+--              the unit `run` and `stop` operate on. `campaigns delete` removes
+--              the row and cascades into its lists and leads, but the call
+--              history must survive that, so `call_logs` and `webhook_queue`
+--              keep campaign_id as an informative reference and carry the
+--              campaign name inside the row.
 --   lists      one upload of leads inside a campaign (a day, a batch, a
 --              provider). `status` decides whether its PENDING leads may be
 --              dialed: only `lists.status = 'ACTIVE'` is eligible.
@@ -87,9 +90,12 @@ CREATE TABLE IF NOT EXISTS leads (
 -- at dial time, so the log outlives `lists delete` and keeps answering "what
 -- happened to this number". lead_id is kept as an informative reference with
 -- no foreign key, precisely so the deletion cannot cascade into the log.
+-- campaign_id is informative for the same reason and campaign_name is the
+-- snapshot that keeps the row readable after `campaigns delete`.
 CREATE TABLE IF NOT EXISTS call_logs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    campaign_id  INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
+    campaign_id  INTEGER NOT NULL DEFAULT 0,
+    campaign_name TEXT   NOT NULL DEFAULT '',
     list_id      INTEGER NOT NULL DEFAULT 0,
     lead_id      INTEGER NOT NULL DEFAULT 0,
     phone        TEXT    NOT NULL DEFAULT '',
@@ -111,7 +117,8 @@ CREATE TABLE IF NOT EXISTS call_logs (
 CREATE TABLE IF NOT EXISTS webhook_queue (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     lead_id         INTEGER NOT NULL DEFAULT 0,
-    campaign_id     INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,
+    campaign_id     INTEGER NOT NULL DEFAULT 0,
+    campaign_name   TEXT    NOT NULL DEFAULT '',
     list_id         INTEGER NOT NULL DEFAULT 0,
     list_name       TEXT    NOT NULL DEFAULT '',
     phone           TEXT    NOT NULL,

@@ -269,6 +269,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case listImpactMsg:
 		return m, m.push(deleteListConfirm(msg.campaign, msg.imp))
+	case campaignImpactMsg:
+		return m, m.push(deleteCampaignConfirm(msg.imp))
 	}
 
 	captures := false

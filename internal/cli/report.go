@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -203,6 +204,141 @@ It is the multi-campaign view: use it to pick the campaign you then pass to
 			return w.Flush()
 		},
 	}
+	cmd.AddCommand(
+		newCampaignsCreateCmd(a),
+		newCampaignsDeleteCmd(a),
+	)
+	return cmd
+}
+
+// newCampaignsCreateCmd creates the campaign row without configuring it. It is
+// the "empty campaign" step: `setup` still has to fill trunk, CPS, webhook and
+// AMI, because a campaign that cannot dial is a better default than one that
+// dials with whatever happened to be in the environment.
+func newCampaignsCreateCmd(a *app) *cobra.Command {
+	var campaignRef string
+	cmd := &cobra.Command{
+		Use:   "create",
+		Short: "Create an empty campaign",
+		Long: `Creates the campaign row with its schema defaults and nothing else. It is the
+step before ` + "`goivr setup`" + `: configuring the trunk, the CPS, the webhook and the AMI
+credentials is a separate command, so a campaign can exist and appear in
+` + "`goivr campaigns`" + ` before it is ready to dial.
+
+It fails when a campaign with that name already exists: re-running it would
+silently reset nothing, which is worse than an error that points at ` + "`setup`" + `.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := a.requireStore()
+			if err != nil {
+				return err
+			}
+			name := strings.TrimSpace(campaignRef)
+			if name == "" {
+				return fmt.Errorf("--campaign is required")
+			}
+			ctx := commandContext(cmd)
+			if _, err := st.CampaignByName(ctx, name); err == nil {
+				return fmt.Errorf("campaign %q already exists: use `goivr setup --campaign %s` to configure it", name, name)
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			c, err := st.EnsureCampaign(ctx, name)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(),
+				"campaign %s (id %d) created; configure it with `goivr setup --campaign %s`\n",
+				c.Name, c.ID, c.Name)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&campaignRef, "campaign", "", "name of the new campaign (required)")
+	return cmd
+}
+
+// newCampaignsDeleteCmd deletes a campaign and its workload (lists and leads),
+// keeping the call history. Two guards stand in front of it: a fresh run_state
+// heartbeat refuses the delete outright, and INTERESTED_1 leads need --force.
+func newCampaignsDeleteCmd(a *app) *cobra.Command {
+	var (
+		campaignRef string
+		force       bool
+		dryRun      bool
+	)
+	cmd := &cobra.Command{
+		Use:   "delete",
+		Short: "Delete a campaign and its lists and leads, keeping call_logs and pending webhooks",
+		Long: `Deletes a campaign with its lists and leads. Since schema v6 call_logs and
+webhook_queue hold no foreign key to campaigns and carry campaign_name as a
+snapshot, so the call history and the webhooks still pending for interested
+leads survive the delete untouched and keep being delivered.
+
+A campaign with a live ` + "`goivr run`" + ` (a fresh run_state heartbeat) is refused: stop it
+first with ` + "`goivr stop --campaign <name>`" + `. A campaign with INTERESTED_1 leads is
+refused unless --force is given, because those rows are what
+` + "`export --only-interested`" + ` prints.
+
+--dry-run prints how many lists, leads, calls and pending webhooks are involved
+and writes nothing.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := a.requireStore()
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(campaignRef) == "" {
+				return fmt.Errorf("--campaign is required: delete is never implicit")
+			}
+			ctx := commandContext(cmd)
+			c, err := st.ResolveCampaign(ctx, campaignRef)
+			if err != nil {
+				return err
+			}
+			_, fresh, err := liveRunStates(ctx, st, c.ID, time.Now().UTC())
+			if err != nil {
+				return err
+			}
+			if fresh > 0 {
+				return fmt.Errorf(
+					"campaign %q has %d live `goivr run` heartbeat(s): stop it first with `goivr stop --campaign %s`",
+					c.Name, fresh, c.Name)
+			}
+			out := cmd.OutOrStdout()
+
+			if dryRun {
+				imp, err := st.CampaignDeleteImpact(ctx, c.ID)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "dry run: campaign=%s (id %d)\n", c.Name, c.ID)
+				fmt.Fprintf(out, "lists removed:      %d\n", imp.Lists)
+				fmt.Fprintf(out, "leads removed:      %d (pending %d, interested %d)\n",
+					imp.Leads, imp.Pending, imp.Interested)
+				fmt.Fprintf(out, "call_logs kept:     %d\n", imp.Calls)
+				fmt.Fprintf(out, "webhooks kept:      %d pending\n", imp.WebhooksPending)
+				if imp.Interested > 0 && !force {
+					fmt.Fprintf(out, "\nrefused without --force: the campaign has %d INTERESTED_1 lead(s)\n", imp.Interested)
+				}
+				fmt.Fprintln(out, "\nnothing written (--dry-run)")
+				return nil
+			}
+
+			imp, err := st.DeleteCampaign(ctx, c.ID, force)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "campaign %s (id %d) deleted\n", c.Name, c.ID)
+			fmt.Fprintf(out, "lists removed:  %d\n", imp.Lists)
+			fmt.Fprintf(out, "leads removed:  %d\n", imp.Leads)
+			fmt.Fprintf(out, "call_logs kept: %d\n", imp.Calls)
+			fmt.Fprintf(out, "webhooks kept:  %d pending\n", imp.WebhooksPending)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (required)")
+	cmd.Flags().BoolVar(&force, "force", false, "delete even when the campaign has INTERESTED_1 leads")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the impact without writing")
 	return cmd
 }
 

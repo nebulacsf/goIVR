@@ -47,6 +47,13 @@ otra lista `ACTIVE` de la campaña. Borrar una lista (`lists delete`) elimina su
 leads pero **no** su historial: `call_logs` y `webhook_queue` guardan teléfono,
 nombre y lista dentro de la propia fila.
 
+Las campañas se crean y se borran con `goivr campaigns create --campaign <name>`
+(la fila vacía; `setup` la configura después) y `goivr campaigns delete
+--campaign <name> [--dry-run] [--force]`, que se lleva sus listas y leads y
+**conserva** `call_logs` y `webhook_queue` con el nombre de la campaña como
+copia. El borrado se niega si hay un `run` vivo y, sin `--force`, si quedan
+leads `INTERESTED_1`.
+
 ## Quickstart
 
 ```bash
@@ -110,7 +117,9 @@ decidiendo. Las pantallas son Campañas (inicio), Campaña (Overview · Lists ·
 Leads · Calls · Config), Run y la paleta de comandos (`:`). Los formularios se
 generan interrogando a `pflag`, de modo que un flag nuevo aparece solo; se
 envían desde la fila `▶ run` al final con `tab` y `enter` (o `space`), sin
-depender de `ctrl+s`, que muchas terminales interceptan como XOFF.
+depender de `ctrl+s`, que muchas terminales interceptan como XOFF. En la
+pantalla Campañas, `c` crea una campaña y `d` la borra (con confirmación que
+dice qué se conserva).
 
 La pestaña **Overview** es el dashboard en vivo: barra de progreso
 (finalizados / total, pendientes, ETA), barra de canales (`live`/`max-channels` y

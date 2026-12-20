@@ -18,7 +18,7 @@ goivr [--db ruta] <comando> [flags]
 | `run` | Marca los leads `PENDING` de las listas `ACTIVE` con la configuración guardada y entrega los webhooks. Se niega si otro `run` está marcando esa campaña (`--allow-duplicate-run` lo fuerza) o si no hay ninguna lista `ACTIVE` | `goivr run --campaign promo --yes` |
 | `stop` | Detiene desde fuera un `run` en marcha: escribe la marca de parada y espera el drenado | `goivr stop --campaign promo` |
 | `status` | Progreso de **una** campaña (contadores por estado), canales vivos y desglose por lista; `--watch` lo refresca | `goivr status --campaign promo --watch` |
-| `campaigns` | Todas las campañas con leads, llamadas, marca 1 y webhooks | `goivr campaigns` |
+| `campaigns` | Todas las campañas con leads, llamadas, marca 1 y webhooks; subcomandos `create`, `delete` | `goivr campaigns` |
 | `lists` | Listas de una campaña con estado, origen y contadores; subcomandos `create`, `pause`, `activate`, `archive`, `delete` | `goivr lists --campaign promo` |
 | `leads` | Leads de una campaña, filtrables por lista, estado y teléfono | `goivr leads --campaign promo --list 2026-06-01 --state PENDING` |
 | `calls` | Intentos de llamada (`call_logs`), el más reciente primero | `goivr calls --phone 600111222` |
@@ -46,14 +46,16 @@ Los logs van a **stderr** y los datos a **stdout**, así que
 | Tipo | Comandos | Toca la base |
 | --- | --- | --- |
 | Lectura | `status`, `campaigns`, `lists`, `leads`, `calls`, `lookup`, `export`, `version` | No (solo `SELECT`; `export` escribe un CSV en disco) |
-| Escritura | `init`, `import`, `setup`, `run`, `stop`, `reset`, `set-state`, `lists pause|activate|archive|delete|create` | Sí |
+| Escritura | `init`, `import`, `setup`, `run`, `stop`, `reset`, `set-state`, `lists pause|activate|archive|delete|create`, `campaigns create|delete` | Sí |
 
 Ninguno de los comandos de escritura **borra** filas: `call_logs` es la
 auditoría append-only y `webhook_queue` el outbox durable. Un `reset` cambia
-`leads.state` y `leads.updated_at` y deja ambas tablas intactas. La única
-excepción es `lists delete`, que borra la lista y sus leads pero conserva
-`call_logs` y `webhook_queue`, porque ambas guardan teléfono, nombre y lista
-dentro de la propia fila y no cuelgan de `leads` por clave ajena.
+`leads.state` y `leads.updated_at` y deja ambas tablas intactas. Las dos
+excepciones son `lists delete`, que borra la lista y sus leads, y `campaigns
+delete`, que borra la campaña con sus listas y leads: en ambos casos se
+conservan `call_logs` y `webhook_queue`, porque guardan teléfono, nombre, lista y
+(el nombre de) la campaña dentro de la propia fila y no cuelgan de `leads` ni de
+`campaigns` por clave ajena.
 
 ## Ciclo de vida de una lista
 

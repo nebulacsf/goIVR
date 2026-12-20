@@ -130,6 +130,42 @@ func deleteListConfirm(campaign string, imp store.ListDeleteImpact) *confirmPane
 	)
 }
 
+// deleteCampaignConfirm builds the modal that precedes a campaign delete. Like
+// the list modal it states what disappears and what survives; since schema v6
+// call_logs and webhook_queue hold no foreign key to campaigns, so the call
+// history and the pending webhooks survive. The confirm callbacks run the real
+// `campaigns delete`, so its own guards (a live run, INTERESTED_1) still decide.
+func deleteCampaignConfirm(imp store.CampaignDeleteImpact) *confirmPanel {
+	body := []string{
+		"Delete campaign " + imp.Name + "?",
+		"",
+		"  lists removed:      " + itoa(imp.Lists),
+		"  leads removed:      " + itoa(imp.Leads) + " (" + itoa(imp.Pending) + " PENDING, " + itoa(imp.Interested) + " INTERESTED_1)",
+		"  call_logs kept:     " + itoa(imp.Calls),
+		"  webhooks kept:      " + itoa(imp.WebhooksPending),
+		"",
+		"Only the lists and the leads go: call_logs and webhook_queue survive the delete.",
+	}
+	return newConfirmPanel("delete campaign "+imp.Name, body,
+		confirmChoice{
+			key:   "y",
+			label: "delete the campaign, its lists and its leads",
+			run: func(m *Model) tea.Cmd {
+				return bridgeCmd(m.deps.Bridge, "campaigns delete "+imp.Name,
+					[]string{"campaigns", "delete", "--campaign", imp.Name})
+			},
+		},
+		confirmChoice{
+			key:   "f",
+			label: "delete even with INTERESTED_1 leads (--force)",
+			run: func(m *Model) tea.Cmd {
+				return bridgeCmd(m.deps.Bridge, "campaigns delete --force "+imp.Name,
+					[]string{"campaigns", "delete", "--campaign", imp.Name, "--force"})
+			},
+		},
+	)
+}
+
 // quitWithLiveRunModal asks what to do with the `run` child process before the
 // interface exits. Leaving silently is not an option: the child dials in its own
 // session, so quitting detaches the campaign rather than stopping it, and the

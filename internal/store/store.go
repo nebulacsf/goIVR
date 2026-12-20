@@ -28,7 +28,10 @@ var schemaSQL string
 //	    unique per (list_id, phone) instead of per (campaign_id, phone), and
 //	    call_logs / webhook_queue become self-contained rows with no foreign
 //	    key to leads so that deleting a list cannot erase them.
-const schemaVersion = 5
+//	v6: `campaigns delete`. call_logs and webhook_queue lose the cascading
+//	    foreign key to campaigns and gain campaign_name as a snapshot, so
+//	    deleting a campaign keeps the call history and the pending webhooks.
+const schemaVersion = 6
 
 // ErrNotFound is returned when a campaign or lead lookup fails.
 var ErrNotFound = errors.New("store: not found")
@@ -238,6 +241,11 @@ func (s *Store) migrate(ctx context.Context) error {
 	// and drops two cascading foreign keys. The step is idempotent too: it
 	// probes the real table shapes, so it also finishes a half-applied upgrade.
 	if err := s.migrateToListLevel(ctx); err != nil {
+		return err
+	}
+	// v6 drops the cascading foreign key from call_logs/webhook_queue to
+	// campaigns, which is only expressible as a table rebuild as well.
+	if err := s.migrateCampaignSnapshot(ctx); err != nil {
 		return err
 	}
 	for _, stmt := range indexes {
@@ -790,9 +798,9 @@ func (s *Store) InsertCallLog(ctx context.Context, entry CallLog) error {
 		entry.FinishedAt = entry.StartedAt
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO call_logs (campaign_id, list_id, lead_id, phone, name, action_id, uniqueid, outcome, hangup_cause, started_at, finished_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		entry.CampaignID, entry.ListID, entry.LeadID, entry.Phone, entry.Name, entry.ActionID, entry.Uniqueid,
+		`INSERT INTO call_logs (campaign_id, campaign_name, list_id, lead_id, phone, name, action_id, uniqueid, outcome, hangup_cause, started_at, finished_at)
+		 VALUES (?, COALESCE((SELECT name FROM campaigns WHERE id = ?), ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		entry.CampaignID, entry.CampaignID, entry.ListID, entry.LeadID, entry.Phone, entry.Name, entry.ActionID, entry.Uniqueid,
 		entry.Outcome, entry.HangupCause,
 		entry.StartedAt.UTC().Format(timeLayout), entry.FinishedAt.UTC().Format(timeLayout))
 	if err != nil {
@@ -878,9 +886,9 @@ func (s *Store) CampaignStats(ctx context.Context, campaignID int64) (Stats, err
 func (s *Store) EnqueueWebhook(ctx context.Context, leadID, campaignID, listID int64, listName, phone, targetURL, payload string) (int64, error) {
 	now := nowStr()
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO webhook_queue (lead_id, campaign_id, list_id, list_name, phone, url, payload, attempts, state, next_attempt_at, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-		leadID, campaignID, listID, listName, phone, targetURL, payload, WebhookPending, now, now)
+		`INSERT INTO webhook_queue (lead_id, campaign_id, campaign_name, list_id, list_name, phone, url, payload, attempts, state, next_attempt_at, created_at)
+		 VALUES (?, ?, COALESCE((SELECT name FROM campaigns WHERE id = ?), ''), ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+		leadID, campaignID, campaignID, listID, listName, phone, targetURL, payload, WebhookPending, now, now)
 	if err != nil {
 		return 0, fmt.Errorf("store: enqueue webhook: %w", err)
 	}

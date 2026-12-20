@@ -304,9 +304,9 @@ func (s *Store) ListCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogRow
 	// therefore its lead, was deleted.
 	q := `SELECT cl.id, cl.campaign_id, cl.list_id, cl.lead_id, cl.phone, cl.name, cl.action_id,
 	             cl.uniqueid, cl.outcome, cl.hangup_cause, cl.started_at, cl.finished_at,
-	             c.name, COALESCE(li.name, '')
+	             COALESCE(NULLIF(c.name, ''), cl.campaign_name, ''), COALESCE(li.name, '')
 	      FROM call_logs cl
-	      JOIN campaigns c ON c.id = cl.campaign_id
+	      LEFT JOIN campaigns c ON c.id = cl.campaign_id
 	      LEFT JOIN lists li ON li.id = cl.list_id`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
@@ -366,9 +366,9 @@ func (s *Store) ExportCallLogs(ctx context.Context, f CallLogFilter) ([]CallLogR
 	}
 	q := `SELECT cl.id, cl.campaign_id, cl.list_id, cl.lead_id, cl.phone, cl.name, cl.action_id,
 	             cl.uniqueid, cl.outcome, cl.hangup_cause, cl.started_at, cl.finished_at,
-	             c.name, COALESCE(li.name, '')
+	             COALESCE(NULLIF(c.name, ''), cl.campaign_name, ''), COALESCE(li.name, '')
 	      FROM call_logs cl
-	      JOIN campaigns c ON c.id = cl.campaign_id
+	      LEFT JOIN campaigns c ON c.id = cl.campaign_id
 	      LEFT JOIN lists li ON li.id = cl.list_id`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
@@ -464,9 +464,10 @@ func (s *Store) ListWebhookRows(ctx context.Context, campaignID int64, phone str
 		where = append(where, "w.phone LIKE ?")
 		args = append(args, "%"+p+"%")
 	}
-	q := `SELECT w.id, w.lead_id, w.campaign_id, w.list_id, w.list_name, c.name, w.phone, w.url,
+	q := `SELECT w.id, w.lead_id, w.campaign_id, w.list_id, w.list_name,
+	             COALESCE(NULLIF(c.name, ''), w.campaign_name, ''), w.phone, w.url,
 	             w.attempts, w.state, w.created_at, w.next_attempt_at, w.sent_at, w.last_error
-	      FROM webhook_queue w JOIN campaigns c ON c.id = w.campaign_id`
+	      FROM webhook_queue w LEFT JOIN campaigns c ON c.id = w.campaign_id`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}

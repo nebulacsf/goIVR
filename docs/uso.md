@@ -550,6 +550,48 @@ Sobre una base vacía imprime un recordatorio del `import --create`.
 | `CALLS` | Intentos de llamada registrados en `call_logs` |
 | `HOOKS` | Filas de `webhook_queue` pendientes + muertas |
 
+### `campaigns create`
+
+```bash
+goivr campaigns create --campaign promo
+# campaign promo (id 3) created; configure it with `goivr setup --campaign promo`
+```
+
+Crea la fila de la campaña con los valores por defecto del esquema y nada más:
+`CONFIGURED` sigue en `no` y un `run` se negará a arrancar hasta que `setup`
+guarde troncal, CPS, webhook y AMI. Es el paso previo a `setup` cuando quieres
+una campaña que aparezca en `campaigns` antes de tener su CSV.
+
+Falla si la campaña ya existe, remitiendo a `setup`, para que repetir el comando
+no parezca haber cambiado nada.
+
+### `campaigns delete`
+
+```bash
+goivr campaigns delete --campaign promo --dry-run
+# dry run: campaign=promo (id 3)
+# lists removed:      2
+# leads removed:      2000 (pending 34, interested 41)
+# call_logs kept:     1200
+# webhooks kept:      2 pending
+#
+# refused without --force: the campaign has 41 INTERESTED_1 lead(s)
+```
+
+Borra la campaña con sus listas y leads. **No** borra el historial: desde el
+esquema v6 `call_logs` y `webhook_queue` no tienen clave ajena a `campaigns` y
+guardan `campaign_name` como copia, así que `calls`, `lookup` y
+`export --since` siguen mostrando esas llamadas con el nombre de la campaña
+borrada, y los webhooks pendientes se siguen entregando.
+
+Dos guardas lo protegen:
+
+- Un `run` vivo (latido fresco en `run_state`) rechaza el borrado: para primero
+  con `goivr stop --campaign <name>`.
+- Una campaña con leads `INTERESTED_1` se rechaza salvo `--force`, por las
+  mismas razones que `lists delete`: son las filas de
+  `export --only-interested`.
+
 ---
 
 ## `lists` — las listas de una campaña
@@ -883,7 +925,7 @@ ni `cron`.
 
 | Pantalla | Qué muestra | Teclas |
 | --- | --- | --- |
-| Campañas (inicio) | Una fila por campaña con contadores, `RUN` = run vivo | `enter` detalle · `n` importar · `s` setup · `e` export · `R` run · `x` stop |
+| Campañas (inicio) | Una fila por campaña con contadores, `RUN` = run vivo | `enter` detalle · `c` crear campaña · `d` borrar campaña · `n` importar · `s` setup · `e` export · `R` run · `x` stop |
 | Campaña · Overview | Dashboard en vivo: barra de progreso (finalizados / total, pendientes, ETA), barra de canales (`live`/`max-channels`, cola esperando semáforo), pipeline (`Dialing`/`Ringing`/`In call (IVR)`), outcomes con porcentajes (pressed 1, answered sin 1, no answer, busy, failed), salud (ASR, conversión, CPS observado frente al configurado, webhooks), ranking de causas, listas y avisos. Se refresca solo cada 2 s | `i` importar · `R` run · `x` stop · `↑/↓` línea · `pgup/pgdn` página · `g`/`G` inicio/fin |
 | Campaña · Lists | Listas con estado, contadores y origen | `p` pausar · `a` activar · `A` archivar · `d` borrar · `P` pausar todas menos la última · `n` crear |
 | Campaña · Leads | Leads con filtros de estado, teléfono y lista | `f`/`F`/`L` filtros · `S` set-state · `X` reset · `enter` lookup |

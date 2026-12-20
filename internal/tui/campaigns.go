@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/charmbracelet/bubbles/key"
@@ -79,7 +80,7 @@ func (p *campaignsPanel) refresh(m *Model) tea.Cmd {
 func (p *campaignsPanel) help(*Model) screenKeys {
 	b := newBindings()
 	return hints(
-		group(b.Enter, b.Import, b.Setup, b.Export, b.Run, b.Stop),
+		group(b.Enter, b.Create, b.Delete, b.Import, b.Setup, b.Export, b.Run, b.Stop),
 		group(b.Up, b.Down, b.NewItem, b.Refresh, b.Palette, b.Help, b.Quit),
 	)
 }
@@ -135,6 +136,13 @@ func (p *campaignsPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 		return m.push(newCampaignPanel(name))
 	case key.Matches(k, b.NewItem):
 		return m.push(newFormPanel(m, []string{"import"}, "import leads", nil))
+	case key.Matches(k, b.Create):
+		return m.push(newFormPanel(m, []string{"campaigns", "create"}, "create campaign", nil))
+	case key.Matches(k, b.Delete):
+		if name == "" {
+			return nil
+		}
+		return p.deleteCampaign(m, name)
 	case key.Matches(k, b.Setup):
 		preset := map[string]string{}
 		if name != "" {
@@ -159,6 +167,45 @@ func (p *campaignsPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 		return bridgeCmd(m.deps.Bridge, "stop "+name, []string{"stop", "--campaign", name})
 	}
 	return p.tbl.update(msg)
+}
+
+// deleteCampaign asks the store for the impact first and shows it in a confirm
+// modal; the modal's confirm callbacks run the real `campaigns delete`, so the
+// command's own guards (a live run, INTERESTED_1 leads needing --force) are what
+// decide the second step. A fresh heartbeat is turned down here, before the
+// modal, so the operator never sees a choice that cannot work.
+func (p *campaignsPanel) deleteCampaign(m *Model, name string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := m.deps.queryContext()
+		defer cancel()
+		c, err := m.deps.Store.CampaignByName(ctx, name)
+		if err != nil {
+			return cmdDoneMsg{label: "campaigns delete", res: Result{Err: err}}
+		}
+		runs, err := m.deps.Store.ListRunStates(ctx, c.ID)
+		if err != nil {
+			return cmdDoneMsg{label: "campaigns delete", res: Result{Err: err}}
+		}
+		now := time.Now().UTC()
+		for _, r := range runs {
+			if now.Sub(r.HeartbeatAt) <= m.deps.HeartbeatTTL {
+				return cmdDoneMsg{label: "campaigns delete", res: Result{Err: fmt.Errorf(
+					"campaign %q has a live `goivr run`: stop it first with `goivr stop --campaign %s`",
+					c.Name, c.Name)}}
+			}
+		}
+		imp, err := m.deps.Store.CampaignDeleteImpact(ctx, c.ID)
+		if err != nil {
+			return cmdDoneMsg{label: "campaigns delete", res: Result{Err: err}}
+		}
+		return campaignImpactMsg{imp: imp}
+	}
+}
+
+// campaignImpactMsg carries the impact of deleting a campaign to the confirm
+// modal, the same way listImpactMsg does for a list.
+type campaignImpactMsg struct {
+	imp store.CampaignDeleteImpact
 }
 
 func (p *campaignsPanel) view(m *Model) string {

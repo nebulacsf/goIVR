@@ -21,6 +21,7 @@ type bindings struct {
 	Export   key.Binding
 	Setup    key.Binding
 	NewItem  key.Binding
+	Create   key.Binding
 	Run      key.Binding
 	Stop     key.Binding
 	Delete   key.Binding
@@ -48,6 +49,7 @@ func newBindings() bindings {
 		Export:   key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "export")),
 		Setup:    key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "setup")),
 		NewItem:  key.NewBinding(key.WithKeys("n"), key.WithHelp("n", "new")),
+		Create:   key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "create campaign")),
 		Run:      key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "run")),
 		Stop:     key.NewBinding(key.WithKeys("x"), key.WithHelp("x", "stop")),
 		Delete:   key.NewBinding(key.WithKeys("d"), key.WithHelp("d", "delete")),

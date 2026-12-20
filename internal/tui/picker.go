@@ -12,13 +12,16 @@ import (
 // filePickPanel is the file chooser behind `import --file` and `export --out`.
 // It reuses bubbles/filepicker and only adds what the flags need: the ability
 // to collect several paths (a repeatable --file) and a confirm key that hands
-// the result back to the form field that asked for it.
+// the result back to the form field that asked for it. The apply row is the
+// last stop of a two-position focus cycle (list, apply) so the selection can be
+// confirmed with enter alone, without relying on ctrl+s.
 type filePickPanel struct {
-	field  string
-	picker filepicker.Model
-	picked []string
-	onPick func(m *Model, value string) tea.Cmd
-	keys   screenKeys
+	field   string
+	picker  filepicker.Model
+	picked  []string
+	onPick  func(m *Model, value string) tea.Cmd
+	keys    screenKeys
+	onApply bool
 }
 
 func newFilePickPanel(field string, collect bool, onPick func(m *Model, value string) tea.Cmd) *filePickPanel {
@@ -41,7 +44,8 @@ func newFilePickPanel(field string, collect bool, onPick func(m *Model, value st
 	p.keys = hints(
 		group(
 			key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "choose")),
-			key.NewBinding(key.WithKeys("ctrl+s"), key.WithHelp("ctrl+s", "apply")),
+			key.NewBinding(key.WithKeys("tab"), key.WithHelp("tab", "apply row")),
+			key.NewBinding(key.WithKeys("ctrl+s"), key.WithHelp("ctrl+s", "alias")),
 			key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "cancel")),
 		),
 		group(
@@ -73,14 +77,23 @@ func (p *filePickPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 	switch k.String() {
 	case "esc":
 		return m.pop()
+	case "tab", "shift+tab":
+		// Two focus stops only: the list and the apply row. tab and shift+tab both
+		// toggle, which is the same thing in a cycle of two.
+		p.onApply = !p.onApply
+		return nil
 	case "ctrl+s":
-		value := strings.Join(p.picked, ",")
-		cb := p.onPick
-		m.pop()
-		if cb != nil {
-			return cb(m, value)
+		return p.apply(m)
+	}
+	if p.onApply {
+		// On the apply row the picker owns nothing: enter and space confirm, every
+		// other printable key is swallowed so it cannot move the selection.
+		if k.String() == "enter" || k.String() == " " {
+			return p.apply(m)
 		}
 		return nil
+	}
+	switch k.String() {
 	case "enter":
 		// The picker reports a selection on its own Select key ("enter") and
 		// only for a file it allows; a directory is walked into by the picker
@@ -99,6 +112,18 @@ func (p *filePickPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 	return cmd
 }
 
+// apply closes the picker and hands the chosen paths back to the field that
+// asked for them. It is what both the apply row and the ctrl+s alias call.
+func (p *filePickPanel) apply(m *Model) tea.Cmd {
+	value := strings.Join(p.picked, ",")
+	cb := p.onPick
+	m.pop()
+	if cb != nil {
+		return cb(m, value)
+	}
+	return nil
+}
+
 func (p *filePickPanel) view(m *Model) string {
 	lines := []string{p.picker.View()}
 	chosen := "(nothing chosen yet)"
@@ -106,6 +131,14 @@ func (p *filePickPanel) view(m *Model) string {
 		chosen = strings.Join(p.picked, ", ")
 	}
 	lines = append(lines, "", m.th.dim.Render("chosen: ")+truncateStr(chosen, m.bodyWidth()-10))
-	lines = append(lines, m.th.dim.Render("enter choose · ctrl+s apply"))
+	style := m.th.labelBlur
+	if p.onApply {
+		style = m.th.labelFocus
+	}
+	hint := "tab to the apply row, then enter"
+	if p.onApply {
+		hint = "enter apply"
+	}
+	lines = append(lines, style.Render("▶ apply")+"  "+m.th.dim.Render(hint))
 	return strings.Join(lines, "\n")
 }

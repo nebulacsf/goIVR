@@ -228,23 +228,38 @@ func TestFormEscCancelsWithoutRunning(t *testing.T) {
 	}
 }
 
-// A form whose command takes no flags has nothing to focus: any key must be
-// harmless instead of indexing an empty field slice.
-func TestFormWithoutFlagsSurvivesAnyKey(t *testing.T) {
-	m := testModel(t, &fakeBridge{})
+// A command without flags opens with the cursor already on the run row: the
+// terminal may swallow ctrl+s, so enter has to be enough to send it. Other
+// printable keys stay swallowed instead of indexing an empty field slice.
+func TestFormWithoutFlagsOpensOnTheRunRow(t *testing.T) {
+	b := &fakeBridge{flags: map[string][]FlagSpec{"campaigns": nil}}
+	m := testModel(t, b)
 	form := newFormPanel(m, []string{"campaigns"}, "campaigns", nil)
 	m.push(form)
-	for _, k := range []string{"tab", "enter", " ", "x"} {
-		press(m, k)
+	if !form.runFocused() {
+		t.Fatalf("a flagless form opened at focus %d, want the run row", form.focus)
 	}
-	if form.err != "" {
-		t.Errorf("a key on a flagless form produced the error %q", form.err)
+	for _, k := range []string{"x", "tab", "shift+tab"} {
+		press(m, k)
+		if len(b.ran) != 0 {
+			t.Fatalf("%q ran %v, want nothing", k, b.ran)
+		}
+	}
+	cmd := press(m, "enter")
+	if cmd == nil {
+		t.Fatal("enter on the run row of a flagless form returned no command")
+	}
+	cmd()
+	if len(b.ran) != 1 || strings.Join(b.ran[0], " ") != "campaigns" {
+		t.Fatalf("enter on the run row ran %v, want the campaigns command", b.ran)
 	}
 }
 
-// Wrapping backwards from the first field of `setup` lands on its last flag,
-// which is the boolean --dry-run. That used to call Focus() on a textinput that
-// was never built and panicked; the boolean must be reachable and toggleable.
+// The run row is the last stop of the focus cycle, and it is reachable with the
+// plain navigation keys: one tab past the last field, or shift+tab from the
+// first. From there shift+tab lands on the last flag, which is the boolean
+// --dry-run of `setup`. That boolean used to call Focus() on a textinput that
+// was never built and panicked; it must be reachable and toggleable.
 func TestFormWrapsBackOntoBooleanFieldWithoutPanicking(t *testing.T) {
 	specs := []FlagSpec{
 		{Name: "campaign", Type: "string", Usage: "campaign id or name"},
@@ -258,31 +273,30 @@ func TestFormWrapsBackOntoBooleanFieldWithoutPanicking(t *testing.T) {
 		t.Fatalf("setup opens on %q, want the --campaign text field", form.fields[0].spec.Name)
 	}
 
-	// The exact sequence the operator used: shift+tab (or up) from the first
-	// field wraps to the boolean at the end.
+	// shift+tab (and up) from the first field wraps to the run row, the extra
+	// stop the cycle gained so the form can be sent without ctrl+s.
 	for _, k := range []string{"shift+tab", "up"} {
 		press(m, k)
-		if got := form.fields[form.focus].spec.Name; got != "dry-run" {
-			t.Fatalf("%s from the first field focused %q, want the --dry-run switch", k, got)
+		if !form.runFocused() {
+			t.Fatalf("%s from the first field focused field %d, want the run row", k, form.focus)
 		}
-		if form.fields[form.focus].hasInput {
-			t.Fatalf("the boolean field %q claims a textinput", form.fields[form.focus].spec.Name)
-		}
-		// Forward again from the switch, back to the first text field, so the
-		// next key of the sequence starts where the operator was.
 		press(m, "tab")
 		if got := form.fields[form.focus].spec.Name; got != "campaign" {
-			t.Fatalf("tab from the boolean focused %q, want the first text field", got)
+			t.Fatalf("tab from the run row focused %q, want the first text field", got)
 		}
 		if !form.fields[form.focus].hasInput {
 			t.Error("the focused text field is not marked as owning an input")
 		}
 	}
 
-	// Land on the switch again to exercise the toggle keys.
+	// One more shift+tab from the run row lands on the boolean at the end.
+	press(m, "shift+tab")
 	press(m, "shift+tab")
 	if got := form.fields[form.focus].spec.Name; got != "dry-run" {
-		t.Fatalf("shift+tab from the first field focused %q, want the --dry-run switch", got)
+		t.Fatalf("shift+tab from the run row focused %q, want the --dry-run switch", got)
+	}
+	if form.fields[form.focus].hasInput {
+		t.Fatalf("the boolean field %q claims a textinput", form.fields[form.focus].spec.Name)
 	}
 
 	// Space and enter both flip the switch, and the value is what formArgs reads.
@@ -303,14 +317,71 @@ func TestFormWrapsBackOntoBooleanFieldWithoutPanicking(t *testing.T) {
 		t.Fatalf("formArgs = %q, want %q", got, "setup --dry-run")
 	}
 
-	// Moving forward from the boolean must return to the first text field and
-	// give its cursor back, with no panic on the way.
+	// Moving forward from the boolean lands on the run row, and one more tab
+	// wraps to the first text field and gives its cursor back, with no panic on
+	// the way.
+	press(m, "tab")
+	if !form.runFocused() {
+		t.Fatalf("tab from the boolean focused field %d, want the run row", form.focus)
+	}
 	press(m, "tab")
 	if got := form.fields[form.focus].spec.Name; got != "campaign" {
-		t.Fatalf("tab from the boolean focused %q, want the first text field", got)
+		t.Fatalf("tab from the run row focused %q, want the first text field", got)
 	}
 	if !form.fields[form.focus].hasInput {
 		t.Error("the focused text field is not marked as owning an input")
+	}
+}
+
+// A form is sent from the run row with enter or space, with no control key at
+// all, because those are the two keys every terminal delivers.
+func TestFormSubmitsFromTheRunRowWithEnterOrSpace(t *testing.T) {
+	for _, key := range []string{"enter", " "} {
+		b := &fakeBridge{flags: map[string][]FlagSpec{
+			"reset": {
+				{Name: "campaign", Type: "string"},
+				{Name: "dry-run", Type: "bool", Default: "false"},
+			},
+		}}
+		m := testModel(t, b)
+		form := newFormPanel(m, []string{"reset"}, "reset", map[string]string{"campaign": "promo"})
+		m.push(form)
+		// campaign is focused first and dry-run comes second; one tab from the
+		// switch is the run row.
+		press(m, "tab", "tab")
+		if !form.runFocused() {
+			t.Fatalf("focus after tabbing past the last field is %d, want the run row", form.focus)
+		}
+		cmd := press(m, key)
+		if cmd == nil {
+			t.Fatalf("%q on the run row returned no command", key)
+		}
+		cmd()
+		if len(b.ran) != 1 {
+			t.Fatalf("%q on the run row ran %v, want the command once", key, b.ran)
+		}
+		if got, want := strings.Join(b.ran[0], " "), "reset --campaign promo"; got != want {
+			t.Fatalf("%q on the run row sent %q, want %q", key, got, want)
+		}
+	}
+}
+
+// A run row that is not focused shows how to reach it, and the form view keeps
+// rendering both the fields and the row.
+func TestFormViewShowsTheRunRow(t *testing.T) {
+	m, form, _ := formFor(t, []string{"lists", "pause"}, []FlagSpec{
+		{Name: "campaign", Type: "string", Usage: "campaign id or name (required)"},
+	}, nil)
+	m.push(form)
+	view := form.view(m)
+	if !strings.Contains(view, "▶ run") {
+		t.Errorf("form view does not show the run row:\n%s", view)
+	}
+	// Focusing the row must keep it inside the window even on a short terminal.
+	m.h = 12
+	form.focusField(len(form.fields))
+	if view := form.view(m); !strings.Contains(view, "▶ run") {
+		t.Errorf("a focused run row fell out of the view:\n%s", view)
 	}
 }
 

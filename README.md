@@ -108,7 +108,9 @@ No reimplementa lógica: los paneles leen el mismo SQLite que `status` y cada
 acción ejecuta el comando real en proceso, así que las guardas de la CLI siguen
 decidiendo. Las pantallas son Campañas (inicio), Campaña (Overview · Lists ·
 Leads · Calls · Config), Run y la paleta de comandos (`:`). Los formularios se
-generan interrogando a `pflag`, de modo que un flag nuevo aparece solo.
+generan interrogando a `pflag`, de modo que un flag nuevo aparece solo; se
+envían desde la fila `▶ run` al final con `tab` y `enter` (o `space`), sin
+depender de `ctrl+s`, que muchas terminales interceptan como XOFF.
 
 La pestaña **Overview** es el dashboard en vivo: barra de progreso
 (finalizados / total, pendientes, ETA), barra de canales (`live`/`max-channels` y

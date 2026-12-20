@@ -132,16 +132,15 @@ func newFormPanel(m *Model, path []string, label string, preset map[string]strin
 			key.NewBinding(key.WithKeys("tab", "down"), key.WithHelp("tab", "next field")),
 			key.NewBinding(key.WithKeys("shift+tab", "up"), key.WithHelp("shift+tab", "previous")),
 			key.NewBinding(key.WithKeys(" "), key.WithHelp("space", "toggle bool")),
-			key.NewBinding(key.WithKeys("ctrl+s"), key.WithHelp("ctrl+s", "run")),
+			key.NewBinding(key.WithKeys("enter", " "), key.WithHelp("enter", "run")),
+			key.NewBinding(key.WithKeys("ctrl+s"), key.WithHelp("ctrl+s", "alias")),
 			key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "cancel")),
 		),
 	)
-	if len(p.fields) > 0 {
-		// The first field is not necessarily a text field: going through
-		// setFocus is what keeps the initial focus from calling Focus() on a
-		// boolean, which owns no textinput at all.
-		p.setFocus(0)
-	}
+	// The first field is not necessarily a text field: going through setFocus is
+	// what keeps the initial focus from calling Focus() on a boolean, which owns
+	// no textinput at all. A command without flags focuses the run row instead.
+	p.setFocus(0)
 	return p
 }
 
@@ -172,34 +171,43 @@ func (p *formPanel) refresh(*Model) tea.Cmd { return nil }
 func (p *formPanel) help(*Model) screenKeys { return p.keys }
 
 // focusField moves the cursor and reports the blink command of the field that
-// took it, so the cursor of a text field keeps blinking after a jump.
+// took it, so the cursor of a text field keeps blinking after a jump. The focus
+// wraps over len(fields)+1 positions: the last one is the run row.
 func (p *formPanel) focusField(i int) tea.Cmd {
-	if len(p.fields) == 0 {
-		return nil
-	}
+	total := len(p.fields) + 1
 	if i < 0 {
-		i = len(p.fields) - 1
+		i = total - 1
 	}
-	if i >= len(p.fields) {
+	if i >= total {
 		i = 0
 	}
 	p.setFocus(i)
+	if p.runFocused() {
+		return nil
+	}
 	if f := p.fields[p.focus]; f.hasInput {
 		return f.ti.Focus()
 	}
 	return nil
 }
 
-// setFocus points the cursor at field i without producing a command. Focus and
-// Blur are only ever called on a field that owns a textinput: a boolean is just
-// a switch, and calling Focus on its zero textinput is what panicked when
-// wrapping around to the last field of `setup`.
+// runFocused reports whether the cursor is on the run row, the last stop of the
+// cycle. It is what keeps the form usable in a terminal that swallows ctrl+s:
+// enter and space on that row send the command.
+func (p *formPanel) runFocused() bool { return p.focus >= len(p.fields) }
+
+// setFocus points the cursor at position i, field or run row, without producing
+// a command. Focus and Blur are only ever called on a field that owns a
+// textinput: a boolean is just a switch, and calling Focus on its zero textinput
+// is what panicked when wrapping around to the last field of `setup`.
 func (p *formPanel) setFocus(i int) {
-	if len(p.fields) == 0 || i < 0 || i >= len(p.fields) {
+	if i < 0 || i > len(p.fields) {
 		return
 	}
-	if cur := p.fields[p.focus]; cur.hasInput {
-		cur.ti.Blur()
+	if p.focus < len(p.fields) {
+		if cur := p.fields[p.focus]; cur.hasInput {
+			cur.ti.Blur()
+		}
 	}
 	p.focus = i
 }
@@ -207,7 +215,7 @@ func (p *formPanel) setFocus(i int) {
 func (p *formPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 	k, ok := msg.(tea.KeyMsg)
 	if !ok {
-		if len(p.fields) == 0 {
+		if p.runFocused() || len(p.fields) == 0 {
 			return nil
 		}
 		var cmd tea.Cmd
@@ -223,18 +231,21 @@ func (p *formPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 		return m.pop()
 	case "ctrl+s":
 		return p.submit(m)
-	}
-	// A command with no flags (init, campaigns, stop without --campaign) opens an
-	// empty form: only cancel and submit apply, every other key is swallowed so
-	// the field navigation below has something to move between.
-	if len(p.fields) == 0 {
-		return nil
-	}
-	switch k.String() {
 	case "tab", "down":
 		return p.focusField(p.focus + 1)
 	case "shift+tab", "up":
 		return p.focusField(p.focus - 1)
+	}
+	// The run row is the last stop of the cycle and the one route to submit that
+	// does not need a control key: enter and space send, every other printable
+	// key is swallowed so it cannot leak into a field the operator is not on.
+	if p.runFocused() {
+		if k.String() == "enter" || k.String() == " " {
+			return p.submit(m)
+		}
+		return nil
+	}
+	switch k.String() {
 	case " ":
 		if f := p.fields[p.focus]; f.isBool {
 			f.value = !f.value
@@ -306,15 +317,9 @@ func (p *formPanel) view(m *Model) string {
 		m.th.subtitle.Render("$ goivr " + strings.Join(p.path, " ")),
 		"",
 	}
-	if len(p.fields) == 0 {
-		// A flagless command still gets the command-line preview and any error:
-		// the preview is the operator's only confirmation of what will run.
-		lines := append(header, m.th.dim.Render("this command takes no flags: press ctrl+s to run it"))
-		if p.err != "" {
-			lines = append(lines, "", m.th.bannerErr.Render("error: "+p.err))
-		}
-		return strings.Join(lines, "\n")
-	}
+	// One extra row at the end: the run row, which is part of the focus cycle
+	// like any field, so a terminal that swallows ctrl+s still has a way to send.
+	total := len(p.fields) + 1
 	height := m.bodyHeight()
 	if height < 4 {
 		height = 4
@@ -325,21 +330,40 @@ func (p *formPanel) view(m *Model) string {
 	if p.focus >= p.top+height {
 		p.top = p.focus - height + 1
 	}
-	if p.top > len(p.fields)-1 {
-		p.top = max(0, len(p.fields)-height)
+	if p.top > total-1 {
+		p.top = max(0, total-height)
 	}
-	end := min(len(p.fields), p.top+height)
+	end := min(total, p.top+height)
 
 	lines := make([]string, 0, end-p.top+4)
 	lines = append(lines, header...)
 	for i := p.top; i < end; i++ {
-		f := p.fields[i]
-		lines = append(lines, p.renderField(m, f, i == p.focus))
+		if i >= len(p.fields) {
+			lines = append(lines, p.renderRunRow(m, i == p.focus))
+			continue
+		}
+		lines = append(lines, p.renderField(m, p.fields[i], i == p.focus))
 	}
 	if p.err != "" {
 		lines = append(lines, "", m.th.bannerErr.Render("error: "+p.err))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// renderRunRow draws the row that sends the command. It is styled like a field
+// so the cycle reads as one list, and its hint names the keys that work in every
+// terminal: enter and space.
+func (p *formPanel) renderRunRow(m *Model, focused bool) string {
+	style := m.th.labelBlur
+	if focused {
+		style = m.th.labelFocus
+	}
+	left := padRight("▶ run", 22)
+	hint := "enter send"
+	if !focused {
+		hint = "tab here, then enter"
+	}
+	return style.Render(left) + m.th.dim.Render(hint)
 }
 
 func (p *formPanel) renderField(m *Model, f *formField, focused bool) string {

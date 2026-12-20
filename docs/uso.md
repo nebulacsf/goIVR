@@ -915,8 +915,22 @@ comando y elige widget por tipo (`bool` → interruptor, `string`/`int`/`duratio
 → campo de texto, `stringSlice`/`stringArray` → entrada repetible). Un flag
 nuevo aparece solo, y el formulario muestra la línea `$ goivr <comando> …` que
 va a ejecutar. Los campos vacíos no se envían, así el default de la CLI se
-aplica como si se escribiera en la shell. `ctrl+s` ejecuta; `ctrl+o` abre el
-selector de ficheros en `--file`/`--out`.
+aplica como si se escribiera en la shell. `ctrl+o` abre el selector de ficheros
+en `--file`/`--out`.
+
+Al final de la lista de campos hay una fila `▶ run`, que es una parada más del
+ciclo de foco: se llega con `tab`/`↓` hasta ella (o con `shift+tab`/`↑` desde el
+primer campo, porque el foco envuelve) y se envía con `enter` o `space`. Un
+comando sin flags (`init`, `campaigns`, `stop` sin `--campaign`) abre con esa
+fila ya enfocada, así que basta `enter`. El selector de ficheros usa la misma
+idea con una fila `▶ apply`: `tab` alterna entre la lista y esa fila, y `enter`
+o `space` ahí aplican lo elegido.
+
+`ctrl+s` sigue funcionando como atajo para enviar y para aplicar, pero **no es
+la única vía**: en las terminales con control de flujo activado (`stty ixon`, el
+default de casi todas) `ctrl+s` es XOFF y la tecla ni siquiera llega al
+programa; tmux y screen también la capturan. Si prefieres el atajo, `stty -ixon`
+en la sesión lo arregla; si no, la fila `▶ run` funciona siempre.
 
 ### `run` como proceso hijo
 

@@ -33,6 +33,7 @@ func newCampaignsPanel() *campaignsPanel {
 	cols := columns(
 		"ID", 4,
 		"NAME", 20,
+		"STATUS", 8,
 		"RUN", 6,
 		"LEADS", 7,
 		"PEND", 7,
@@ -81,6 +82,9 @@ func (p *campaignsPanel) help(*Model) screenKeys {
 	b := newBindings()
 	return hints(
 		group(b.Enter, b.Create, b.Delete, b.Import, b.Setup, b.Export, b.Run, b.Stop),
+		group(b.Activate, key.NewBinding(key.WithKeys("N"), key.WithHelp("N", "rename")),
+			key.NewBinding(key.WithKeys("C"), key.WithHelp("C", "clone")),
+			b.Webhooks, b.Runs, b.Maint),
 		group(b.Up, b.Down, b.NewItem, b.Refresh, b.Palette, b.Help, b.Quit),
 	)
 }
@@ -103,7 +107,7 @@ func (p *campaignsPanel) applyData(d campaignsData) {
 			configured = "yes"
 		}
 		rows = append(rows, row(p.cols,
-			itoa64(c.ID), c.Name, runBadge, humanInt(c.Total), humanInt(c.Pending),
+			itoa64(c.ID), c.Name, string(c.Status), runBadge, humanInt(c.Total), humanInt(c.Pending),
 			humanInt(c.InProgress), humanInt(c.Interested), humanInt(c.AnsweredNoDtm),
 			humanInt(c.NoAnswer), humanInt(c.Busy), humanInt(c.Failed),
 			humanInt(c.Calls), humanInt(c.HooksPending+c.HooksDead), configured))
@@ -165,6 +169,36 @@ func (p *campaignsPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 			return nil
 		}
 		return bridgeCmd(m.deps.Bridge, "stop "+name, []string{"stop", "--campaign", name})
+	case key.Matches(k, key.NewBinding(key.WithKeys("N"))):
+		if name == "" {
+			return nil
+		}
+		return m.push(newFormPanel(m, []string{"campaigns", "rename"}, "rename campaign",
+			map[string]string{"campaign": name}))
+	case key.Matches(k, key.NewBinding(key.WithKeys("C"))):
+		if name == "" {
+			return nil
+		}
+		return m.push(newFormPanel(m, []string{"campaigns", "clone"}, "clone campaign",
+			map[string]string{"campaign": name}))
+	case key.Matches(k, key.NewBinding(key.WithKeys("A"))):
+		if name == "" {
+			return nil
+		}
+		return bridgeCmd(m.deps.Bridge, "campaigns archive "+name,
+			[]string{"campaigns", "archive", "--campaign", name})
+	case key.Matches(k, key.NewBinding(key.WithKeys("a"))):
+		if name == "" {
+			return nil
+		}
+		return bridgeCmd(m.deps.Bridge, "campaigns activate "+name,
+			[]string{"campaigns", "activate", "--campaign", name})
+	case key.Matches(k, b.Webhooks):
+		return m.push(newWebhooksPanel(name))
+	case key.Matches(k, b.Runs):
+		return m.push(newRunsPanel(name))
+	case key.Matches(k, b.Maint):
+		return m.push(newMaintenancePanel())
 	}
 	return p.tbl.update(msg)
 }

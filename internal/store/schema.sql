@@ -26,6 +26,11 @@
 -- row, so a campaign can be prepared without originating a single call.
 -- Durations are stored as integer seconds and rebuilt on read; configured_at is
 -- NULL until `goivr setup` writes the row for the first time.
+--
+-- `status` is the campaign lifecycle: ACTIVE (normal) or ARCHIVED (kept for the
+-- record, refused by run and import). `max_attempts` and `retry_outcomes` are
+-- the retry policy applied when a run starts: with max_attempts > 0 the leads in
+-- retry_outcomes whose attempts counter is still below it go back to PENDING.
 CREATE TABLE IF NOT EXISTS campaigns (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     name            TEXT    NOT NULL UNIQUE,
@@ -46,6 +51,9 @@ CREATE TABLE IF NOT EXISTS campaigns (
     ami_user        TEXT    NOT NULL DEFAULT 'goivr',
     ami_secret      TEXT    NOT NULL DEFAULT '',
     configured_at   TEXT,
+    status          TEXT    NOT NULL DEFAULT 'ACTIVE',
+    max_attempts    INTEGER NOT NULL DEFAULT 0,
+    retry_outcomes  TEXT    NOT NULL DEFAULT 'BUSY,NO_ANSWER',
     created_at      TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -149,7 +157,36 @@ CREATE TABLE IF NOT EXISTS run_state (
     in_flight    INTEGER NOT NULL DEFAULT 0,
     slots_used   INTEGER NOT NULL DEFAULT 0,
     max_channels INTEGER NOT NULL DEFAULT 0,
+    run_id       INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (campaign_id, pid)
+);
+
+-- Durable record of every `goivr run`, one row per execution. run_state is the
+-- 5-second heartbeat and is deleted on exit; this table is its archive: it
+-- keeps what happened after the process is gone (who stopped it and why, how
+-- many calls it originated, how many callees pressed 1).
+--
+-- A row with finished_at IS NULL is either a run still dialing or a process
+-- that was killed: the reader tells them apart by comparing heartbeat_at
+-- against the heartbeat TTL and labels the second CRASHED. campaign_name is a
+-- snapshot, like in call_logs and webhook_queue, so the history survives
+-- `campaigns delete`.
+CREATE TABLE IF NOT EXISTS runs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id   INTEGER NOT NULL DEFAULT 0,
+    campaign_name TEXT    NOT NULL DEFAULT '',
+    pid           INTEGER NOT NULL DEFAULT 0,
+    started_at    TEXT    NOT NULL,
+    heartbeat_at  TEXT    NOT NULL,
+    finished_at   TEXT,
+    status        TEXT    NOT NULL DEFAULT 'RUNNING',
+    stop_reason   TEXT    NOT NULL DEFAULT '',
+    stop_by       TEXT    NOT NULL DEFAULT '',
+    originated    INTEGER NOT NULL DEFAULT 0,
+    interested    INTEGER NOT NULL DEFAULT 0,
+    completed     INTEGER NOT NULL DEFAULT 0,
+    cps           REAL    NOT NULL DEFAULT 0,
+    max_channels  INTEGER NOT NULL DEFAULT 0
 );
 
 -- External stop channel: `goivr stop` writes one row per campaign and the `run`
@@ -178,4 +215,5 @@ CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_phone   ON call_logs (campaign
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_due    ON webhook_queue (state, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_lead   ON webhook_queue (lead_id);
 CREATE INDEX IF NOT EXISTS idx_run_state_heartbeat  ON run_state (heartbeat_at);
+CREATE INDEX IF NOT EXISTS idx_runs_campaign_started ON runs (campaign_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_stop_request_at      ON stop_request (requested_at);

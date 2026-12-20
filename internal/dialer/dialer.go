@@ -58,6 +58,10 @@ type Config struct {
 	// ProgressInterval because the log is for a human reading stderr while the
 	// heartbeat is for another process polling every few seconds.
 	HeartbeatInterval time.Duration
+	// RunID is the row in `runs` this process records its history in. Zero
+	// disables the durable counter update: the heartbeat is still written, so
+	// a bare dialer (tests) keeps working without a test run row.
+	RunID int64
 }
 
 func (c *Config) applyDefaults() {
@@ -650,14 +654,19 @@ func (d *Dialer) heartbeatLoop(ctx context.Context) {
 	}
 }
 
-// publishHeartbeat writes the current snapshot to run_state.
+// publishHeartbeat writes the current snapshot to run_state and mirrors the
+// counters into the durable `runs` row of this execution. run_state is the live
+// pair of numbers `status --watch` polls; `runs` keeps them after the process
+// is gone, which is what `goivr runs` prints.
 func (d *Dialer) publishHeartbeat(ctx context.Context) {
 	snap := d.Snapshot()
+	now := time.Now().UTC()
 	err := d.st.UpsertRunState(ctx, store.RunState{
 		CampaignID:  d.current().CampaignID,
 		PID:         d.pid,
+		RunID:       int(d.current().RunID),
 		StartedAt:   d.startedAt,
-		HeartbeatAt: time.Now().UTC(),
+		HeartbeatAt: now,
 		Originated:  int(snap.Originated),
 		Interested:  int(snap.Interested),
 		Completed:   int(snap.Completed),
@@ -667,6 +676,11 @@ func (d *Dialer) publishHeartbeat(ctx context.Context) {
 	})
 	if err != nil {
 		d.log.Debug("dialer: could not write run heartbeat", "err", err)
+	}
+	if runID := d.current().RunID; runID > 0 {
+		if err := d.st.UpdateRunCounters(ctx, runID, int(snap.Originated), int(snap.Interested), int(snap.Completed), now); err != nil {
+			d.log.Debug("dialer: could not update the run counters", "run_id", runID, "err", err)
+		}
 	}
 }
 

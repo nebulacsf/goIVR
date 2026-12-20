@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // CampaignDeleteImpact is what `campaigns delete` reports and what --dry-run
@@ -100,4 +101,47 @@ func (s *Store) DeleteCampaign(ctx context.Context, campaignID int64, force bool
 		return imp, fmt.Errorf("store: delete campaign %d: %w", campaignID, err)
 	}
 	return imp, nil
+}
+
+// RenameCampaign changes the name of a campaign. call_logs and webhook_queue
+// keep the campaign_name snapshot they were written with: the rename changes
+// which campaign is alive, it does not rewrite the audit trail, so a historical
+// row keeps the name the campaign had when the call happened. Lists and leads
+// are untouched: they hang off the id, not the name.
+func (s *Store) RenameCampaign(ctx context.Context, campaignID int64, to string) error {
+	to = strings.TrimSpace(to)
+	if to == "" {
+		return errors.New("store: campaign name is required")
+	}
+	if _, err := s.CampaignByName(ctx, to); err == nil {
+		return fmt.Errorf("store: campaign %q already exists", to)
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE campaigns SET name = ? WHERE id = ?`, to, campaignID)
+	if err != nil {
+		return fmt.Errorf("store: rename campaign %d: %w", campaignID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetCampaignStatus writes the lifecycle state of a campaign. Archiving keeps
+// every list, lead and log row: it only refuses to dial and to accept new
+// imports, which is what `run` and `import` check.
+func (s *Store) SetCampaignStatus(ctx context.Context, campaignID int64, status CampaignStatus) error {
+	if !status.Valid() {
+		return fmt.Errorf("store: unknown campaign status %q (valid: ACTIVE, ARCHIVED)", status)
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE campaigns SET status = ? WHERE id = ?`,
+		string(status), campaignID)
+	if err != nil {
+		return fmt.Errorf("store: set campaign %d status: %w", campaignID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }

@@ -32,6 +32,13 @@ type bindings struct {
 	Filter   key.Binding
 	Reset    key.Binding
 	SetState key.Binding
+	Webhooks key.Binding
+	Runs     key.Binding
+	Maint    key.Binding
+	Retry    key.Binding
+	Backup   key.Binding
+	Prune    key.Binding
+	Flush    key.Binding
 }
 
 func newBindings() bindings {
@@ -60,6 +67,13 @@ func newBindings() bindings {
 		Filter:   key.NewBinding(key.WithKeys("f"), key.WithHelp("f", "filters")),
 		Reset:    key.NewBinding(key.WithKeys("X"), key.WithHelp("X", "reset")),
 		SetState: key.NewBinding(key.WithKeys("S"), key.WithHelp("S", "set state")),
+		Webhooks: key.NewBinding(key.WithKeys("w"), key.WithHelp("w", "webhooks")),
+		Runs:     key.NewBinding(key.WithKeys("u"), key.WithHelp("u", "runs")),
+		Maint:    key.NewBinding(key.WithKeys("m"), key.WithHelp("m", "maintenance")),
+		Retry:    key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "retry dead")),
+		Backup:   key.NewBinding(key.WithKeys("b"), key.WithHelp("b", "backup")),
+		Prune:    key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "prune dry-run")),
+		Flush:    key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "flush now")),
 	}
 }
 

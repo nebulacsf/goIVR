@@ -36,7 +36,7 @@ detalle de configuración, ver [configuracion.md](configuracion.md); para el dis
 | `phone X matches N leads in campaign Y` en `set-state` | con dedup por lista el mismo número puede estar en varias listas | añadir `--list <nombre>` o usar `--lead-id` |
 | `no usable phone numbers found` | CSV con cabecera rara o números por debajo de `--min-digits` | `goivr import … --dry-run --min-digits 3` para ver qué se descarta |
 | Prefijo con espacios en el canal | `--number-prefix ' 69 '` en versiones anteriores a `setup` | ya se normaliza; comprueba con `setup --dry-run` |
-| Webhooks en `DEAD` | endpoint caído más de 5 intentos | revisar `last_error`; reencolar con el `UPDATE` de abajo |
+| Webhooks en `DEAD` | endpoint caído más de 5 intentos | `goivr webhooks --state DEAD` para ver `last_error`; `goivr webhooks retry --campaign x` y `goivr webhooks flush --campaign x` |
 | `database is locked` | dos procesos escribiendo en la misma base sin WAL | asegurar `journal_mode=WAL`; un solo `run` por campaña |
 
 ## Diagnóstico en Asterisk
@@ -204,19 +204,16 @@ sqlite3 goivr.db "SELECT phone, last_uniqueid FROM leads WHERE state='FAILED' LI
 sqlite3 goivr.db "SELECT phone, outcome, hangup_cause, finished_at
                   FROM call_logs ORDER BY id DESC LIMIT 20;"
 
-# webhooks muertos y su error
+# webhooks muertos y su error  →  goivr webhooks --state DEAD --limit 20
 sqlite3 goivr.db "SELECT id, phone, attempts, last_error FROM webhook_queue WHERE state='DEAD';"
 
-# cola pendiente
+# cola pendiente  →  goivr db status
 sqlite3 goivr.db "SELECT state, COUNT(*) FROM webhook_queue GROUP BY state;"
 
-# reencolar a mano los muertos (tras arreglar el endpoint)
-sqlite3 goivr.db "UPDATE webhook_queue
-                  SET state='PENDING', attempts=0,
-                      next_attempt_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
-                  WHERE state='DEAD';"
+# reencolar los muertos (tras arreglar el endpoint)
+#   →  goivr webhooks retry --campaign <nombre>  &&  goivr webhooks flush --campaign <nombre>
 
-# devolver a PENDING un lead concreto para volver a marcarlo
+# devolver a PENDING un lead concreto para volver a marcarlo  →  goivr set-state
 sqlite3 goivr.db "UPDATE leads SET state='PENDING' WHERE phone='5551234567';"
 
 # comprobar que el índice de claim se usa

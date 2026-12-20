@@ -14,11 +14,14 @@ goivr [--db ruta] <comando> [flags]
 | --- | --- | --- |
 | `init` | Crea el fichero SQLite y aplica el esquema (idempotente) | `goivr init` |
 | `import` | Carga números desde uno o varios CSV en una **lista** de la campaña; avisa si ya están en otra lista `ACTIVE` | `goivr import --campaign promo --list 2026-06-01 --create-list --file leads.csv` |
-| `setup` | Guarda **toda** la configuración de la campaña sin marcar; si hay un `run` vivo avisa de qué campos se aplican en caliente y cuáles exigen reiniciar | `goivr setup --campaign promo --trunk PJSIP/troncal_salida --cps 5` |
+| `setup` | Guarda **toda** la configuración de la campaña sin marcar; si hay un `run` vivo avisa de qué campos se aplican en caliente y cuáles exigen reiniciar. `--max-attempts` / `--retry-outcomes` definen la política de reintentos | `goivr setup --campaign promo --trunk PJSIP/troncal_salida --cps 5` |
 | `run` | Marca los leads `PENDING` de las listas `ACTIVE` con la configuración guardada y entrega los webhooks. Se niega si otro `run` está marcando esa campaña (`--allow-duplicate-run` lo fuerza) o si no hay ninguna lista `ACTIVE` | `goivr run --campaign promo --yes` |
 | `stop` | Detiene desde fuera un `run` en marcha: escribe la marca de parada y espera el drenado | `goivr stop --campaign promo` |
 | `status` | Progreso de **una** campaña (contadores por estado), canales vivos y desglose por lista; `--watch` lo refresca | `goivr status --campaign promo --watch` |
-| `campaigns` | Todas las campañas con leads, llamadas, marca 1 y webhooks; subcomandos `create`, `delete` | `goivr campaigns` |
+| `campaigns` | Todas las campañas con estado, contadores y última ejecución; subcomandos `create`, `delete`, `rename`, `clone`, `archive`, `activate` | `goivr campaigns` |
+| `runs` | Historial de ejecuciones (`goivr run`), una fila por ejecución con estado derivado y contadores; `runs show --id` da el detalle | `goivr runs --campaign promo` |
+| `webhooks` | Cola de webhooks con intentos y último error; subcomandos `retry`, `purge`, `flush` | `goivr webhooks --state DEAD` |
+| `db` | Mantenimiento del fichero SQLite: `status`, `check`, `backup`, `prune`, `vacuum` | `goivr db backup --out copia.db` |
 | `lists` | Listas de una campaña con estado, origen y contadores; subcomandos `create`, `pause`, `activate`, `archive`, `delete` | `goivr lists --campaign promo` |
 | `leads` | Leads de una campaña, filtrables por lista, estado y teléfono | `goivr leads --campaign promo --list 2026-06-01 --state PENDING` |
 | `calls` | Intentos de llamada (`call_logs`), el más reciente primero | `goivr calls --phone 600111222` |
@@ -208,6 +211,82 @@ goivr set-state --lead-id 42 --state NO_ANSWER --dry-run
 ambigua, así que usa `--lead-id` cuando el número aparezca repetido. Los estados
 transitorios (`DIALING`, `RINGING`, `IN_CALL`) **no** se pueden asignar a mano:
 los escribe solo el correlador AMI.
+
+## `campaigns` — ciclo de vida
+
+Una campaña existe en dos estados: `ACTIVE` (se puede marcar e importar) y
+`ARCHIVED` (se conserva todo, pero `run` e `import` la rechazan). Archivar no
+borra listas, leads, `call_logs` ni `webhook_queue`: solo la retira de servicio.
+
+| Subcomando | Qué hace |
+| --- | --- |
+| `campaigns create --campaign <n>` | Crea la fila vacía; después hay que pasar por `setup` |
+| `campaigns rename --campaign <n> --to <nuevo>` | Cambia solo el nombre; falla si el destino existe |
+| `campaigns clone --campaign <n> --to <nuevo>` | Copia la configuración en una campaña nueva y **vacía** (ni listas ni leads) |
+| `campaigns archive --campaign <n>` | Pasa a `ARCHIVED`; se niega si hay un `run` vivo |
+| `campaigns activate --campaign <n>` | Vuelve a `ACTIVE` |
+| `campaigns delete --campaign <n>` | Borra listas y leads; conserva `call_logs` y webhooks |
+
+```bash
+goivr campaigns archive --campaign promo-enero --dry-run
+goivr campaigns archive --campaign promo-enero
+goivr campaigns clone --campaign promo --to promo-verano
+```
+
+El listado añade las columnas `STATUS` y `LAST_RUN` (inicio de la última
+ejecución y su estado).
+
+## `runs` — historial de ejecuciones
+
+Cada `goivr run` escribe una fila durable en `runs` con su inicio, su fin, los
+contadores que publicó el dialer y cómo terminó. El estado de una fila que nunca
+se cerró es **derivado**: si su latido tiene más de 15 s, el proceso murió y se
+muestra `CRASHED`.
+
+```bash
+goivr runs                                  # todas, la más reciente primero
+goivr runs --campaign promo --limit 20
+goivr runs --status CRASHED
+goivr runs show --id 12                     # detalle + ventana de call_logs
+```
+
+Estados: `RUNNING`, `COMPLETED`, `STOPPED`, `FAILED`, `CRASHED`. El motivo de
+parada y quién la pidió (`--requested-by` de `goivr stop`) quedan guardados en
+la fila, así que la historia no depende de `run_state`, que se borra al salir.
+
+## `webhooks` — la cola de entrega
+
+```bash
+goivr webhooks --state DEAD          # por defecto: PENDING, SENDING y DEAD
+goivr webhooks --campaign promo --limit 100
+goivr webhooks retry --campaign promo --dry-run
+goivr webhooks retry --id 42 --id 43
+goivr webhooks flush --campaign promo --timeout 60s
+goivr webhooks purge --state SENT --older-than 720h --dry-run
+```
+
+- `webhooks retry` devuelve los jobs `DEAD` a `PENDING` (intentos a 0,
+  `next_attempt_at` = ahora). La selección es **siempre explícita**: `--campaign`
+  o `--id`. `last_error` se conserva para que la tabla siga explicando el fallo.
+- `webhooks flush` arranca el mismo dispatcher que usa `run` y entrega lo que
+  esté due ahora mismo, sin Asterisk. Antes resetea los `SENDING` huérfanos.
+- `webhooks purge` borra solo `SENT`/`DEAD` y exige `--older-than`. `PENDING` y
+  `SENDING` se rechazan: esos jobs se los deben a un lead que pulsó 1.
+
+## `db` — mantenimiento del fichero
+
+```bash
+goivr db status                      # tamaño, páginas libres, filas por tabla
+goivr db check                       # quick_check + esquema + claves foráneas
+goivr db backup --out copia.db       # VACUUM INTO, nunca sobreescribe
+goivr db prune --calls-before 720h --dry-run
+goivr db prune --calls-before 720h --yes
+goivr db vacuum                      # devuelve las páginas libres
+```
+
+`db prune` sin ningún umbral no hace nada: hay que nombrar `--calls-before`,
+`--webhooks-before` o `--runs-before`. Primero imprime el recuento y solo borra
+con `--yes`. Nunca toca leads, campañas ni listas.
 
 ## Recetas
 

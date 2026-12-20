@@ -54,6 +54,28 @@ Las campañas se crean y se borran con `goivr campaigns create --campaign <name>
 copia. El borrado se niega si hay un `run` vivo y, sin `--force`, si quedan
 leads `INTERESTED_1`.
 
+Administración del día a día:
+
+```bash
+goivr campaigns archive --campaign promo        # retirar de servicio sin borrar nada
+goivr campaigns clone --campaign promo --to promo-2   # misma config, campaña vacía
+goivr runs --campaign promo                     # historial de ejecuciones
+goivr runs show --id 12                         # qué produjo esa ejecución
+goivr webhooks --state DEAD                     # leads que pulsaron 1 y no se entregaron
+goivr webhooks retry --campaign promo           # devolverlos a la cola
+goivr webhooks flush --campaign promo           # entregarlos ahora, sin Asterisk
+goivr db status                                 # tamaño, páginas libres, filas
+goivr db backup --out copia.db                  # copia consistente (VACUUM INTO)
+goivr db prune --calls-before 720h --dry-run    # retención con umbral explícito
+```
+
+Una campaña `ARCHIVED` conserva listas, leads e historial pero `run` e `import`
+la rechazan hasta `campaigns activate`. Cada `goivr run` deja una fila durable en
+`runs` (inicio, fin, contadores y motivo de parada), así que la historia no se
+pierde al reiniciar. `setup --max-attempts N --retry-outcomes BUSY,NO_ANSWER`
+activa la política de reintentos: cada arranque de `run` devuelve a `PENDING` los
+leads en esos estados con intentos disponibles (`0`, el default, no reintenta).
+
 ## Quickstart
 
 ```bash

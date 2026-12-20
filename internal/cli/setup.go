@@ -33,6 +33,11 @@ func setupDefaults() store.Campaign {
 		DrainTimeout: 60 * time.Second,
 		CallTimeout:  120 * time.Second,
 		HookWorkers:  4,
+		Status:       store.CampaignStatusActive,
+		// The retry policy is off by default and the outcomes are the two
+		// failures a second pass can win: BUSY and NO_ANSWER.
+		MaxAttempts:   0,
+		RetryOutcomes: []store.LeadState{store.StateBusy, store.StateNoAnswer},
 		AMI: store.AMIConfig{
 			Host: "127.0.0.1",
 			Port: 5038,
@@ -62,6 +67,9 @@ func newSetupCmd(a *app) *cobra.Command {
 		amiPort   int
 		amiUser   string
 		amiSecret string
+
+		maxAttempts   int
+		retryOutcomes string
 
 		dryRun bool
 	)
@@ -162,6 +170,16 @@ $GOIVR_AMI_SECRET, and --ami-secret defaults to that variable too.`,
 			if changed("ami-secret") {
 				cfg.AMI.Secret = amiSecret
 			}
+			if changed("max-attempts") {
+				cfg.MaxAttempts = maxAttempts
+			}
+			if changed("retry-outcomes") {
+				states, err := store.ParseRetryOutcomes(retryOutcomes)
+				if err != nil {
+					return err
+				}
+				cfg.RetryOutcomes = states
+			}
 
 			// Normalisation and validation happen before anything is written.
 			cfg.Trunk = strings.TrimSpace(cfg.Trunk)
@@ -208,6 +226,30 @@ $GOIVR_AMI_SECRET, and --ami-secret defaults to that variable too.`,
 			}
 			if cfg.CallTimeout < 0 {
 				return fmt.Errorf("--call-timeout must be >= 0")
+			}
+			if cfg.MaxAttempts < 0 {
+				return fmt.Errorf("--max-attempts must be >= 0 (0 disables retrying)")
+			}
+			// INTERESTED_1 and ANSWERED_NO_DTMF are terminal verdicts about the
+			// callee, not failed attempts: retrying them would call somebody
+			// who already said yes, or somebody who already picked up.
+			for _, st := range cfg.RetryOutcomes {
+				switch st {
+				case store.StateInterested:
+					return fmt.Errorf("INTERESTED_1 cannot be a retry outcome: those leads already pressed 1")
+				case store.StateAnswered:
+					return fmt.Errorf("ANSWERED_NO_DTMF cannot be a retry outcome: those callees already answered")
+				case store.StatePending:
+					return fmt.Errorf("PENDING cannot be a retry outcome: those leads are already queued")
+				}
+				for _, transient := range store.TransientStates {
+					if st == transient {
+						return fmt.Errorf("%s cannot be a retry outcome: it belongs to the AMI correlator", st)
+					}
+				}
+			}
+			if cfg.MaxAttempts > 0 && len(cfg.RetryOutcomes) == 0 {
+				return fmt.Errorf("--max-attempts needs at least one --retry-outcomes state (e.g. --retry-outcomes BUSY,NO_ANSWER)")
 			}
 
 			out := cmd.OutOrStdout()
@@ -283,6 +325,10 @@ $GOIVR_AMI_SECRET, and --ami-secret defaults to that variable too.`,
 	cmd.Flags().StringVar(&amiUser, "ami-user", "goivr", "Asterisk manager user")
 	cmd.Flags().StringVar(&amiSecret, "ami-secret", os.Getenv("GOIVR_AMI_SECRET"),
 		"Asterisk manager secret, stored in the database (defaults to $GOIVR_AMI_SECRET)")
+	cmd.Flags().IntVar(&maxAttempts, "max-attempts", 0,
+		"total attempts a lead may have; 0 disables retrying (the states to retry are set by --retry-outcomes)")
+	cmd.Flags().StringVar(&retryOutcomes, "retry-outcomes", "BUSY,NO_ANSWER",
+		"comma separated states a run start sends back to PENDING while attempts < --max-attempts")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the configuration that would be stored and exit")
 
 	return cmd
@@ -310,7 +356,20 @@ func printCampaignConfig(out io.Writer, c *store.Campaign, header string) {
 	if header != "" {
 		fmt.Fprintf(out, "configuration %s:\n", header)
 	}
+	status := c.Status
+	if status == "" {
+		status = store.CampaignStatusActive
+	}
+	retry := store.FormatRetryOutcomes(c.RetryOutcomes)
+	if retry == "" {
+		retry = "none"
+	}
+	attempts := fmt.Sprintf("%d", c.MaxAttempts)
+	if c.MaxAttempts <= 0 {
+		attempts = "0 (retrying disabled)"
+	}
 	fmt.Fprintf(out, "  trunk:           %s\n", c.Trunk)
+	fmt.Fprintf(out, "  status:          %s\n", status)
 	fmt.Fprintf(out, "  context:         %s\n", c.Context)
 	fmt.Fprintf(out, "  exten:           %s\n", c.Exten)
 	fmt.Fprintf(out, "  cps:             %.2f\n", c.CPS)
@@ -323,6 +382,8 @@ func printCampaignConfig(out io.Writer, c *store.Campaign, header string) {
 	fmt.Fprintf(out, "  webhook:         %s\n", webhook)
 	fmt.Fprintf(out, "  webhook-workers: %d\n", c.HookWorkers)
 	fmt.Fprintf(out, "  ami:             %s@%s:%d secret=%s\n", c.AMI.User, c.AMI.Host, c.AMI.Port, maskSecret(c.AMI.Secret))
+	fmt.Fprintf(out, "  max-attempts:    %s\n", attempts)
+	fmt.Fprintf(out, "  retry-outcomes:  %s\n", retry)
 	if c.ConfiguredAt != nil {
 		fmt.Fprintf(out, "  configured-at:   %s\n", formatTime(*c.ConfiguredAt))
 	}

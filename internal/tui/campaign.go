@@ -78,6 +78,12 @@ type callsData struct {
 	rows []store.CallLogRow
 }
 
+// runsData is one refresh of the Runs tab: the durable execution history of
+// this campaign, the same rows `goivr runs --campaign` prints.
+type runsData struct {
+	rows []store.Run
+}
+
 // campaignData is the Config tab's read: the stored campaign row plus its
 // active list count, which is the one thing that decides whether `run` can
 // start at all.
@@ -93,10 +99,11 @@ const (
 	tabLists
 	tabLeads
 	tabCalls
+	tabRuns
 	tabConfig
 )
 
-var campaignTabNames = []string{"Overview", "Lists", "Leads", "Calls", "Config"}
+var campaignTabNames = []string{"Overview", "Lists", "Leads", "Calls", "Runs", "Config"}
 
 // campaignPanel is everything about one campaign: its live counters, its
 // lists, its leads, its call log and its stored configuration. It is where the
@@ -131,6 +138,14 @@ type campaignPanel struct {
 	callPhone   string
 	callSince   string
 	callLimit   int
+
+	// runs is the execution history of this campaign. It reads the same rows
+	// `goivr runs --campaign` prints, so the tab and the command agree.
+	runs     tableView
+	runCols  []table.Column
+	runRows  []store.Run
+	runState string
+	runLimit int
 
 	config campaignData
 }
@@ -171,17 +186,31 @@ func newCampaignPanel(name string) *campaignPanel {
 		"NAME", 18,
 		"LIST", 16,
 	)
+	runCols := columns(
+		"ID", 6,
+		"STATUS", 10,
+		"STARTED", 19,
+		"DUR", 8,
+		"ORIG", 7,
+		"1", 6,
+		"DONE", 7,
+		"PID", 7,
+		"REASON", 30,
+	)
 	p := &campaignPanel{
 		name:      name,
 		listCols:  listCols,
 		leadCols:  leadCols,
 		callCols:  callCols,
+		runCols:   runCols,
 		leadLimit: 50,
 		callLimit: 100,
+		runLimit:  50,
 	}
 	p.lists = newTableView(listCols, "this campaign has no lists yet: press n to import a CSV into one")
 	p.leads = newTableView(leadCols, "no leads match the current filters: press f to clear them")
 	p.calls = newTableView(callCols, "no calls logged for the current filters")
+	p.runs = newTableView(runCols, "no executions recorded yet: each `goivr run` writes one row here")
 	return p
 }
 
@@ -213,6 +242,11 @@ func (p *campaignPanel) helpForTab() screenKeys {
 	case tabCalls:
 		return hints(
 			group(b.Enter),
+			group(b.Tab, b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
+		)
+	case tabRuns:
+		return hints(
+			group(b.Stop, b.Enter, b.Filter),
 			group(b.Tab, b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
 		)
 	case tabConfig:
@@ -285,6 +319,19 @@ func (p *campaignPanel) refresh(m *Model) tea.Cmd {
 				Limit:      p.callLimit,
 			})
 			return callsData{rows: rows}, err
+		})
+	case tabRuns:
+		return fetch("campaign-runs", func(ctx context.Context) (runsData, error) {
+			c, err := m.deps.Store.CampaignByName(ctx, p.name)
+			if err != nil {
+				return runsData{}, err
+			}
+			f := store.RunFilter{CampaignID: c.ID, Limit: p.runLimit}
+			if p.runState != "" {
+				f.Status = store.RunStatus(strings.ToUpper(strings.TrimSpace(p.runState)))
+			}
+			rows, err := m.deps.Store.ListRuns(ctx, f, time.Now().UTC(), m.deps.HeartbeatTTL)
+			return runsData{rows: rows}, err
 		})
 	default:
 		return fetch("campaign-config", func(ctx context.Context) (campaignData, error) {
@@ -511,6 +558,9 @@ func (p *campaignPanel) handleData(m *Model, d dataMsg) tea.Cmd {
 	case "campaign-calls":
 		rows, _ := d.data.(callsData)
 		p.applyCalls(rows.rows)
+	case "campaign-runs":
+		rows, _ := d.data.(runsData)
+		p.applyRuns(rows.rows, m.deps.HeartbeatTTL)
 	case "campaign-config":
 		p.config, _ = d.data.(campaignData)
 	}
@@ -555,6 +605,54 @@ func (p *campaignPanel) applyCalls(rows []store.CallLogRow) {
 	p.calls.setRows(out, ids)
 }
 
+func (p *campaignPanel) applyRuns(rows []store.Run, ttl time.Duration) {
+	now := time.Now().UTC()
+	p.runRows = rows
+	out := make([]table.Row, 0, len(rows))
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		reason := r.StopReason
+		if r.StopBy != "" {
+			reason += " (" + r.StopBy + ")"
+		}
+		out = append(out, row(p.runCols,
+			itoa64(r.ID), string(r.EffectiveStatus(now, ttl)), formatTS(r.StartedAt),
+			formatAge(r.Duration(now)), humanInt(r.Originated), humanInt(r.Interested),
+			humanInt(r.Completed), itoa(r.PID), reason))
+		ids = append(ids, itoa64(r.ID))
+	}
+	p.runs.setRows(out, ids)
+}
+
+func (p *campaignPanel) runFilterLine() string {
+	status := p.runState
+	if status == "" {
+		status = "any"
+	}
+	return "filters: status=" + status + " limit=" + itoa(p.runLimit) +
+		" rows=" + itoa(p.runs.rowCount()) +
+		"   (f) status  (x) stop the campaign  (enter) detail"
+}
+
+func (p *campaignPanel) runsAction(m *Model, k tea.KeyMsg, b bindings) (tea.Cmd, bool) {
+	switch {
+	case key.Matches(k, b.Stop):
+		return bridgeCmd(m.deps.Bridge, "stop "+p.name, []string{"stop", "--campaign", p.name}), true
+	case key.Matches(k, b.Filter):
+		return m.push(newPromptPanel("run status (RUNNING, COMPLETED, STOPPED, FAILED, CRASHED; empty = any)",
+			"COMPLETED", p.runState, func(mm *Model, v string) tea.Cmd {
+				p.runState = v
+				return p.refresh(mm)
+			})), true
+	case key.Matches(k, b.Enter):
+		if id := p.runs.selectedID(); id != "" {
+			return bridgeCmd(m.deps.Bridge, "runs show "+id, []string{"runs", "show", "--id", id}), true
+		}
+		return nil, true
+	}
+	return nil, false
+}
+
 // activeTable is the table the current tab scrolls.
 func (p *campaignPanel) activeTable() *tableView {
 	switch p.tab {
@@ -564,6 +662,8 @@ func (p *campaignPanel) activeTable() *tableView {
 		return &p.leads
 	case tabCalls:
 		return &p.calls
+	case tabRuns:
+		return &p.runs
 	}
 	return nil
 }
@@ -600,6 +700,8 @@ func (p *campaignPanel) tabAction(m *Model, k tea.KeyMsg) (tea.Cmd, bool) {
 		return p.leadsAction(m, k, b)
 	case tabCalls:
 		return p.callsAction(m, k, b)
+	case tabRuns:
+		return p.runsAction(m, k, b)
 	case tabConfig:
 		return p.configAction(m, k, b)
 	}
@@ -832,6 +934,9 @@ func (p *campaignPanel) view(m *Model) string {
 	case tabCalls:
 		p.calls.resize(m.bodyWidth(), m.bodyHeight()-2)
 		body = m.th.dim.Render(p.callFilterLine()) + "\n" + p.calls.view(m)
+	case tabRuns:
+		p.runs.resize(m.bodyWidth(), m.bodyHeight()-2)
+		body = m.th.dim.Render(p.runFilterLine()) + "\n" + p.runs.view(m)
 	case tabConfig:
 		body = p.configView(m)
 	}

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os/signal"
@@ -72,6 +73,11 @@ type statusView struct {
 	// only dials ACTIVE lists: PENDING leads parked in PAUSED ones make the run
 	// end while the counters still show PENDING > 0.
 	Lists []store.ListSummary
+
+	// LastRun is the most recent execution of the campaign, live or finished.
+	// It is the durable counterpart of Runs, which only exists while a process
+	// is alive: `goivr runs` prints the same row with the whole history.
+	LastRun *store.Run
 
 	Now time.Time
 }
@@ -172,6 +178,15 @@ once, on exit.`,
 				if finalized < 0 {
 					finalized = 0
 				}
+				// The durable history is best-effort: a database that never ran
+				// (or a row pruned by `db prune`) must not break the dashboard.
+				lastRun, err := st.LastRun(commandContext(cmd), c.ID)
+				if err != nil {
+					if !errors.Is(err, store.ErrNotFound) {
+						a.log.Debug("could not read the last run", "err", err)
+					}
+					lastRun = nil
+				}
 				v := statusView{
 					Campaign:     c,
 					Stats:        stats,
@@ -186,6 +201,7 @@ once, on exit.`,
 					HooksPending: pendingHooks,
 					HooksDead:    deadHooks,
 					Lists:        lists,
+					LastRun:      lastRun,
 					Now:          now,
 				}
 				next := &statusSample{at: now, originated: freshOriginated(runs, now), finalized: finalized}
@@ -384,6 +400,9 @@ func buildStatusLines(v statusView, width int) []string {
 		name, c.ID, c.CreatedAt.Format("15:04:05Z"), v.Now.Format("15:04:05Z")), width))
 	lines = append(lines, truncate(fmt.Sprintf("Config: CPS=%.1f (obs: %s) │ MaxCh=%d │ Batch=%d │ Timeout=%s │ %s",
 		c.CPS, observedCPS(v), c.MaxChannels, batchSize(c), formatSeconds(c.CallTimeout), runSummary(v)), width))
+	if last := lastRunLine(v); last != "" {
+		lines = append(lines, truncate(last, width))
+	}
 	lines = append(lines, "")
 
 	// --- progress ---------------------------------------------------------
@@ -540,8 +559,35 @@ func statusWarnings(v statusView, live, cap int) []string {
 	return out
 }
 
+// lastRunLine renders the durable record of the most recent execution, which is
+// what `goivr runs` prints in full. It is empty when the campaign never ran, so
+// the header keeps its shape on a fresh database.
+func lastRunLine(v statusView) string {
+	r := v.LastRun
+	if r == nil {
+		return ""
+	}
+	status := r.EffectiveStatus(v.Now, runHeartbeatTTL)
+	statusText := string(status)
+	if status == store.RunRunning && r.Status != store.RunRunning {
+		statusText = string(r.Status)
+	}
+	parts := []string{
+		fmt.Sprintf("Last run: #%d %s", r.ID, statusText),
+		fmt.Sprintf("started %s", r.StartedAt.Format("15:04:05Z")),
+		fmt.Sprintf("dur %s", r.Duration(v.Now).Round(time.Second)),
+		fmt.Sprintf("originated %s", humanCount(r.Originated)),
+		fmt.Sprintf("pressed1 %s", humanCount(r.Interested)),
+	}
+	if r.StopReason != "" {
+		parts = append(parts, "reason: "+r.StopReason)
+	}
+	return strings.Join(parts, " │ ")
+}
+
 // runSummary renders the PID block of the header: one process, several of them,
-// or none at all.
+// or none at all. The durable run id travels with the PID so the header and
+// `goivr runs` can be matched by eye.
 func runSummary(v statusView) string {
 	if len(v.Runs) == 0 {
 		return "PID=— (no live run)"

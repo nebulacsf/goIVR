@@ -82,6 +82,13 @@ it must not burn the rest of the lead list.`,
 				return fmt.Errorf("campaign %q has no configuration yet: run `goivr setup --campaign %s --trunk <trunk> ...` before dialing",
 					camp.Name, camp.Name)
 			}
+			// Archived is the one lifecycle state that must refuse to dial: the
+			// campaign is kept for the record and reading it still works, but a
+			// run would resurrect a campaign the operator retired.
+			if camp.Status == store.CampaignStatusArchived {
+				return fmt.Errorf("campaign %q is ARCHIVED: activate it first with `goivr campaigns activate --campaign %s`",
+					camp.Name, camp.Name)
+			}
 			// The stored secret wins; the environment variable stays as a
 			// fallback so units that already export it keep working.
 			amiSecret := camp.AMI.Secret
@@ -187,6 +194,49 @@ it must not burn the rest of the lead list.`,
 			startedAt := time.Now().UTC()
 			ctx, stopRun := context.WithCancel(sigCtx)
 			defer stopRun()
+
+			// One durable row per execution, opened before anything is dialed so
+			// the history exists even when the run aborts on its first call. It
+			// also closes the orphaned rows of this campaign (a process that was
+			// killed leaves finished_at NULL) as CRASHED.
+			runRow, orphans, err := st.BeginRun(commandContext(cmd), camp, os.Getpid(),
+				dialCfg.CPS, dialCfg.MaxChannels, startedAt, runHeartbeatTTL)
+			if err != nil {
+				return err
+			}
+			if orphans > 0 {
+				a.log.Warn("executions left open by a dead process were closed as CRASHED", "count", orphans)
+			}
+			dialCfg.RunID = runRow.ID
+			// finish records how this execution ended. It is called on the happy
+			// path and, through the deferred fallback below, on every early
+			// return, so no exit can leave the row open claiming to be RUNNING.
+			var (
+				liveDialer *dialer.Dialer
+				runClosed  bool
+			)
+			finish := func(status store.RunStatus, reason, by string) {
+				if runClosed {
+					return
+				}
+				runClosed = true
+				outcome := store.RunOutcome{Status: status, StopReason: reason, StopBy: by, FinishedAt: time.Now().UTC()}
+				if liveDialer != nil {
+					o, i, c := liveDialer.Stats()
+					outcome.Originated, outcome.Interested, outcome.Completed = int(o), int(i), int(c)
+				}
+				finCtx, cancelFin := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancelFin()
+				if err := st.FinishRun(finCtx, runRow.ID, outcome); err != nil {
+					a.log.Debug("could not close the run row", "run_id", runRow.ID, "err", err)
+				}
+			}
+			defer func() {
+				if !runClosed {
+					finish(store.RunFailed, "aborted before dialing", "")
+				}
+			}()
+
 			// A mark left behind by a previous run must not abort this one.
 			if err := st.ClearStopRequest(ctx, camp.ID); err != nil {
 				a.log.Debug("could not clear a stale stop request", "err", err)
@@ -207,6 +257,22 @@ it must not burn the rest of the lead list.`,
 			}
 			if reverted > 0 {
 				a.log.Warn("leads left mid-call by a previous run were reverted to PENDING", "count", reverted)
+			}
+			// Retry policy: with max_attempts > 0 the leads that ended BUSY or
+			// NO_ANSWER without spending their budget go back to the queue, so
+			// the next pass of this run dials them again. The backoff is "one
+			// execution", which needs no per-lead clock.
+			if camp.MaxAttempts > 0 && len(camp.RetryOutcomes) > 0 {
+				retried, rerr := st.RevertRetryable(ctx, camp.ID, camp.RetryOutcomes, camp.MaxAttempts,
+					time.Now().UTC().Add(-runHeartbeatTTL))
+				if rerr != nil {
+					return rerr
+				}
+				if retried > 0 {
+					a.log.Info("retry policy applied: leads back in the queue",
+						"count", retried, "max_attempts", camp.MaxAttempts,
+						"outcomes", store.FormatRetryOutcomes(camp.RetryOutcomes))
+				}
 			}
 			if _, err := st.ResetStaleWebhooks(ctx, camp.ID); err != nil {
 				a.log.Warn("could not reset stale webhook jobs", "err", err)
@@ -249,6 +315,7 @@ it must not burn the rest of the lead list.`,
 				return err
 			}
 			d.SetWebhookURL(camp.WebhookURL)
+			liveDialer = d
 
 			// From here on the run is silent unless --debug or --log-level asks
 			// otherwise: the review above is the whole output of a normal run.
@@ -281,12 +348,19 @@ it must not burn the rest of the lead list.`,
 						final.NoAnswer, final.Busy, final.Failed)
 				}
 			}
+			// How this execution ended: derived from the same facts the operator
+			// sees, never guessed. The stop mark is read before it is cleared,
+			// because it is the only place that knows who asked for the stop.
+			stopBy, _ := stopInfoFor(st, camp.ID, startedAt)
 			// The mark was consumed: leaving it would stop the next run.
 			clearCtx, cancelClear := context.WithTimeout(context.Background(), 5*time.Second)
 			if err := st.ClearStopRequest(clearCtx, camp.ID); err != nil {
 				a.log.Debug("could not clear the consumed stop request", "err", err)
 			}
 			cancelClear()
+
+			status, reason := runOutcome(runErr, ctx.Err(), stopBy, "")
+			finish(status, reason, stopBy)
 			if runErr != nil {
 				return runErr
 			}
@@ -300,6 +374,49 @@ it must not burn the rest of the lead list.`,
 		"start even when another run is already dialing this campaign (duplicates calls; --max-channels stays per process)")
 
 	return cmd
+}
+
+// stopInfoFor reads the stop mark of a campaign and reports who asked for it
+// and why. Only a mark issued after startedAt belongs to this run: a row left
+// behind by a killed process is ignored, exactly like watchStopRequest does.
+func stopInfoFor(st *store.Store, campaignID int64, startedAt time.Time) (by, reason string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	reqs, err := st.ListStopRequests(ctx, campaignID)
+	if err != nil {
+		return "", ""
+	}
+	for _, r := range reqs {
+		if r.RequestedAt.After(startedAt) {
+			return r.RequestedBy, r.Reason
+		}
+	}
+	return "", ""
+}
+
+// runOutcome turns the facts of a finished run into the status and the reason
+// recorded in `runs`. It is a pure function of the error, the context state and
+// the stop mark, so the history can never disagree with the exit code.
+func runOutcome(runErr, ctxErr error, stopBy, note string) (store.RunStatus, string) {
+	switch {
+	case runErr != nil:
+		return store.RunFailed, firstNonEmpty(note, runErr.Error())
+	case stopBy != "":
+		return store.RunStopped, "stop requested by " + stopBy
+	case ctxErr != nil:
+		return store.RunStopped, "stopped by signal"
+	default:
+		return store.RunCompleted, firstNonEmpty(note, "no pending leads left")
+	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // stopPollInterval is how often an active run asks SQLite whether somebody ran

@@ -25,6 +25,11 @@ type CampaignSummary struct {
 	// Configured is true once `goivr setup` has written a trunk, i.e. the
 	// campaign is runnable. A campaign created by `import --create` is false.
 	Configured bool
+	// LastRunAt and LastRunStatus are the most recent row of `runs` for this
+	// campaign: nil/empty when it never ran, which is what the LAST RUN column
+	// of `goivr campaigns` prints.
+	LastRunAt     *time.Time
+	LastRunStatus string
 }
 
 // LeadRow is a lead joined with the name of its campaign and of its list, so a
@@ -68,6 +73,9 @@ type WebhookRow struct {
 	NextAttemptAt time.Time
 	SentAt        *time.Time
 	LastError     string
+	// Payload is only filled by ListWebhookQueue with IncludePayload: the
+	// plain listing leaves it empty because it can be large.
+	Payload string
 }
 
 // LeadFilter narrows ListLeads. A zero CampaignID means "any campaign" and a
@@ -137,7 +145,10 @@ func (s *Store) ListCampaigns(ctx context.Context) ([]CampaignSummary, error) {
 		        COALESCE(SUM(l.state = ?), 0),
 		        (SELECT COUNT(*) FROM call_logs cl WHERE cl.campaign_id = c.id),
 		        (SELECT COUNT(*) FROM webhook_queue w WHERE w.campaign_id = c.id AND w.state IN (?, ?)),
-		        (SELECT COUNT(*) FROM webhook_queue w WHERE w.campaign_id = c.id AND w.state = ?)
+		        (SELECT COUNT(*) FROM webhook_queue w WHERE w.campaign_id = c.id AND w.state = ?),
+		        c.status,
+		        (SELECT r.started_at FROM runs r WHERE r.campaign_id = c.id ORDER BY r.started_at DESC, r.id DESC LIMIT 1),
+		        (SELECT r.status FROM runs r WHERE r.campaign_id = c.id ORDER BY r.started_at DESC, r.id DESC LIMIT 1)
 		 FROM campaigns c
 		 LEFT JOIN leads l ON l.campaign_id = c.id
 		 GROUP BY c.id
@@ -155,16 +166,30 @@ func (s *Store) ListCampaigns(ctx context.Context) ([]CampaignSummary, error) {
 	var out []CampaignSummary
 	for rows.Next() {
 		var (
-			c  CampaignSummary
-			ts string
+			c         CampaignSummary
+			ts        string
+			status    string
+			lastAt    sql.NullString
+			lastState sql.NullString
 		)
 		if err := rows.Scan(&c.ID, &c.Name, &c.Trunk, &c.Context, &c.Exten, &c.WebhookURL, &ts,
 			&c.Configured,
 			&c.Total, &c.Pending, &c.InProgress, &c.Interested, &c.AnsweredNoDtm,
-			&c.NoAnswer, &c.Busy, &c.Failed, &c.Calls, &c.HooksPending, &c.HooksDead); err != nil {
+			&c.NoAnswer, &c.Busy, &c.Failed, &c.Calls, &c.HooksPending, &c.HooksDead,
+			&status, &lastAt, &lastState); err != nil {
 			return nil, err
 		}
 		c.CreatedAt, _ = time.Parse(timeLayout, ts)
+		c.Status = CampaignStatus(status)
+		if c.Status == "" || !c.Status.Valid() {
+			c.Status = CampaignStatusActive
+		}
+		if lastAt.Valid && lastAt.String != "" {
+			if t, err := time.Parse(timeLayout, lastAt.String); err == nil {
+				c.LastRunAt = &t
+			}
+		}
+		c.LastRunStatus = lastState.String
 		out = append(out, c)
 	}
 	return out, rows.Err()

@@ -25,6 +25,11 @@ import (
 type RunState struct {
 	CampaignID int64
 	PID        int
+	// RunID is the row in `runs` this heartbeat belongs to. It is 0 for a
+	// heartbeat written by a process that is not recording history (tests, or
+	// a `run` from an older binary), which is why nothing reads it as a
+	// requirement.
+	RunID int
 	// StartedAt is when this process opened the run; HeartbeatAt is the last
 	// time it refreshed the row.
 	StartedAt   time.Time
@@ -68,8 +73,8 @@ func (s *Store) UpsertRunState(ctx context.Context, st RunState) error {
 		started = time.Now().UTC()
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO run_state (campaign_id, pid, started_at, heartbeat_at, originated, interested, completed, in_flight, slots_used, max_channels)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`INSERT INTO run_state (campaign_id, pid, started_at, heartbeat_at, originated, interested, completed, in_flight, slots_used, max_channels, run_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT (campaign_id, pid) DO UPDATE SET
 		     heartbeat_at = excluded.heartbeat_at,
 		     originated   = excluded.originated,
@@ -77,9 +82,10 @@ func (s *Store) UpsertRunState(ctx context.Context, st RunState) error {
 		     completed    = excluded.completed,
 		     in_flight    = excluded.in_flight,
 		     slots_used   = excluded.slots_used,
-		     max_channels = excluded.max_channels`,
+		     max_channels = excluded.max_channels,
+		     run_id       = excluded.run_id`,
 		st.CampaignID, st.PID, started.UTC().Format(timeLayout), nowStr(),
-		st.Originated, st.Interested, st.Completed, st.InFlight, st.SlotsUsed, st.MaxChannels)
+		st.Originated, st.Interested, st.Completed, st.InFlight, st.SlotsUsed, st.MaxChannels, st.RunID)
 	if err != nil {
 		return fmt.Errorf("store: upsert run state: %w", err)
 	}
@@ -90,7 +96,7 @@ func (s *Store) UpsertRunState(ctx context.Context, st RunState) error {
 // campaignID returns every campaign, which is what `status` uses when it is
 // asked to check for a duplicated run.
 func (s *Store) ListRunStates(ctx context.Context, campaignID int64) ([]RunState, error) {
-	query := `SELECT campaign_id, pid, started_at, heartbeat_at, originated, interested, completed, in_flight, slots_used, max_channels
+	query := `SELECT campaign_id, pid, started_at, heartbeat_at, originated, interested, completed, in_flight, slots_used, max_channels, run_id
 	          FROM run_state`
 	args := make([]any, 0, 1)
 	if campaignID > 0 {
@@ -112,7 +118,7 @@ func (s *Store) ListRunStates(ctx context.Context, campaignID int64) ([]RunState
 			heartbeat string
 		)
 		if err := rows.Scan(&st.CampaignID, &st.PID, &started, &heartbeat,
-			&st.Originated, &st.Interested, &st.Completed, &st.InFlight, &st.SlotsUsed, &st.MaxChannels); err != nil {
+			&st.Originated, &st.Interested, &st.Completed, &st.InFlight, &st.SlotsUsed, &st.MaxChannels, &st.RunID); err != nil {
 			return nil, err
 		}
 		st.StartedAt, _ = time.Parse(timeLayout, started)

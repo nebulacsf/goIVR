@@ -190,16 +190,23 @@ It is the multi-campaign view: use it to pick the campaign you then pass to
 				return nil
 			}
 			w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(w, "ID\tNAME\tCREATED\tCONFIGURED\tLEADS\tPENDING\tIN_PROGRESS\tINTERESTED\tANSWERED\tNO_ANSWER\tBUSY\tFAILED\tCALLS\tHOOKS")
+			fmt.Fprintln(w, "ID\tNAME\tSTATUS\tCREATED\tCONFIGURED\tLEADS\tPENDING\tIN_PROGRESS\tINTERESTED\tANSWERED\tNO_ANSWER\tBUSY\tFAILED\tCALLS\tHOOKS\tLAST_RUN")
 			for _, c := range rows {
 				configured := "no"
 				if c.Configured {
 					configured = "yes"
 				}
-				fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
-					c.ID, c.Name, formatTime(c.CreatedAt), configured, c.Total, c.Pending, c.InProgress,
+				lastRun := "-"
+				if c.LastRunAt != nil {
+					lastRun = formatTime(*c.LastRunAt)
+					if c.LastRunStatus != "" {
+						lastRun += " " + c.LastRunStatus
+					}
+				}
+				fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n",
+					c.ID, c.Name, c.Status, formatTime(c.CreatedAt), configured, c.Total, c.Pending, c.InProgress,
 					c.Interested, c.AnsweredNoDtm, c.NoAnswer, c.Busy, c.Failed, c.Calls,
-					c.HooksPending+c.HooksDead)
+					c.HooksPending+c.HooksDead, lastRun)
 			}
 			return w.Flush()
 		},
@@ -207,7 +214,202 @@ It is the multi-campaign view: use it to pick the campaign you then pass to
 	cmd.AddCommand(
 		newCampaignsCreateCmd(a),
 		newCampaignsDeleteCmd(a),
+		newCampaignsRenameCmd(a),
+		newCampaignsCloneCmd(a),
+		newCampaignsStatusCmd(a, "archive", "Keep the campaign for the record and stop dialing it", store.CampaignStatusArchived),
+		newCampaignsStatusCmd(a, "activate", "Bring an archived campaign back into service", store.CampaignStatusActive),
 	)
+	return cmd
+}
+
+// newCampaignsRenameCmd changes the name of a campaign. It only rewrites the
+// campaigns row: lists, leads, call_logs and webhook_queue hang off the id or
+// carry their own campaign_name snapshot, so the audit trail keeps the name the
+// campaign had when the call happened.
+func newCampaignsRenameCmd(a *app) *cobra.Command {
+	var (
+		campaignRef string
+		to          string
+	)
+	cmd := &cobra.Command{
+		Use:   "rename",
+		Short: "Rename a campaign, keeping its lists, leads and history",
+		Long: `Renames a campaign. Only the campaigns row changes: lists and leads are attached
+by id, so they follow the new name.
+
+The audit trail is not rewritten: call_logs and webhook_queue keep the
+campaign_name snapshot they were written with, and the reports show the current
+name of the campaign a row still belongs to. A row whose campaign was deleted
+keeps showing the old snapshot, which is why the column is never emptied.
+
+It fails when the target name already exists, instead of merging two campaigns.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := a.requireStore()
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(campaignRef) == "" {
+				return fmt.Errorf("--campaign is required")
+			}
+			if strings.TrimSpace(to) == "" {
+				return fmt.Errorf("--to is required (the new campaign name)")
+			}
+			ctx := commandContext(cmd)
+			c, err := st.ResolveCampaign(ctx, campaignRef)
+			if err != nil {
+				return err
+			}
+			if c.Name == strings.TrimSpace(to) {
+				fmt.Fprintf(cmd.OutOrStdout(), "campaign %s already has that name: nothing to do\n", c.Name)
+				return nil
+			}
+			if err := st.RenameCampaign(ctx, c.ID, to); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "campaign %s (id %d) renamed to %s\n", c.Name, c.ID, strings.TrimSpace(to))
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name to rename (required)")
+	cmd.Flags().StringVar(&to, "to", "", "new campaign name (required)")
+	return cmd
+}
+
+// newCampaignsCloneCmd copies the configuration of a campaign into a new one.
+// It never copies lists or leads: the clone is an empty campaign with the same
+// trunk, CPS, webhook and AMI wiring, which is the starting point for a second
+// campaign that dials with the same settings.
+func newCampaignsCloneCmd(a *app) *cobra.Command {
+	var (
+		campaignRef string
+		to          string
+		dryRun      bool
+	)
+	cmd := &cobra.Command{
+		Use:   "clone",
+		Short: "Create a new campaign with the configuration of another one",
+		Long: `Copies the configuration row of a campaign (trunk, context, exten, CPS, channel
+cap, number prefix, caller id, timeouts, webhook and AMI endpoint) into a new
+campaign. Safety limits and the retry policy travel with it.
+
+No lists, no leads and no history are copied: the clone starts empty and has to
+be imported into. The AMI secret is copied as well, so the clone can dial
+immediately; keep the database file 0600 as always.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := a.requireStore()
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(campaignRef) == "" {
+				return fmt.Errorf("--campaign is required")
+			}
+			newName := strings.TrimSpace(to)
+			if newName == "" {
+				return fmt.Errorf("--to is required (the name of the new campaign)")
+			}
+			ctx := commandContext(cmd)
+			src, err := st.ResolveCampaign(ctx, campaignRef)
+			if err != nil {
+				return err
+			}
+			if _, err := st.CampaignByName(ctx, newName); err == nil {
+				return fmt.Errorf("campaign %q already exists", newName)
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if dryRun {
+				fmt.Fprintf(out, "dry run: campaign %s -> %s (lists and leads are never copied)\n", src.Name, newName)
+				printCampaignConfig(out, src, "would be copied")
+				fmt.Fprintln(out, "\nnothing written (--dry-run)")
+				return nil
+			}
+			clone := *src
+			clone.ID = 0
+			clone.Name = newName
+			clone.CreatedAt = time.Time{}
+			clone.ConfiguredAt = nil
+			clone.Status = store.CampaignStatusActive
+			saved, err := st.UpsertCampaignConfig(ctx, &clone)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "campaign %s (id %d) cloned from %s (id %d)\n", saved.Name, saved.ID, src.Name, src.ID)
+			fmt.Fprintf(out, "import leads with: goivr import --campaign %s --list <name> --create-list --file leads.csv\n", saved.Name)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign to copy the configuration from (id or name, required)")
+	cmd.Flags().StringVar(&to, "to", "", "name of the new campaign (required)")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the configuration that would be copied and exit")
+	return cmd
+}
+
+// newCampaignsStatusCmd is the shared implementation of `campaigns archive` and
+// `campaigns activate`: both only move campaigns.status, and archiving is the
+// one the operator has to be careful with, so it refuses while a run is live.
+func newCampaignsStatusCmd(a *app, name, short string, status store.CampaignStatus) *cobra.Command {
+	var (
+		campaignRef string
+		dryRun      bool
+	)
+	cmd := &cobra.Command{
+		Use:   name,
+		Short: short,
+		Long: fmt.Sprintf(`Moves a campaign to %s.
+
+Archiving keeps every list, lead, call_logs and webhook_queue row: it only
+refuses to dial (goivr run) and to accept new imports. Every read command keeps
+working, so the history of an archived campaign stays inspectable. Activating
+brings it back into service.
+
+A campaign with a live goivr run refuses to be archived: stop it first with
+'goivr stop --campaign <name>'. --dry-run reports the change without writing.`, status),
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := a.requireStore()
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(campaignRef) == "" {
+				return fmt.Errorf("--campaign is required")
+			}
+			ctx := commandContext(cmd)
+			c, err := st.ResolveCampaign(ctx, campaignRef)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if c.Status == status {
+				fmt.Fprintf(out, "campaign %s is already %s: nothing to do\n", c.Name, status)
+				return nil
+			}
+			if status == store.CampaignStatusArchived {
+				if _, fresh, err := liveRunStates(ctx, st, c.ID, time.Now().UTC()); err != nil {
+					return err
+				} else if fresh > 0 {
+					return fmt.Errorf("campaign %q has %d live `goivr run` heartbeat(s): stop it first with `goivr stop --campaign %s`",
+						c.Name, fresh, c.Name)
+				}
+			}
+			if dryRun {
+				fmt.Fprintf(out, "dry run: campaign %s (id %d) %s -> %s (nothing written)\n", c.Name, c.ID, c.Status, status)
+				return nil
+			}
+			if err := st.SetCampaignStatus(ctx, c.ID, status); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "campaign %s (id %d) %s -> %s\n", c.Name, c.ID, c.Status, status)
+			if status == store.CampaignStatusArchived {
+				fmt.Fprintln(out, "lists, leads, call_logs and webhook_queue are kept; `run` and `import` refuse it until it is activated again")
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (required)")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the change without writing")
 	return cmd
 }
 

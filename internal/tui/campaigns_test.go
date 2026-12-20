@@ -178,3 +178,87 @@ func TestCampaignsHelpNamesCreateAndDelete(t *testing.T) {
 		}
 	}
 }
+
+// The table has to show the lifecycle status, and the four lifecycle keys must
+// reach the real commands through the bridge, so the CLI keeps its own guards
+// (archiving a campaign with a live run is refused there, not here).
+func TestCampaignsTableShowsStatusAndLifecycleKeysBridgeTheCommands(t *testing.T) {
+	b := &fakeBridge{}
+	m, st := campaignsModel(t)
+	m.deps.Bridge = b
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := m.top().(*campaignsPanel)
+	root.applyData(campaignsData{
+		rows:  []store.CampaignSummary{{Campaign: *camp, Total: 2, Pending: 2}},
+		runs:  map[int64]int{},
+		taken: time.Now().UTC(),
+	})
+	row := root.tbl.tbl.Rows()[0]
+	if row[2] != string(store.CampaignStatusActive) {
+		t.Errorf("STATUS cell = %q, want %q", row[2], store.CampaignStatusActive)
+	}
+
+	for _, tc := range []struct {
+		key  string
+		want string
+	}{
+		{"a", "campaigns activate --campaign promo"},
+		{"A", "campaigns archive --campaign promo"},
+	} {
+		b.ran = nil
+		cmd := press(m, tc.key)
+		if cmd == nil {
+			t.Fatalf("%s on a selected campaign returned no command", tc.key)
+		}
+		cmd()
+		if len(b.ran) != 1 || strings.Join(b.ran[0], " ") != tc.want {
+			t.Errorf("%s bridged %v, want %q", tc.key, b.ran, tc.want)
+		}
+	}
+
+	// Rename and clone open the generated forms, prefilled with the campaign.
+	for _, tc := range []struct {
+		key  string
+		path string
+	}{
+		{"N", "campaigns rename"},
+		{"C", "campaigns clone"},
+	} {
+		cmd := press(m, tc.key)
+		form, ok := m.top().(*formPanel)
+		if !ok {
+			t.Fatalf("%s opened %T, want a form", tc.key, m.top())
+		}
+		if got := strings.Join(form.path, " "); got != tc.path {
+			t.Errorf("%s opened the form %q, want %q", tc.key, got, tc.path)
+		}
+		// The form is generated from pflag, so with the fake bridge it carries no
+		// fields: only the command path and the label can be asserted here.
+		if form.label == "" {
+			t.Errorf("%s opened a form with no label", tc.key)
+		}
+		_ = cmd
+		press(m, "esc")
+	}
+}
+
+// The root footer must announce the three new panels, or nobody would find them.
+func TestCampaignsHelpNamesTheAdminPanels(t *testing.T) {
+	m, _ := campaignsModel(t)
+	help := m.top().help(m)
+	joined := ""
+	for _, g := range help.FullHelp() {
+		for _, bnd := range g {
+			joined += " " + bnd.Help().Key
+		}
+	}
+	for _, want := range []string{"w", "u", "m"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("help %q does not offer %q", joined, want)
+		}
+	}
+}

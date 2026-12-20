@@ -108,6 +108,12 @@ because whether that is wrong is a business decision.`,
 					return err
 				}
 			}
+			// An archived campaign is kept for the record: reading it still
+			// works, but new leads would never be dialed.
+			if c.Status == store.CampaignStatusArchived {
+				return fmt.Errorf("campaign %q is ARCHIVED: activate it first with `goivr campaigns activate --campaign %s`",
+					c.Name, c.Name)
+			}
 
 			// The default target is the list named after the campaign: it is the
 			// list the v5 migration creates, so existing scripts keep landing on

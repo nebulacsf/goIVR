@@ -31,7 +31,11 @@ var schemaSQL string
 //	v6: `campaigns delete`. call_logs and webhook_queue lose the cascading
 //	    foreign key to campaigns and gain campaign_name as a snapshot, so
 //	    deleting a campaign keeps the call history and the pending webhooks.
-const schemaVersion = 6
+//	v7: administration. `runs` records every execution durably (run_state is
+//	    only its heartbeat, plus a run_id linking the two), campaigns gain
+//	    status / max_attempts / retry_outcomes. Purely additive: no table is
+//	    rebuilt and every default reproduces the previous behaviour.
+const schemaVersion = 7
 
 // ErrNotFound is returned when a campaign or lead lookup fails.
 var ErrNotFound = errors.New("store: not found")
@@ -65,8 +69,32 @@ type Campaign struct {
 	CallTimeout  time.Duration
 	HookWorkers  int
 	AMI          AMIConfig
-	ConfiguredAt *time.Time
-	CreatedAt    time.Time
+	// Status is the campaign lifecycle: CampaignStatusActive or
+	// CampaignStatusArchived. An archived campaign is kept for the record and
+	// refused by `run` and `import`.
+	Status CampaignStatus
+	// MaxAttempts and RetryOutcomes are the retry policy: with MaxAttempts > 0
+	// a run start moves the leads sitting in RetryOutcomes whose attempts
+	// counter is still below it back to PENDING. MaxAttempts == 0 means "never
+	// retry", which is the behaviour every pre-v7 campaign keeps.
+	MaxAttempts   int
+	RetryOutcomes []LeadState
+	ConfiguredAt  *time.Time
+	CreatedAt     time.Time
+}
+
+// CampaignStatus is the lifecycle of a campaign. Active is the default; an
+// archived campaign keeps its lists, leads and history but cannot be dialed.
+type CampaignStatus string
+
+const (
+	CampaignStatusActive   CampaignStatus = "ACTIVE"
+	CampaignStatusArchived CampaignStatus = "ARCHIVED"
+)
+
+// Valid reports whether s is a known campaign status.
+func (s CampaignStatus) Valid() bool {
+	return s == CampaignStatusActive || s == CampaignStatusArchived
 }
 
 // AMIConfig is the Asterisk manager endpoint stored with the campaign. Secret
@@ -248,6 +276,12 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateCampaignSnapshot(ctx); err != nil {
 		return err
 	}
+	// v7 is additive: it appends the campaign lifecycle columns and the run_id
+	// that links a heartbeat to its durable row in `runs`. The `runs` table
+	// itself comes from the CREATE TABLE IF NOT EXISTS above.
+	if err := s.migrateRunHistory(ctx); err != nil {
+		return err
+	}
 	for _, stmt := range indexes {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("store: apply schema index: %w\nstatement: %s", err, stmt)
@@ -400,7 +434,8 @@ func (s *Store) EnsureCampaign(ctx context.Context, name string) (*Campaign, err
 const campaignColumns = `id, name, trunk, context, exten, webhook_url,
 	cps, max_channels, number_prefix, originator, batch_size,
 	drain_timeout_s, call_timeout_s, webhook_workers,
-	ami_host, ami_port, ami_user, ami_secret, configured_at, created_at`
+	ami_host, ami_port, ami_user, ami_secret, configured_at,
+	status, max_attempts, retry_outcomes, created_at`
 
 // CampaignByID loads a campaign by primary key.
 func (s *Store) CampaignByID(ctx context.Context, id int64) (*Campaign, error) {
@@ -418,6 +453,8 @@ func (s *Store) queryCampaign(ctx context.Context, query string, arg any) (*Camp
 		drainSecs    int64
 		callSecs     int64
 		configuredAt sql.NullString
+		status       string
+		retryRaw     string
 		createdAt    string
 		err          error
 	)
@@ -425,7 +462,8 @@ func (s *Store) queryCampaign(ctx context.Context, query string, arg any) (*Camp
 	err = row.Scan(&c.ID, &c.Name, &c.Trunk, &c.Context, &c.Exten, &c.WebhookURL,
 		&c.CPS, &c.MaxChannels, &c.NumberPrefix, &c.Originator, &c.BatchSize,
 		&drainSecs, &callSecs, &c.HookWorkers,
-		&c.AMI.Host, &c.AMI.Port, &c.AMI.User, &c.AMI.Secret, &configuredAt, &createdAt)
+		&c.AMI.Host, &c.AMI.Port, &c.AMI.User, &c.AMI.Secret, &configuredAt,
+		&status, &c.MaxAttempts, &retryRaw, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -435,6 +473,11 @@ func (s *Store) queryCampaign(ctx context.Context, query string, arg any) (*Camp
 	// Durations live in SQLite as integer seconds and are rebuilt here.
 	c.DrainTimeout = time.Duration(drainSecs) * time.Second
 	c.CallTimeout = time.Duration(callSecs) * time.Second
+	c.Status = CampaignStatus(status)
+	if c.Status == "" || !c.Status.Valid() {
+		c.Status = CampaignStatusActive
+	}
+	c.RetryOutcomes = parseRetryOutcomes(retryRaw)
 	if configuredAt.Valid && configuredAt.String != "" {
 		if ts, perr := time.Parse(timeLayout, configuredAt.String); perr == nil {
 			c.ConfiguredAt = &ts
@@ -442,6 +485,67 @@ func (s *Store) queryCampaign(ctx context.Context, query string, arg any) (*Camp
 	}
 	c.CreatedAt, _ = time.Parse(timeLayout, createdAt)
 	return &c, nil
+}
+
+// parseRetryOutcomes reads the comma-separated retry_outcomes column back into
+// states, dropping blanks and values that are no longer lead states. An
+// unreadable policy must degrade to "retry nothing", never to a state the
+// dialer would not recognize.
+func parseRetryOutcomes(raw string) []LeadState {
+	out := make([]LeadState, 0, 4)
+	seen := make(map[LeadState]bool, 4)
+	for _, part := range strings.Split(raw, ",") {
+		st := LeadState(strings.ToUpper(strings.TrimSpace(part)))
+		if st == "" || !st.Valid() || seen[st] {
+			continue
+		}
+		seen[st] = true
+		out = append(out, st)
+	}
+	return out
+}
+
+// formatRetryOutcomes is the inverse of parseRetryOutcomes: the column stores
+// the states as a comma-separated list.
+func formatRetryOutcomes(states []LeadState) string {
+	if len(states) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(states))
+	for _, st := range states {
+		if st.Valid() {
+			parts = append(parts, string(st))
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// FormatRetryOutcomes renders a retry policy for the CLI reports, the same way
+// the column stores it.
+func FormatRetryOutcomes(states []LeadState) string { return formatRetryOutcomes(states) }
+
+// ParseRetryOutcomes parses the comma-separated states of --retry-outcomes or of
+// the stored campaign row. Unknown states are rejected so a typo cannot silently
+// disable the retry of a state the operator expected.
+func ParseRetryOutcomes(raw string) ([]LeadState, error) {
+	out := make([]LeadState, 0, 4)
+	seen := make(map[LeadState]bool, 4)
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.ToUpper(strings.TrimSpace(part))
+		if name == "" {
+			continue
+		}
+		st := LeadState(name)
+		if !st.Valid() {
+			return nil, fmt.Errorf("unknown lead state %q (valid: %s)", name, stateList())
+		}
+		if seen[st] {
+			continue
+		}
+		seen[st] = true
+		out = append(out, st)
+	}
+	return out, nil
 }
 
 // ResolveCampaign accepts either a numeric id or a campaign name, which is how
@@ -481,12 +585,14 @@ func (s *Store) SaveCampaignConfig(ctx context.Context, c *Campaign) error {
 		`UPDATE campaigns SET trunk = ?, context = ?, exten = ?, webhook_url = ?,
 		        cps = ?, max_channels = ?, number_prefix = ?, originator = ?, batch_size = ?,
 		        drain_timeout_s = ?, call_timeout_s = ?, webhook_workers = ?,
-		        ami_host = ?, ami_port = ?, ami_user = ?, ami_secret = ?, configured_at = ?
+		        ami_host = ?, ami_port = ?, ami_user = ?, ami_secret = ?,
+		        max_attempts = ?, retry_outcomes = ?, configured_at = ?
 		 WHERE id = ?`,
 		c.Trunk, c.Context, c.Exten, c.WebhookURL,
 		c.CPS, c.MaxChannels, c.NumberPrefix, c.Originator, c.BatchSize,
 		int64(c.DrainTimeout/time.Second), int64(c.CallTimeout/time.Second), c.HookWorkers,
-		c.AMI.Host, c.AMI.Port, c.AMI.User, c.AMI.Secret, now,
+		c.AMI.Host, c.AMI.Port, c.AMI.User, c.AMI.Secret,
+		c.MaxAttempts, formatRetryOutcomes(c.RetryOutcomes), now,
 		c.ID)
 	if err != nil {
 		return fmt.Errorf("store: save campaign config: %w", err)
@@ -526,6 +632,8 @@ func (s *Store) UpsertCampaignConfig(ctx context.Context, c *Campaign) (*Campaig
 	existing.CallTimeout = c.CallTimeout
 	existing.HookWorkers = c.HookWorkers
 	existing.AMI = c.AMI
+	existing.MaxAttempts = c.MaxAttempts
+	existing.RetryOutcomes = c.RetryOutcomes
 	if err := s.SaveCampaignConfig(ctx, existing); err != nil {
 		return nil, err
 	}
@@ -731,7 +839,46 @@ func (s *Store) RevertTransientStates(ctx context.Context, campaignID int64, old
 	return n, nil
 }
 
-// CompleteLead stores the terminal state of a lead, bumps the attempt counter
+// RevertRetryable moves the leads of a campaign that ended in one of the
+// configured retryable states (BUSY, NO_ANSWER by default) and have not yet
+// spent their attempt budget back to PENDING, so the next `run` dials them
+// again. It is the retry policy: maxAttempts is the total number of attempts a
+// lead may have (0 means "never retry" and disables the call entirely).
+//
+// attempts is deliberately left untouched: it is the lead's history and the
+// counter this very query compares against, so bumping it would make a single
+// run spend two attempts and converge too early. The updated_at guard is the
+// same one RevertTransientStates uses: a lead touched seconds ago probably
+// belongs to a run that is still in flight.
+func (s *Store) RevertRetryable(ctx context.Context, campaignID int64, states []LeadState, maxAttempts int, olderThan time.Time) (int64, error) {
+	if campaignID <= 0 || maxAttempts <= 0 || len(states) == 0 {
+		return 0, nil
+	}
+	marks := make([]string, 0, len(states))
+	args := make([]any, 0, len(states)+5)
+	args = append(args, string(StatePending), nowStr(), campaignID, maxAttempts)
+	for _, st := range states {
+		if !st.Valid() || st == StatePending || st == StateInterested {
+			continue
+		}
+		marks = append(marks, "?")
+		args = append(args, string(st))
+	}
+	if len(marks) == 0 {
+		return 0, nil
+	}
+	args = append(args, olderThan.UTC().Format(timeLayout))
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE leads SET state = ?, updated_at = ?
+		 WHERE campaign_id = ? AND attempts < ? AND state IN (`+strings.Join(marks, ",")+`)
+		   AND updated_at <= ?`, args...)
+	if err != nil {
+		return 0, fmt.Errorf("store: revert retryable states: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // and (when the callee pressed 1) stamps interested_at once.
 func (s *Store) CompleteLead(ctx context.Context, leadID int64, state LeadState, uniqueid string, interested bool) error {
 	if !state.Valid() {

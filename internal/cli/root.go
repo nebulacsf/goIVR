@@ -137,9 +137,20 @@ Typical flow:
 
 Inspect and re-run:
   goivr campaigns                     # every campaign with its counters
+  goivr campaigns archive --campaign promo   # keep it for the record, stop dialing
   goivr calls --phone 600111222       # audit the calls of one number
   goivr reset --campaign promo        # back to PENDING, INTERESTED_1 kept
   goivr set-state --campaign promo --phone 600111222 --state PENDING
+
+Administration:
+  goivr runs                          # one row per execution, with its outcome
+  goivr runs show --id 12             # the calls, the reason and who stopped it
+  goivr webhooks --state DEAD         # interested leads whose POST gave up
+  goivr webhooks retry --campaign promo   # put them back in the queue
+  goivr webhooks flush --campaign promo   # deliver them now, without dialing
+  goivr db status                     # size, free pages and row counts
+  goivr db backup --out copia.db      # consistent hot copy (VACUUM INTO)
+  goivr db prune --calls-before 720h --yes  # retention of the audit tables
 
 Logging: with the default level (error) a running campaign prints nothing at
 all, so it can be left in screen, in the background or under systemd and polled
@@ -214,6 +225,9 @@ Logs go to stderr, so stdout stays machine-readable for status and export.`,
 		newResetCmd(a),
 		newSetStateCmd(a),
 		newExportCmd(a),
+		newWebhooksCmd(a),
+		newRunsCmd(a),
+		newDBCmd(a),
 		newTuiCmd(a),
 		newVersionCmd(),
 	)

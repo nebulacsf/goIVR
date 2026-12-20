@@ -198,19 +198,23 @@ campaigns(id, name UNIQUE, trunk, context, exten, webhook_url,
           cps, max_channels, number_prefix, originator, batch_size,
           drain_timeout_s, call_timeout_s, webhook_workers,
           ami_host, ami_port, ami_user, ami_secret,
+          status, max_attempts, retry_outcomes,
           configured_at, created_at)
 lists(id, campaign_id → campaigns, name, status, source,
       created_at, updated_at, UNIQUE(campaign_id, name))
 leads(id, campaign_id → campaigns, list_id → lists, phone, name, state, attempts,
       last_uniqueid, interested_at, updated_at, UNIQUE(list_id, phone))
-call_logs(id, campaign_id → campaigns, list_id, lead_id, phone, name,
-          action_id, uniqueid, outcome, hangup_cause, started_at, finished_at)
-webhook_queue(id, lead_id, campaign_id → campaigns, list_id, list_name, phone,
+call_logs(id, campaign_id, list_id, lead_id, phone, name, action_id, uniqueid,
+          outcome, hangup_cause, started_at, finished_at, campaign_name)
+webhook_queue(id, lead_id, campaign_id, list_id, list_name, campaign_name, phone,
               url, payload, attempts, state, next_attempt_at, sent_at,
               last_error, created_at)
-run_state(campaign_id, pid, started_at, heartbeat_at, originated, interested,
-          completed, in_flight, slots_used, max_channels,
+run_state(campaign_id, pid, run_id, started_at, heartbeat_at, originated,
+          interested, completed, in_flight, slots_used, max_channels,
           PRIMARY KEY (campaign_id, pid))
+runs(id, campaign_id, campaign_name, pid, started_at, heartbeat_at, finished_at,
+     status, stop_reason, stop_by, originated, interested, completed,
+     cps, max_channels)
 
 CREATE INDEX idx_leads_campaign_state      ON leads (campaign_id, state);
 CREATE INDEX idx_leads_list_state          ON leads (list_id, state);
@@ -222,6 +226,7 @@ CREATE INDEX idx_call_logs_campaign_phone  ON call_logs (campaign_id, phone);
 CREATE INDEX idx_webhook_queue_due         ON webhook_queue (state, next_attempt_at);
 CREATE INDEX idx_webhook_queue_lead        ON webhook_queue (lead_id);
 CREATE INDEX idx_run_state_heartbeat       ON run_state (heartbeat_at);
+CREATE INDEX idx_runs_campaign_started     ON runs (campaign_id, started_at DESC);
 ```
 
 `campaigns` es configuración permanente y `lists` una carga de leads. Solo las
@@ -241,6 +246,22 @@ salir: es la única forma de que `status` vea el ocupado del semáforo y el CPS
 real de un proceso del que no forma parte. Una fila por `(campaign_id, pid)`, así
 que dos `run` sobre la misma campaña son dos filas y `status` puede avisar del
 doble marcado.
+
+`runs` es el gemelo **durable** de ese latido, añadido en el esquema v7: una fila
+por ejecución, escrita en el mismo tick, que sobrevive al proceso. `run` la abre
+en `cli/run.go` (que es quien conoce el motivo de parada y quién la pidió) antes
+de marcar y la cierra al salir; `run_state.run_id` ata latido y ejecución, sin
+cambiar el ciclo de vida de `run_state`. El estado de una fila abierta es
+**derivado**: si su `heartbeat_at` supera el TTL de 15 s el proceso murió y se
+lee como `CRASHED`; `BeginRun` cierra las huérfanas de su campaña al arrancar,
+así que nunca hay dos caminos de escritura que puedan mentir.
+
+`campaigns.status` (`ACTIVE`/`ARCHIVED`) y la política de reintentos
+(`max_attempts`, `retry_outcomes`) también son columnas v7. Los reintentos no
+viven en el bucle del dialer: cada arranque de `run` llama a `RevertRetryable`,
+que devuelve a `PENDING` los leads en los estados configurados con
+`attempts < max_attempts`, junto a `RevertTransientStates`. El backoff es
+natural (una pasada por ejecución) y `attempts` sigue siendo la verdad.
 
 El DDL completo y comentado, fuente de verdad del esquema, es
 [`../internal/store/schema.sql`](../internal/store/schema.sql). Se embebe en el

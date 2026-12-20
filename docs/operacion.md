@@ -159,15 +159,25 @@ screen -r goivr
   normales; **no** los borres con el proceso activo.
 - **Permisos**: `chmod 600 goivr.db` (contiene teléfonos y payloads).
 - **Copia de seguridad**: con el proceso parado basta copiar `goivr.db`. En
-  caliente, usa la API de backup de SQLite (`sqlite3 goivr.db ".backup copia.db"`),
-  nunca `cp` a pelo sobre una base en WAL.
-- **Crecimiento**: `call_logs` acumula una fila por intento. En campañas grandes
-  conviene purgar historia antigua:
+  caliente, usa `goivr db backup --out copia.db`, que hace `VACUUM INTO` (la
+  copia consistente que respeta WAL y un escritor vivo, sin necesitar `sqlite3`);
+  nunca `cp` a pelo sobre una base en WAL. El comando falla si el destino ya
+  existe: un backup que sobreescribe el de ayer no es un backup.
+- **Crecimiento**: `call_logs` acumula una fila por intento y `webhook_queue` y
+  `runs` crecen con cada campaña. En campañas grandes conviene purgar historia
+  antigua con umbral explícito:
 
-  ```sql
-  DELETE FROM call_logs WHERE finished_at < strftime('%Y-%m-%dT%H:%M:%SZ','now','-90 days');
-  VACUUM;
+  ```bash
+  goivr db status                                   # cuánto ocupa y qué hay
+  goivr db prune --calls-before 720h --dry-run      # primero el recuento
+  goivr db prune --calls-before 720h --yes
+  goivr db prune --webhooks-before 2160h --runs-before 2160h --yes
+  goivr db vacuum                                   # devuelve las páginas libres
   ```
+
+  `db prune` nunca toca leads, campañas ni listas, no purga webhooks `PENDING`
+  ni `SENDING` (se los debe a un lead que pulsó 1) y no purga una ejecución
+  abierta, que es lo único que puede cerrarse todavía con su motivo real.
 
 ## Webhooks
 
@@ -188,20 +198,32 @@ Estados de un job: `PENDING` → `SENDING` → `SENT`, o `PENDING` → … → `
 Al arrancar, los jobs que quedaron en `SENDING` (proceso muerto a mitad de envío)
 vuelven a `PENDING`, y al apagar se drena la cola hasta 30 s.
 
-Reinserción manual de un job `DEAD` (por ejemplo tras arreglar el endpoint):
-
-```sql
-UPDATE webhook_queue
-SET state = 'PENDING', attempts = 0, next_attempt_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
-WHERE state = 'DEAD';
-```
-
-Inspección rápida:
+Un endpoint caído deja jobs `DEAD` que ya no se reintentan solos: el backoff se
+agotó. La recuperación es un comando, no SQL a mano:
 
 ```bash
-sqlite3 goivr.db "SELECT state, COUNT(*) FROM webhook_queue GROUP BY state;"
-sqlite3 goivr.db "SELECT id, lead_id, attempts, last_error FROM webhook_queue WHERE state='DEAD';"
+goivr webhooks --state DEAD --campaign promo     # qué se perdió y por qué
+goivr webhooks retry --campaign promo --dry-run  # cuántos volverían a la cola
+goivr webhooks retry --campaign promo
+goivr webhooks flush --campaign promo --timeout 60s
 ```
+
+`webhooks retry` exige selección explícita (`--campaign` o `--id`), pone
+`attempts = 0` y `next_attempt_at = now`, y conserva `last_error` para que la
+tabla siga explicando el fallo original. `webhooks flush` corre el mismo
+dispatcher que `run` sin necesidad de Asterisk, así que puedes recuperar la cola
+con el troncal caído. El claim es atómico: un flush y un `run` vivo pueden
+convivir sin entregar dos veces el mismo job.
+
+Los jobs entregados o muertos se limpian con retención explícita:
+
+```bash
+goivr webhooks purge --state SENT --older-than 720h --dry-run
+goivr webhooks purge --state SENT --older-than 720h
+```
+
+`PENDING` y `SENDING` no se purgan nunca: son leads que pulsaron 1 y todavía
+esperan su `POST`.
 
 Si no configuraste `--webhook` ni `webhook_url` en la campaña, el lead se marca
 `INTERESTED_1` igualmente y **no** se encola nada: la cola no se llena de jobs

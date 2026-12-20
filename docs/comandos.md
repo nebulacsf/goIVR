@@ -26,6 +26,7 @@ goivr [--db ruta] <comando> [flags]
 | `reset` | Devuelve los leads de una campaña (o de una lista) a `PENDING` para remarcar | `goivr reset --campaign promo --list 2026-06-01 --dry-run` |
 | `set-state` | Fuerza el estado de **un** lead | `goivr set-state --campaign promo --phone 600111222 --state PENDING` |
 | `export` | Vuelca los leads de una campaña o, con `--since`/`--until`, el histórico de `call_logs` por fecha (todas las campañas si no se pasa `--campaign`) | `goivr export --since $(date -d yesterday +%F) --until $(date -d yesterday +%F) --out ayer.csv` |
+| `tui` | Interfaz a pantalla completa sobre **todos** los comandos y flags: fachada de los mismos comandos, no una segunda implementación | `goivr tui` |
 | `version` | Imprime la versión del binario | `goivr version` |
 
 ## Flags globales

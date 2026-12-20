@@ -94,6 +94,31 @@ Para detener una campaña en marcha desde otra terminal (o desde otro contenedor
 está `goivr stop`: escribe la marca de parada en SQLite y el `run` la obedece
 igual que un `SIGTERM` (deja de originar, drena canales, vacía webhooks).
 
+## Interfaz interactiva (`goivr tui`)
+
+Con varias campañas, la CLI obliga a recordar flags y abrir terminales. `goivr
+tui` abre una interfaz a pantalla completa sobre **todos** los comandos y flags:
+
+```bash
+goivr tui                       # contra ./goivr.db
+goivr --db /ruta/goivr.db tui   # contra otra base
+```
+
+No reimplementa lógica: los paneles leen el mismo SQLite que `status` y cada
+acción ejecuta el comando real en proceso, así que las guardas de la CLI siguen
+decidiendo. Las pantallas son Campañas (inicio), Campaña (Overview · Lists ·
+Leads · Calls · Config), Run y la paleta de comandos (`:`). Los formularios se
+generan interrogando a `pflag`, de modo que un flag nuevo aparece solo.
+
+`run` se lanza como hijo supervisado en una sesión nueva con su salida volcada en
+el panel: `s` escribe la marca de `stop`, cerrar la pantalla no detiene la
+campaña y salir de la TUI con un hijo vivo pregunta si dejarlo marcando o
+pararlo.
+
+La CLI de siempre no cambia: sigue siendo la que usan scripts, `systemd` y `cron`.
+Teclas, pantallas y detalle de los formularios en
+[docs/uso.md](docs/uso.md#tui--interfaz-interactiva).
+
 ## Requisitos
 
 | Componente | Nota |

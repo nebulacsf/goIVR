@@ -856,6 +856,71 @@ registro histórico de llamadas.
 
 ---
 
+## `tui` — interfaz interactiva
+
+```bash
+goivr tui                                  # contra ./goivr.db
+goivr --db /srv/goivr/goivr.db tui        # contra otra base
+goivr tui --debug                          # logs de cada comando a stderr
+```
+
+Abre una interfaz a pantalla completa que cubre **todos** los comandos y flags
+de la CLI. No reimplementa lógica: los paneles leen el mismo SQLite que
+`status` y cada acción ejecuta el comando real en proceso, así que las guardas
+de la CLI siguen decidiendo (un `reset` se niega a tocar leads transitorios sin
+`--force`, `lists delete` se niega con leads `INTERESTED_1`, `setup --dry-run` no
+escribe, `run` se niega sin listas `ACTIVE`).
+
+Los flags globales valen para toda la sesión: `--db` elige la base (se crea y
+migra si no existe, igual que `init`), y `--debug`/`--log-level` fijan el logger
+de cada comando que se lance desde los formularios.
+
+Necesita un terminal interactivo: si la salida está redirigida o `TERM=dumb`,
+falla y remite a los comandos normales, que no cambian para scripts, `systemd`
+ni `cron`.
+
+### Pantallas
+
+| Pantalla | Qué muestra | Teclas |
+| --- | --- | --- |
+| Campañas (inicio) | Una fila por campaña con contadores, `RUN` = run vivo | `enter` detalle · `n` importar · `s` setup · `e` export · `R` run · `x` stop |
+| Campaña · Overview | Contadores, latidos de run, CPS observado, ETA, ranking de causas, listas `ACTIVE` | `i` importar · `R` run · `x` stop |
+| Campaña · Lists | Listas con estado, contadores y origen | `p` pausar · `a` activar · `A` archivar · `d` borrar · `P` pausar todas menos la última · `n` crear |
+| Campaña · Leads | Leads con filtros de estado, teléfono y lista | `f`/`F`/`L` filtros · `S` set-state · `X` reset · `enter` lookup |
+| Campaña · Calls | `call_logs` con filtros de outcome, teléfono y fecha | `o`/`F`/`s` filtros · `enter` lookup |
+| Campaña · Config | Campos guardados, ajuste por formulario dinámico | `s` o `enter` editar con `setup` |
+| Run | Salida del hijo `goivr run`, PID, tiempo, drenado | `enter` arrancar · `s` stop · `i` `--log-level info` · `d` `--debug` · `D` `--allow-duplicate-run` |
+| Paleta (`:`) | Todos los comandos de la CLI, filtrados al escribir | `enter` abrir su formulario · `esc` cancelar |
+
+Globales: `esc` o `q` atrás, `?` ayuda, `r` refrescar, `:` paleta, `ctrl+c`
+salir.
+
+### Formularios derivados de los flags
+
+Cada formulario se genera interrogando a `pflag`: la TUI pide los flags del
+comando y elige widget por tipo (`bool` → interruptor, `string`/`int`/`duration`
+→ campo de texto, `stringSlice`/`stringArray` → entrada repetible). Un flag
+nuevo aparece solo, y el formulario muestra la línea `$ goivr <comando> …` que
+va a ejecutar. Los campos vacíos no se envían, así el default de la CLI se
+aplica como si se escribiera en la shell. `ctrl+s` ejecuta; `ctrl+o` abre el
+selector de ficheros en `--file`/`--out`.
+
+### `run` como proceso hijo
+
+`run` bloquea su proceso y gestiona sus propias señales, así que la TUI lo
+arranca como hijo supervisado (`goivr --db <path> run --campaign X --yes`) en
+una **sesión nueva** (`Setsid`), con la salida a un fichero temporal que se
+volca en el panel:
+
+- `s` escribe la marca de parada con `stop`, igual que desde otra terminal.
+- Cerrar la pantalla de run no detiene la campaña: la campaña sigue marcando.
+- Si sales de la TUI con un hijo vivo, se pregunta: dejarlo marcando, pararlo
+  (`stop` y esperar el drenado) o cancelar.
+- Reabrir la pantalla de run de esa campaña en la misma sesión muestra el hijo
+  vivo en vez de ofrecer otro arranque.
+
+---
+
 ## `version`
 
 ```bash

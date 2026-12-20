@@ -124,6 +124,32 @@ Detalles que importan al operar:
 Para escalar en volumen, la vía es una campaña por instancia (o varias bases y
 trunks separados), no varios procesos sobre la misma campaña.
 
+## La TUI en `screen`/`tmux`
+
+`goivr tui` necesita un terminal interactivo (si la salida está redirigida o
+`TERM=dumb` falla y remite a los comandos normales). En un servidor se lanza
+dentro de `screen -S goivr` o `tmux new -s goivr` para poder reconectar:
+
+```bash
+screen -S goivr -dm goivr --db /var/lib/goivr/goivr.db tui
+screen -r goivr
+```
+
+- **Lecturas**: la TUI mantiene un `*store.Store` de vida larga para los paneles
+  y refresca cada 2 s; las escrituras abren handles cortos igual que la CLI. Es
+  la misma convivencia WAL que `status --watch`, así que el `goivr.db-wal` de una
+  campaña con mucha escritura crece como con cualquier otro lector.
+- **`run` es un hijo**: se arranca con `goivr --db <path> run --campaign X --yes`
+  en una **sesión nueva** (`Setsid`), con la salida a un fichero temporal. Cerrar
+  la pantalla de run no para la campaña; salir de la TUI con un hijo vivo
+  pregunta si dejarlo marcando o pararlo.
+- **`stop` sigue siendo por SQLite**: `s` en el panel de run (o `x` en las tablas
+  de campaña) ejecuta `goivr stop --campaign <x>`, el mismo que funciona desde
+  otra terminal o contra un `run` lanzado por `systemd`.
+- **Un solo `run` por campaña**: la guarda de `run_state` sigue aplicando; el
+  interruptor `D` (`--allow-duplicate-run`) solo existe para el caso explícito y
+  avisa de que duplica los canales reales.
+
 ## La base de datos
 
 - **WAL y `busy_timeout`**: la base se abre con `journal_mode(WAL)`,

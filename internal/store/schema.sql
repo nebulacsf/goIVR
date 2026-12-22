@@ -228,6 +228,9 @@ CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_phone   ON call_logs (campaign
 -- a full scan.
 CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_cause   ON call_logs (campaign_id, hangup_cause);
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_due    ON webhook_queue (state, next_attempt_at);
+-- Per-campaign counts of the outbox (`ListCampaigns`, `CampaignDeleteImpact`):
+-- an index-only scan instead of walking every queued row of the campaign.
+CREATE INDEX IF NOT EXISTS idx_webhook_queue_campaign_state ON webhook_queue (campaign_id, state);
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_lead   ON webhook_queue (lead_id);
 CREATE INDEX IF NOT EXISTS idx_run_state_heartbeat  ON run_state (heartbeat_at);
 CREATE INDEX IF NOT EXISTS idx_runs_campaign_started ON runs (campaign_id, started_at DESC);

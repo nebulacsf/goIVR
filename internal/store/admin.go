@@ -128,9 +128,38 @@ type ResetResult struct {
 // Reporting
 // ---------------------------------------------------------------------------
 
+// CampaignNames maps campaign id to name. It reads only the `campaigns` table:
+// commands that need to translate an id into a name (`goivr stop`) must not pay
+// the whole-database aggregate of ListCampaigns to do it.
+func (s *Store) CampaignNames(ctx context.Context) (map[int64]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name FROM campaigns`)
+	if err != nil {
+		return nil, fmt.Errorf("store: campaign names: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[int64]string)
+	for rows.Next() {
+		var (
+			id   int64
+			name string
+		)
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, err
+		}
+		out[id] = name
+	}
+	return out, rows.Err()
+}
+
 // ListCampaigns returns every campaign with its lead counters. The lead
 // aggregate is a single LEFT JOIN + GROUP BY; the call and webhook counters are
 // scalar subqueries so the joins cannot multiply each other's rows.
+//
+// It aggregates every lead, call_log and webhook row of the whole database, so
+// its cost grows with the largest campaign, not with the number of campaigns.
+// It is meant for one-shot reads (`goivr campaigns`); a view that refreshes on
+// a timer must cache the result (the TUI does, with campaignsCacheTTL) or read
+// only CampaignNames when the counters are not the product.
 func (s *Store) ListCampaigns(ctx context.Context) ([]CampaignSummary, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT c.id, c.name, c.trunk, c.context, c.exten, c.webhook_url, c.created_at,

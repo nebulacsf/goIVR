@@ -156,16 +156,11 @@ func collectStopTargets(ctx context.Context, st *store.Store, campaignRef string
 }
 
 // campaignNames maps id to name, so the report can say "promo" instead of "1".
+// It reads only the campaigns table: the counters ListCampaigns aggregates are
+// not printed here and, with millions of leads, paying for them just to resolve
+// a name is what made `goivr stop` slow.
 func campaignNames(ctx context.Context, st *store.Store) (map[int64]string, error) {
-	campaigns, err := st.ListCampaigns(ctx)
-	if err != nil {
-		return nil, err
-	}
-	names := make(map[int64]string, len(campaigns))
-	for _, c := range campaigns {
-		names[c.ID] = c.Name
-	}
-	return names, nil
+	return st.CampaignNames(ctx)
 }
 
 // freshPIDs keeps only the pids whose heartbeat is young enough to be a live

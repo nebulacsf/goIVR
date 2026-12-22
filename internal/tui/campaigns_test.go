@@ -2,10 +2,13 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
 
 	"goivr/internal/store"
 )
@@ -388,5 +391,194 @@ func TestCampaignsHelpNamesTheAdminPanels(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Errorf("help %q does not offer %q", joined, want)
 		}
+	}
+}
+
+// cmdMessages runs one tea.Cmd and returns every message it produces, flattening
+// a BatchMsg so a test can see both halves of the root refresh.
+func cmdMessages(t *testing.T, cmd tea.Cmd) []tea.Msg {
+	t.Helper()
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		var out []tea.Msg
+		for _, c := range batch {
+			out = append(out, cmdMessages(t, c)...)
+		}
+		return out
+	}
+	return []tea.Msg{msg}
+}
+
+// dataKeys returns the dataMsg keys a refresh emitted, in order.
+func dataKeys(msgs []tea.Msg) []string {
+	keys := make([]string, 0, len(msgs))
+	for _, msg := range msgs {
+		if d, ok := msg.(dataMsg); ok {
+			keys = append(keys, d.key)
+		}
+	}
+	return keys
+}
+
+func hasKey(keys []string, want string) bool {
+	for _, k := range keys {
+		if k == want {
+			return true
+		}
+	}
+	return false
+}
+
+// deliverRootRefresh runs the root refresh and hands every message back to the
+// model, so the panel state ends up exactly as it would in a live session.
+func deliverRootRefresh(t *testing.T, m *Model, cmd tea.Cmd) []string {
+	t.Helper()
+	msgs := cmdMessages(t, cmd)
+	for _, msg := range msgs {
+		m.Update(msg)
+	}
+	return dataKeys(msgs)
+}
+
+// ListCampaigns aggregates every lead, call and webhook row of the database, so
+// the root screen must not ask it on every two-second tick: the heartbeats stay
+// on each tick, the counters are reused until the cache expires.
+func TestCampaignsRootCachesTheCountersAggregate(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	if _, err := st.EnsureCampaign(ctx, "promo"); err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	root := m.top().(*campaignsPanel)
+
+	first := deliverRootRefresh(t, m, root.refresh(m))
+	if !hasKey(first, "campaigns-runs") || !hasKey(first, "campaigns-rows") {
+		t.Fatalf("first refresh emitted %v, want both the heartbeats and the counters", first)
+	}
+	if len(root.data.rows) != 1 || root.data.rows[0].Name != "promo" {
+		t.Fatalf("root rows = %+v, want the campaign", root.data.rows)
+	}
+
+	// Inside the TTL the tick re-reads only the heartbeats.
+	second := deliverRootRefresh(t, m, root.refresh(m))
+	if hasKey(second, "campaigns-rows") {
+		t.Errorf("a tick inside the TTL re-emitted the counters aggregate: %v", second)
+	}
+	if !hasKey(second, "campaigns-runs") {
+		t.Errorf("a tick dropped the heartbeat read: %v", second)
+	}
+
+	// The manual refresh bypasses the cache, so the operator never waits for it.
+	manual := dataKeys(cmdMessages(t, press(m, "r")))
+	if !hasKey(manual, "campaigns-rows") {
+		t.Errorf("r inside the TTL emitted %v, want the counters read", manual)
+	}
+	// That read is still in flight, so it has to be answered before the next one.
+	root.update(m, dataMsg{key: "campaigns-rows", data: root.data.rows})
+
+	// An expired cache reads them again on its own.
+	root.rowsAt = time.Now().UTC().Add(-campaignsCacheTTL - time.Second)
+	expired := deliverRootRefresh(t, m, root.refresh(m))
+	if !hasKey(expired, "campaigns-rows") {
+		t.Errorf("a tick after the TTL emitted %v, want the counters read", expired)
+	}
+}
+
+// A bridged command just changed the database, so the cached counters must be
+// dropped: the next tick has to read them without waiting for the TTL.
+func TestCampaignsRootDropsTheCacheAfterBridgedCommand(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	if _, err := st.EnsureCampaign(ctx, "promo"); err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	root := m.top().(*campaignsPanel)
+	deliverRootRefresh(t, m, root.refresh(m))
+
+	// The cache is fresh now: a plain tick would not re-emit the counters.
+	if keys := dataKeys(cmdMessages(t, root.refresh(m))); hasKey(keys, "campaigns-rows") {
+		t.Fatalf("setup: the counters read is not cached: %v", keys)
+	}
+
+	_, cmd := m.Update(cmdDoneMsg{label: "import", res: Result{}, silent: true})
+	keys := dataKeys(cmdMessages(t, cmd))
+	if !hasKey(keys, "campaigns-rows") {
+		t.Errorf("after a bridged command the refresh emitted %v, want the counters read", keys)
+	}
+}
+
+// The aggregate is single-flight: while the counters read is in flight, no tick
+// may start another one, however often it fires.
+func TestCampaignsRootCountersReadIsSingleFlight(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	if _, err := st.EnsureCampaign(ctx, "promo"); err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	root := m.top().(*campaignsPanel)
+
+	// Emit the read but never answer it: it is still in flight.
+	keys := dataKeys(cmdMessages(t, root.refresh(m)))
+	if !hasKey(keys, "campaigns-rows") {
+		t.Fatalf("first refresh emitted %v, want the counters read", keys)
+	}
+	if !root.rowsInFlight {
+		t.Fatal("the read was emitted without arming the single-flight guard")
+	}
+	for i := 0; i < 3; i++ {
+		again := dataKeys(cmdMessages(t, root.refresh(m)))
+		if hasKey(again, "campaigns-rows") {
+			t.Fatalf("refresh %d started a second counters read while one was in flight: %v", i, again)
+		}
+	}
+	// Even the forced refresh respects the guard: two aggregates must never
+	// overlap, so `r` before the answer only re-reads the heartbeats.
+	forced := dataKeys(cmdMessages(t, root.refreshForce(m, true)))
+	if hasKey(forced, "campaigns-rows") {
+		t.Errorf("a forced refresh overlapped the in-flight aggregate: %v", forced)
+	}
+
+	// Answering it frees the guard.
+	root.update(m, dataMsg{key: "campaigns-rows", data: root.data.rows})
+	if root.rowsInFlight {
+		t.Fatal("the answer did not clear the single-flight guard")
+	}
+	if keys := dataKeys(cmdMessages(t, root.refreshForce(m, true))); !hasKey(keys, "campaigns-rows") {
+		t.Errorf("after the answer a forced refresh emitted %v, want the counters read", keys)
+	}
+}
+
+// A failing aggregate must not wipe the table or paint an error banner: the
+// counters the operator is already reading are still the best answer available.
+func TestCampaignsRootKeepsTheTableWhenTheAggregateFails(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	root := m.top().(*campaignsPanel)
+	root.update(m, dataMsg{key: "campaigns-rows", data: []store.CampaignSummary{{Campaign: *camp, Total: 600000, Pending: 10}}})
+	if got := root.tbl.tbl.Rows(); len(got) != 1 || got[0][1] != "promo" {
+		t.Fatalf("setup: table = %v, want the promo row", got)
+	}
+	stamped := root.rowsAt
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	root.update(m, dataMsg{key: "campaigns-rows", err: fmt.Errorf("store: list campaigns: context deadline exceeded")})
+
+	if got := root.tbl.tbl.Rows(); len(got) != 1 || got[0][1] != "promo" {
+		t.Errorf("a failed aggregate wiped the table: %v", got)
+	}
+	if m.bannerText != "" || m.bannerKind == bannerErr {
+		t.Errorf("a failed aggregate raised the banner %q", m.bannerText)
+	}
+	if !root.rowsAt.Equal(stamped) {
+		t.Errorf("a failed aggregate marked the counters as fresh: rowsAt = %v, want %v", root.rowsAt, stamped)
 	}
 }

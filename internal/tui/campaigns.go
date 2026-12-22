@@ -27,6 +27,19 @@ type campaignsPanel struct {
 	tbl  tableView
 	cols []table.Column
 	data campaignsData
+
+	// The counters come from ListCampaigns, an aggregate over every lead, call
+	// and webhook row of the database, so they are a cached read: asked once
+	// every campaignsCacheTTL instead of on every two-second tick. The run
+	// heartbeats keep their own, cheap read on each tick, because the live
+	// badge is what has to be honest while a campaign dials.
+	//
+	// rowsInFlight is the single-flight guard and only ever moves on the event
+	// loop: refresh marks it when it emits the read and update clears it when
+	// the answer arrives, so two aggregate reads can never overlap.
+	rowsAt       time.Time
+	rowsInit     bool
+	rowsInFlight bool
 }
 
 func newCampaignsPanel() *campaignsPanel {
@@ -57,25 +70,52 @@ func (p *campaignsPanel) title(*Model) string { return "campaigns" }
 
 func (p *campaignsPanel) init(m *Model) tea.Cmd { return p.refresh(m) }
 
+// refresh splits the root read in two, because the two halves have very
+// different costs and very different freshness needs. The heartbeats are one
+// row per `run` process and stay on every tick: they are what makes the live
+// badge honest. The counters are a whole-database aggregate, so they are only
+// asked when the cache expires, nobody else is reading them, or the operator
+// forced a refresh.
 func (p *campaignsPanel) refresh(m *Model) tea.Cmd {
-	return fetch("campaigns", func(ctx context.Context) (campaignsData, error) {
-		rows, err := m.deps.Store.ListCampaigns(ctx)
-		if err != nil {
-			return campaignsData{}, err
-		}
-		runs, err := m.deps.Store.ListRunStates(ctx, 0)
-		if err != nil {
-			return campaignsData{}, err
-		}
-		now := time.Now().UTC()
-		live := map[int64]int{}
-		for _, r := range runs {
-			if now.Sub(r.HeartbeatAt) <= m.deps.HeartbeatTTL {
-				live[r.CampaignID]++
+	return p.refreshForce(m, false)
+}
+
+// refreshForce is refresh with the counters cache bypassed: the manual `r` key
+// and the invalidation after a bridged command use it, so import/setup/delete
+// show up immediately instead of after campaignsCacheTTL.
+func (p *campaignsPanel) refreshForce(m *Model, force bool) tea.Cmd {
+	cmds := []tea.Cmd{
+		fetch("campaigns-runs", func(ctx context.Context) (map[int64]int, error) {
+			runs, err := m.deps.Store.ListRunStates(ctx, 0)
+			if err != nil {
+				return nil, err
 			}
-		}
-		return campaignsData{rows: rows, runs: live, taken: now}, nil
-	})
+			now := time.Now().UTC()
+			live := map[int64]int{}
+			for _, r := range runs {
+				if now.Sub(r.HeartbeatAt) <= m.deps.HeartbeatTTL {
+					live[r.CampaignID]++
+				}
+			}
+			return live, nil
+		}),
+	}
+	due := force || !p.rowsInit || time.Since(p.rowsAt) >= campaignsCacheTTL
+	if due && !p.rowsInFlight {
+		p.rowsInFlight = true
+		cmds = append(cmds, fetch("campaigns-rows", func(ctx context.Context) ([]store.CampaignSummary, error) {
+			actx, cancel := aggregateContext(ctx)
+			defer cancel()
+			return m.deps.Store.ListCampaigns(actx)
+		}))
+	}
+	return tea.Batch(cmds...)
+}
+
+// invalidateRows drops the counters cache, so the next refresh reads them again.
+func (p *campaignsPanel) invalidateRows() {
+	p.rowsInit = false
+	p.rowsAt = time.Time{}
 }
 
 func (p *campaignsPanel) help(*Model) screenKeys {
@@ -117,15 +157,36 @@ func (p *campaignsPanel) applyData(d campaignsData) {
 }
 
 func (p *campaignsPanel) update(m *Model, msg tea.Msg) tea.Cmd {
-	if d, ok := msg.(dataMsg); ok && d.key == "campaigns" {
-		if d.err != nil {
-			m.setBanner(bannerErr, d.err.Error())
+	switch d := msg.(type) {
+	case dataMsg:
+		switch d.key {
+		case "campaigns-runs":
+			live, _ := d.data.(map[int64]int)
+			// A failed heartbeat read is not worth a banner: the counters the
+			// operator is reading are still valid and the next tick retries.
+			if d.err == nil {
+				p.data.runs = live
+			}
+			// The badge is the only thing this read changes, so the table is
+			// rebuilt in place instead of waiting for the counters.
+			p.applyData(campaignsData{rows: p.data.rows, runs: p.data.runs, taken: p.data.taken})
+			return nil
+		case "campaigns-rows":
+			p.rowsInFlight = false
+			if d.err != nil {
+				// Best-effort: the table keeps the counters it already shows.
+				// rowsAt stays untouched, so the next tick retries instead of
+				// serving a stale read as if it were fresh.
+				return nil
+			}
+			rows, _ := d.data.([]store.CampaignSummary)
+			now := time.Now().UTC()
+			p.rowsInit, p.rowsAt = true, now
+			p.applyData(campaignsData{rows: rows, runs: p.data.runs, taken: now})
 			return nil
 		}
-		data, _ := d.data.(campaignsData)
-		p.applyData(data)
-		return nil
 	}
+
 	k, ok := msg.(tea.KeyMsg)
 	if !ok {
 		return p.tbl.update(msg)

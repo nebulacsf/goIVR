@@ -196,6 +196,26 @@ func (m *Model) reset(p panel) tea.Cmd {
 // refresh asks the visible panel for a fresh read.
 func (m *Model) refresh() tea.Cmd { return m.top().refresh(m) }
 
+// forceRefresher is a panel whose refresh can bypass its cached aggregate. The
+// manual `r` key uses it so the operator never has to wait for a TTL.
+type forceRefresher interface {
+	refreshForce(m *Model, force bool) tea.Cmd
+}
+
+// rowsInvalidator is a panel holding a cached aggregate that a bridged command
+// may have invalidated.
+type rowsInvalidator interface {
+	invalidateRows()
+}
+
+// refreshNow is the manual refresh: like refresh, but bypassing any cache.
+func (m *Model) refreshNow() tea.Cmd {
+	if f, ok := m.top().(forceRefresher); ok {
+		return f.refreshForce(m, true)
+	}
+	return m.refresh()
+}
+
 // setBanner records the outcome of the last action for the bottom of the screen.
 func (m *Model) setBanner(kind bannerKind, text string) {
 	m.bannerKind = kind
@@ -260,6 +280,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.setBanner(bannerKindOf(msg.res), msg.label)
+		// A bridged command just changed the database: whatever aggregate the
+		// stack was caching is stale, so the next refresh reads it again.
+		for _, p := range m.stack {
+			if inv, ok := p.(rowsInvalidator); ok {
+				inv.invalidateRows()
+			}
+		}
 		if len(m.stack) > 0 && msg.silent {
 			return m, m.refresh()
 		}
@@ -305,7 +332,7 @@ func (m *Model) handleGlobal(k tea.KeyMsg) (tea.Cmd, bool) {
 		return nil, true
 	case "r":
 		m.setBanner(bannerInfo, "refreshed")
-		return m.refresh(), true
+		return m.refreshNow(), true
 	case ":":
 		if _, open := m.top().(*palettePanel); !open {
 			return m.push(newPalettePanel(m)), true

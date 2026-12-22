@@ -88,6 +88,13 @@ const aggregateTimeout = 30 * time.Second
 // the TUI recomputing a whole-table aggregate every two seconds.
 const causesCacheTTL = 30 * time.Second
 
+// campaignsCacheTTL is how long the counters of the root screen are reused
+// before Store.ListCampaigns is asked again. That query aggregates every lead,
+// call_log and webhook row of the database, so it is the heaviest read the TUI
+// issues; the run heartbeats, which are what has to be fresh, keep their own
+// read on every tick.
+const campaignsCacheTTL = 30 * time.Second
+
 // queryContext is the context of one dashboard read.
 func (d Deps) queryContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), queryTimeout)

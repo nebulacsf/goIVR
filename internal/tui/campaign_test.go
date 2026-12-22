@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -238,8 +239,10 @@ func TestOverviewViewRespectsBodyWidth(t *testing.T) {
 		m, p := overviewPanel(t, d)
 		m.w = w
 		for _, line := range p.overviewLines(m) {
-			if n := len([]rune(line)); n > m.bodyWidth() {
-				t.Errorf("width %d: line is %d runes wide: %q", w, n, line)
+			// Measured in visible cells: on a colour terminal the line carries
+			// escape sequences that occupy no column.
+			if n := visibleWidth(line); n > m.bodyWidth() {
+				t.Errorf("width %d: line is %d cells wide: %q", w, n, line)
 			}
 		}
 	}
@@ -511,4 +514,100 @@ func TestOverviewKeysAreNotGlobal(t *testing.T) {
 		t.Error("down was swallowed before reaching the dashboard")
 	}
 	_ = tea.KeyMsg{}
+}
+
+// The hangup-cause ranking is an aggregate over the whole call_logs table, so
+// the Overview must not ask it again on every two-second tick: while neither the
+// failure counter nor the TTL moved, the previous ranking is reused.
+func TestOverviewCachesTheCauseRanking(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	log := func(cause string) {
+		t.Helper()
+		if err := st.InsertCallLog(ctx, store.CallLog{
+			CampaignID: camp.ID, Outcome: string(store.StateFailed),
+			HangupCause: cause, StartedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("InsertCallLog: %v", err)
+		}
+	}
+	log("Call rejected")
+
+	p := newCampaignPanel("promo")
+	p.tab = tabOverview
+	now := time.Now().UTC()
+	first := p.loadCauses(ctx, m, camp.ID, 5, now)
+	if len(first) != 1 || first[0].Value != "Call rejected" {
+		t.Fatalf("first ranking = %+v, want the only logged cause", first)
+	}
+
+	// A call that ends while the cache is still valid must not be visible yet:
+	// that is the query the dashboard was reissuing every tick.
+	log("User busy")
+	cached := p.loadCauses(ctx, m, camp.ID, 5, now.Add(2*time.Second))
+	if len(cached) != 1 {
+		t.Fatalf("ranking inside the TTL = %+v, want the cached one", cached)
+	}
+
+	// The failure counter moving is the signal a call ended, so it invalidates.
+	afterFailure := p.loadCauses(ctx, m, camp.ID, 6, now.Add(3*time.Second))
+	if len(afterFailure) != 2 {
+		t.Fatalf("ranking after the failure counter moved = %+v, want both causes", afterFailure)
+	}
+
+	// And so does the TTL, even with the counters untouched.
+	log("Normal Congestion")
+	stale := p.loadCauses(ctx, m, camp.ID, 6, now.Add(4*time.Second))
+	if len(stale) != 2 {
+		t.Fatalf("ranking right after the refresh = %+v, want the two known causes", stale)
+	}
+	expired := p.loadCauses(ctx, m, camp.ID, 6, now.Add(causesCacheTTL+5*time.Second))
+	if len(expired) != 3 {
+		t.Fatalf("ranking after the TTL = %+v, want the third cause", expired)
+	}
+}
+
+// A failed aggregate must not fail the refresh: the Overview keeps the ranking
+// the operator was already reading, so the counters around it stay on screen
+// instead of being replaced by an error banner.
+func TestOverviewKeepsTheRankingWhenTheAggregateFails(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	if err := st.InsertCallLog(ctx, store.CallLog{
+		CampaignID: camp.ID, Outcome: string(store.StateFailed),
+		HangupCause: "Call rejected", StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("InsertCallLog: %v", err)
+	}
+
+	p := newCampaignPanel("promo")
+	p.tab = tabOverview
+	now := time.Now().UTC()
+	p.loadCauses(ctx, m, camp.ID, 1, now)
+	if len(p.causes) != 1 {
+		t.Fatalf("setup: ranking = %+v, want one cause", p.causes)
+	}
+
+	// With the database gone every read fails; the ranking read is the one that
+	// must degrade instead of propagating.
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	kept := p.loadCauses(ctx, m, camp.ID, 2, now.Add(time.Minute))
+	if len(kept) != 1 || kept[0].Value != "Call rejected" {
+		t.Fatalf("ranking after a failed aggregate = %+v, want the previous one", kept)
+	}
+	// causesAt must not move on failure: the next tick has to retry instead of
+	// treating the stale ranking as freshly computed.
+	if !p.causesAt.Equal(now) {
+		t.Errorf("a failed aggregate marked the cached ranking as fresh: causesAt = %v, want %v", p.causesAt, now)
+	}
 }

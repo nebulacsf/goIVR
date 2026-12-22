@@ -445,6 +445,12 @@ type HangupCauseStat struct {
 // The empty cause is labelled "(none)" instead of being dropped: a run that
 // gains final states without a Hangup (a rejected Originate, the shutdown
 // watchdog) would otherwise hide half of the story.
+//
+// The aggregate covers every call_log row of the campaign, and
+// idx_call_logs_campaign_cause (campaign_id, hangup_cause) makes it an
+// index-only scan. It is still a whole-table aggregate, so a caller that
+// refreshes on a timer (the dashboards) must cache the result instead of
+// issuing it on every tick: with a run dialing, the table grows while it reads.
 func (s *Store) TopHangupCauses(ctx context.Context, campaignID int64, limit int) ([]HangupCauseStat, error) {
 	if limit <= 0 {
 		limit = 3

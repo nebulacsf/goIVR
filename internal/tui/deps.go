@@ -76,9 +76,29 @@ type Deps struct {
 // cannot freeze the event loop for long.
 const queryTimeout = 5 * time.Second
 
+// aggregateTimeout is the budget of the whole-table aggregates a dashboard
+// issues (the hangup-cause ranking). They walk more rows than the point reads
+// queryTimeout bounds, so they get their own, longer deadline: a ranking that
+// takes a few seconds must not fail the refresh that asked for it.
+const aggregateTimeout = 30 * time.Second
+
+// causesCacheTTL is how long the hangup-cause ranking is reused before it is
+// asked again. It mirrors the constant of the same name in `status --watch`,
+// so the CLI and the TUI refresh the ranking at the same cadence instead of
+// the TUI recomputing a whole-table aggregate every two seconds.
+const causesCacheTTL = 30 * time.Second
+
 // queryContext is the context of one dashboard read.
 func (d Deps) queryContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), queryTimeout)
+}
+
+// aggregateContext derives the context of one aggregate read. It deliberately
+// does not inherit the short deadline of the refresh around it, so the slow
+// read keeps its own budget; stale answers are still discarded by the key in
+// dataMsg, not by cancelling the query.
+func aggregateContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), aggregateTimeout)
 }
 
 // fetch runs one dashboard read off the event loop. The key in the returned

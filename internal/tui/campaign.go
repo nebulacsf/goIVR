@@ -105,6 +105,10 @@ const (
 
 var campaignTabNames = []string{"Overview", "Lists", "Leads", "Calls", "Runs", "Config"}
 
+// overviewSamplesKept is how many refreshes the sparkline ring keeps: with the
+// 2 s ticker that is ~80 s of trend in memory and nothing anywhere else.
+const overviewSamplesKept = 40
+
 // campaignPanel is everything about one campaign: its live counters, its
 // lists, its leads, its call log and its stored configuration. It is where the
 // daily work happens (import a list, retire the old ones, watch the run).
@@ -118,9 +122,23 @@ type campaignPanel struct {
 	// observed CPS and the finalization rate from the delta. It only ever moves
 	// inside handleData, on the event loop.
 	overviewPrev *overviewSample
+	// samples is the in-memory ring of the last refreshes behind the Overview
+	// sparklines: observed CPS and finalized/s per tick, oldest first. It is
+	// presentation-only state, never persisted and never read by a query.
+	samples []overviewSample
 	// overviewTop is the first visible line of the Overview dashboard: the
 	// panel is taller than a 24-row terminal, so it scrolls like the run log.
 	overviewTop int
+	// The hangup-cause ranking is an aggregate over the whole call_logs table,
+	// so it is cached with the same rule `status --watch` uses: it is asked
+	// again only when the failure counter moves or causesCacheTTL has passed.
+	// causesAt/causesFailed/causesInit belong to the goroutine that read them
+	// only as a snapshot of the last successful read; they are written and read
+	// inside loadOverview, which is serialised by the single refresh in flight.
+	causes       []store.HangupCauseStat
+	causesAt     time.Time
+	causesFailed int
+	causesInit   bool
 
 	lists    tableView
 	listCols []table.Column
@@ -380,10 +398,7 @@ func (p *campaignPanel) loadOverview(ctx context.Context, m *Model) (overviewRes
 	if err != nil {
 		return overviewResult{}, err
 	}
-	causes, err := m.deps.Store.TopHangupCauses(ctx, c.ID, 3)
-	if err != nil {
-		return overviewResult{}, err
-	}
+	causes := p.loadCauses(ctx, m, c.ID, stats.Failed, now)
 	hooksP, hooksD, err := m.deps.Store.WebhookQueueDepth(ctx)
 	if err != nil {
 		return overviewResult{}, err
@@ -433,6 +448,32 @@ func (p *campaignPanel) loadOverview(ctx context.Context, m *Model) (overviewRes
 			finalized:  finalized,
 		},
 	}, nil
+}
+
+// loadCauses returns the hangup-cause ranking of the Overview tab, recomputing
+// it only when the failure counter moved or causesCacheTTL has elapsed, the
+// same rule `status --watch` applies. The read is an aggregate over the whole
+// call_logs table, so asking it on every two-second tick is what made the
+// Overview time out while a run was dialing.
+//
+// It is best-effort: a failed aggregate keeps the previous ranking instead of
+// failing the whole refresh, because a stale ranking is still a useful
+// diagnosis while a banner replaces the dashboard with an error.
+func (p *campaignPanel) loadCauses(ctx context.Context, m *Model, campaignID int64, failed int, now time.Time) []store.HangupCauseStat {
+	if p.causesInit && failed == p.causesFailed && now.Sub(p.causesAt) < causesCacheTTL {
+		return p.causes
+	}
+	actx, cancel := aggregateContext(ctx)
+	defer cancel()
+	causes, err := m.deps.Store.TopHangupCauses(actx, campaignID, 3)
+	if err != nil {
+		// Keep what the operator was already reading. causesAt is left
+		// untouched so the next tick retries instead of serving a ranking
+		// marked as fresh: a slow database recovers on its own.
+		return p.causes
+	}
+	p.causes, p.causesAt, p.causesFailed, p.causesInit = causes, now, failed, true
+	return causes
 }
 
 // freshOriginated sums the originated counter of the live runs only: a stale
@@ -549,6 +590,12 @@ func (p *campaignPanel) handleData(m *Model, d dataMsg) tea.Cmd {
 		prev := res.sample
 		p.overviewPrev = &prev
 		p.overview = data
+		// The sparkline ring is fed on the same path, one entry per refresh:
+		// pure presentation state, capped so a long session cannot grow it.
+		p.samples = append(p.samples, prev)
+		if len(p.samples) > overviewSamplesKept {
+			p.samples = p.samples[len(p.samples)-overviewSamplesKept:]
+		}
 	case "campaign-lists":
 		rows, _ := d.data.([]store.ListSummary)
 		p.applyLists(rows)
@@ -999,9 +1046,9 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 	idSuffix := "  id " + itoa64(c.ID)
 	lines := []string{
 		m.th.title.Render(truncateStr(c.Name, max(8, width-len([]rune(idSuffix))))) + m.th.dim.Render(idSuffix),
-		truncateStr("CPS="+trimFloat(c.CPS)+" (obs "+observedText(o)+")  max-channels="+itoa(cap)+
+		m.th.dim.Render(truncateStr("CPS="+trimFloat(c.CPS)+" (obs "+observedText(o)+")  max-channels="+itoa(cap)+
 			"  batch="+itoa(batchOf(c))+"  timeout="+formatDuration(c.CallTimeout)+"  "+
-			runPIDText(o, m), width),
+			runPIDText(o, m), width)),
 		"",
 	}
 
@@ -1017,8 +1064,8 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 	case o.etaSet:
 		eta = "ETA ~" + o.eta.Round(time.Second).String()
 	}
-	lines = append(lines, barLine("PROGRESS  [", "] "+percent(done)+"  ("+commaInt(o.finalized)+" / "+
-		commaInt(s.Total)+" finalized │ "+commaInt(s.Pending)+" to go │ "+eta+")", done, width))
+	lines = append(lines, barLineStyled(m.th, "PROGRESS", "  [", "] "+percent(done)+"  ("+commaInt(o.finalized)+" / "+
+		commaInt(s.Total)+" finalized │ "+commaInt(s.Pending)+" to go │ "+eta+")", done, width, m.th.barFill))
 	lines = append(lines, "")
 
 	// --- live pipeline ----------------------------------------------------
@@ -1026,10 +1073,10 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 	if cap > 0 {
 		occ = float64(live) / float64(cap)
 	}
-	lines = append(lines, truncateStr("LIVE PIPELINE ("+humanInt(s.InProgress)+" active claims)", width))
-	lines = append(lines, barLine("  Channels: [",
+	lines = append(lines, m.th.section.Render(truncateStr("LIVE PIPELINE ("+humanInt(s.InProgress)+" active claims)", width)))
+	lines = append(lines, barLineStyled(m.th, "  Channels:", " [",
 		"] "+itoa(live)+"/"+itoa(cap)+" ("+percent(occ)+")   Queue waiting channel: "+humanInt(s.Dialing),
-		occ, width))
+		occ, width, channelFill(m.th, occ)))
 	lines = append(lines, "  Ringing: "+humanInt(s.Ringing)+"   │  In call (IVR): "+humanInt(s.InCall))
 	if s.Dialing > cap && cap > 0 {
 		// Expected, not a problem: the batch is claimed before a slot is free.
@@ -1040,13 +1087,29 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 		if o.taken.Sub(r.HeartbeatAt) > m.deps.HeartbeatTTL {
 			continue
 		}
-		lines = append(lines, truncateStr("  run pid "+itoa(r.PID)+": slots "+itoa(r.SlotsUsed)+"/"+itoa(r.MaxChannels)+
+		lines = append(lines, m.th.dim.Render(truncateStr("  run pid "+itoa(r.PID)+": slots "+itoa(r.SlotsUsed)+"/"+itoa(r.MaxChannels)+
 			"  in flight "+itoa(r.InFlight)+"  originated "+itoa(r.Originated)+
-			"  interested "+itoa(r.Interested)+"  heartbeat "+formatAge(o.taken.Sub(r.HeartbeatAt))+" ago", width))
+			"  interested "+itoa(r.Interested)+"  heartbeat "+formatAge(o.taken.Sub(r.HeartbeatAt))+" ago", width)))
 	}
 	if o.fresh == 0 {
 		lines = append(lines, m.th.dim.Render("  no live run: nothing is being dialed for this campaign"))
 	}
+	lines = append(lines, "")
+
+	// --- trends -----------------------------------------------------------
+	// The sparklines are drawn from the in-memory ring of the last refreshes,
+	// so the shape of the last ~80 s is visible without storing anything.
+	cpsSeries, finSeries := sampleRates(p.samples)
+	cpsNow, finNow := "", ""
+	if o.observedSet {
+		cpsNow = trimFloat(o.observed) + "/s"
+	}
+	if o.finalizedRateSet {
+		finNow = trimFloat(o.finalizedPerSec) + "/s"
+	}
+	lines = append(lines, m.th.section.Render(truncateStr("TRENDS (last "+itoa(overviewSamplesKept)+" refreshes)", width)))
+	lines = append(lines, trendRow(m.th, "CPS", cpsNow, cpsSeries, width))
+	lines = append(lines, trendRow(m.th, "Finalized/s", finNow, finSeries, width))
 	lines = append(lines, "")
 
 	// --- outcomes next to the health block --------------------------------
@@ -1095,8 +1158,9 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 	if rightWidth < 24 {
 		rightWidth = 24
 	}
-	lines = append(lines, truncateStr(padRight("OUTCOMES (Finalized: "+humanInt(o.finalized)+")", leftWidth)+
-		gap+"HEALTH & RATES (Last "+window+": "+humanInt(o.rate.Total)+")", width))
+	lines = append(lines, m.th.section.Render(truncateStr(
+		padRight("OUTCOMES (Finalized: "+humanInt(o.finalized)+")", leftWidth)+
+			gap+"HEALTH & RATES (Last "+window+": "+humanInt(o.rate.Total)+")", width)))
 	for i := 0; i < len(outcomes) || i < len(health); i++ {
 		left, right := "", ""
 		if i < len(outcomes) {
@@ -1106,9 +1170,10 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 			right = health[i]
 		}
 		// Each column is truncated before joining so the right one is never cut
-		// mid-number by the frame width.
-		lines = append(lines, truncateStr(padRight(truncateStr("  "+left, leftWidth), leftWidth)+
-			gap+truncateStr(right, rightWidth), width))
+		// mid-number by the frame width; the styles go on last, once the row is
+		// known to fit.
+		lines = append(lines, twoColRow("  "+left, right, leftWidth, rightWidth, width,
+			m.th.value, m.th.subtitle))
 	}
 	// The cause ranking needs the whole width: it is the line that tells a bad
 	// lead list apart from a saturated trunk.
@@ -1134,16 +1199,26 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 			active++
 		}
 	}
-	lines = append(lines, "LISTS ("+itoa(len(o.lists))+" total, "+itoa(active)+" ACTIVE; only ACTIVE ones are dialed)")
+	lines = append(lines, m.th.section.Render(truncateStr("LISTS ("+itoa(len(o.lists))+" total, "+itoa(active)+
+		" ACTIVE; only ACTIVE ones are dialed)", width)))
 	const maxLists = 8
 	for i, l := range o.lists {
 		if i >= maxLists {
 			lines = append(lines, m.th.dim.Render("  … and "+itoa(len(o.lists)-maxLists)+" more (Lists tab)"))
 			break
 		}
-		lines = append(lines, truncateStr("  "+padRight(l.Name, 24)+" "+padRight(string(l.Status), 8)+
-			" leads="+humanInt(l.Total)+" pending="+humanInt(l.Pending)+
-			" pressed1="+humanInt(l.Interested)+" calls="+humanInt(l.Calls), width))
+		// The row is assembled in three plain segments and the status one is
+		// chipped last, so the padding is decided before any ANSI exists and the
+		// columns cannot drift.
+		head := "  " + padRight(l.Name, 24) + " "
+		status := padRight(string(l.Status), 8)
+		tail := " leads=" + humanInt(l.Total) + " pending=" + humanInt(l.Pending) +
+			" pressed1=" + humanInt(l.Interested) + " calls=" + humanInt(l.Calls)
+		if len([]rune(head+status+tail)) > width {
+			lines = append(lines, truncateStr(head+string(l.Status)+tail, width))
+			continue
+		}
+		lines = append(lines, head+m.th.statusChip(string(l.Status)).Render(status)+tail)
 	}
 	if active == 0 && len(o.lists) > 0 {
 		lines = append(lines, m.th.bannerErr.Render("no ACTIVE list: a run would refuse to start"))

@@ -345,7 +345,7 @@ func (m *Model) View() string {
 	}
 	top := m.top()
 	header := m.th.title.Render("goivr "+m.deps.Version) +
-		m.th.subtitle.Render("  ›  ") +
+		m.th.dim.Render("  ›  ") +
 		m.th.subtitle.Render(top.title(m))
 
 	sections := []string{header, "", top.view(m)}
@@ -378,8 +378,13 @@ func (m *Model) statusBar() string {
 		campaign = "-"
 	}
 	refreshed := "-"
+	stale := false
 	if !m.lastRefresh.IsZero() {
-		refreshed = formatAge(time.Since(m.lastRefresh)) + " ago"
+		age := time.Since(m.lastRefresh)
+		refreshed = formatAge(age) + " ago"
+		// Two ticks without a refresh means the ticker is late: amber, not red,
+		// because the screen still holds the last honest read.
+		stale = age > 2*refreshInterval
 	}
 	parts := []string{
 		"db " + m.deps.DBPath,
@@ -389,6 +394,15 @@ func (m *Model) statusBar() string {
 	line := strings.Join(parts, "  ·  ")
 	if m.w > 0 {
 		line = truncateStr(line, m.w-2)
+	}
+	if stale {
+		// The stale segment is painted inside the bar instead of replacing it,
+		// so the layout and the text of the line are exactly the same.
+		cut := strings.LastIndex(line, "refreshed ")
+		if cut >= 0 {
+			return m.th.statusBar.Width(m.w).Render(line[:cut]) +
+				m.th.statusAgeWarn.Render(line[cut:])
+		}
 	}
 	return m.th.statusBar.Width(m.w).Render(line)
 }

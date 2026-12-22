@@ -23,7 +23,7 @@ func TestDBStatusReportsTheHealthOfTheFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("db status: %v", err)
 	}
-	for _, want := range []string{"schema version: 8", "journal mode:   WAL", "campaigns", "webhook_queue", "runs", "executions:"} {
+	for _, want := range []string{"schema version: 9", "journal mode:   WAL", "campaigns", "webhook_queue", "runs", "executions:"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("db status output is missing %q:\n%s", want, out)
 		}

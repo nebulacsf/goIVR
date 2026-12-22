@@ -41,8 +41,12 @@ func (t *tableView) applyTheme(th theme) {
 		plain := lipgloss.NewStyle()
 		s = table.Styles{Header: plain.Bold(true), Cell: plain, Selected: plain.Bold(true)}
 	} else {
-		s.Header = s.Header.BorderStyle(lipgloss.NormalBorder()).
-			BorderForeground(lipgloss.Color("240")).BorderBottom(true).Bold(true)
+		s.Header = s.Header.
+			BorderStyle(lipgloss.NormalBorder()).
+			BorderForeground(lipgloss.Color("212")).
+			BorderBottom(true).
+			Bold(true).Foreground(lipgloss.Color("212"))
+		s.Selected = s.Selected.Bold(true).Foreground(lipgloss.Color("212"))
 	}
 	t.tbl.SetStyles(s)
 	t.styled, t.styledBy = true, th.plain
@@ -141,13 +145,20 @@ func row(cols []table.Column, cells ...string) table.Row {
 		if i < len(cells) {
 			cell = cells[i]
 		}
-		out[i] = truncateStr(cell, cols[i].Width)
+		if visibleWidth(cell) > cols[i].Width {
+			// A styled cell is never cut mid-sequence: an overflowing chip
+			// falls back to truncating its plain text.
+			cell = truncateStr(stripANSI(cell), cols[i].Width)
+		}
+		out[i] = cell
 	}
 	return out
 }
 
 // tabsView renders the tab strip of a multi-tab screen. The active tab carries
 // the highlight; the rest are dim, so which panel the keys act on is obvious.
+// Colours are the only difference: the text and the join with a single space
+// are what keeps the strip one line tall on a 24-row terminal.
 func tabsView(th theme, names []string, active int) string {
 	parts := make([]string, len(names))
 	for i, n := range names {

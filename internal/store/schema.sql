@@ -222,6 +222,11 @@ CREATE INDEX IF NOT EXISTS idx_call_logs_lead       ON call_logs (lead_id);
 CREATE INDEX IF NOT EXISTS idx_call_logs_uniqueid   ON call_logs (uniqueid);
 CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_started ON call_logs (campaign_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_phone   ON call_logs (campaign_id, phone);
+-- Covers the hangup-cause ranking of one campaign (Store.TopHangupCauses): the
+-- aggregate is answered by an index-only scan, already ordered by cause, so a
+-- table that grows while a run is dialing does not turn the dashboard read into
+-- a full scan.
+CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_cause   ON call_logs (campaign_id, hangup_cause);
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_due    ON webhook_queue (state, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_webhook_queue_lead   ON webhook_queue (lead_id);
 CREATE INDEX IF NOT EXISTS idx_run_state_heartbeat  ON run_state (heartbeat_at);

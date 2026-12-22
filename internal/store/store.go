@@ -38,7 +38,12 @@ var schemaSQL string
 //	v8: auto-reset policy. `campaigns` gains auto_reset (0/1, default 1) and
 //	    auto_reset_limit (default 0 = no limit) and `runs` gains auto_resets,
 //	    the number of recycle passes one execution performed. Additive too.
-const schemaVersion = 8
+//	v9: nothing but an index. `call_logs` gains
+//	    idx_call_logs_campaign_cause (campaign_id, hangup_cause), which turns
+//	    the dashboard's hangup-cause ranking into an index-only scan. It needs
+//	    no Go step because the CREATE INDEX statements of schema.sql are
+//	    applied at the end of migrate, once the v5/v6 table rebuilds are done.
+const schemaVersion = 9
 
 // ErrNotFound is returned when a campaign or lead lookup fails.
 var ErrNotFound = errors.New("store: not found")

@@ -204,7 +204,10 @@ func (s *Store) ResolveList(ctx context.Context, campaignID int64, ref string) (
 // ListRows returns every list of a campaign with its counters, newest last.
 // The lead aggregate is one LEFT JOIN + GROUP BY and the call counter is a
 // scalar subquery, the same shape ListCampaigns uses to keep the joins from
-// multiplying each other's rows.
+// multiplying each other's rows. That subquery is answered by
+// idx_call_logs_list (list_id): without the index it is a full scan of
+// call_logs per list, which is what made the LISTS block of the Overview expire
+// while a run was filling the log.
 func (s *Store) ListRows(ctx context.Context, campaignID int64) ([]ListSummary, error) {
 	q := `SELECT ` + listColumns + `,
 	             COUNT(ld.id),

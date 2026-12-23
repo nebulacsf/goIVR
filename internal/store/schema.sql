@@ -222,6 +222,11 @@ CREATE INDEX IF NOT EXISTS idx_call_logs_lead       ON call_logs (lead_id);
 CREATE INDEX IF NOT EXISTS idx_call_logs_uniqueid   ON call_logs (uniqueid);
 CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_started ON call_logs (campaign_id, started_at);
 CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_phone   ON call_logs (campaign_id, phone);
+-- Covers the per-list call counter of Store.ListRows (the LISTS block of the
+-- Overview) and the impact reports of `lists delete` and `campaigns delete`.
+-- Without it every list costs a full scan of call_logs, so a campaign with two
+-- lists re-scanned the whole table on every refresh of the dashboard.
+CREATE INDEX IF NOT EXISTS idx_call_logs_list             ON call_logs (list_id);
 -- Covers the hangup-cause ranking of one campaign (Store.TopHangupCauses): the
 -- aggregate is answered by an index-only scan, already ordered by cause, so a
 -- table that grows while a run is dialing does not turn the dashboard read into

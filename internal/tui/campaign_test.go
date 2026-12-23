@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -609,5 +610,121 @@ func TestOverviewKeepsTheRankingWhenTheAggregateFails(t *testing.T) {
 	// treating the stale ranking as freshly computed.
 	if !p.causesAt.Equal(now) {
 		t.Errorf("a failed aggregate marked the cached ranking as fresh: causesAt = %v, want %v", p.causesAt, now)
+	}
+}
+
+// The tick fires every two seconds and a heavy read takes longer, so a second
+// sequence of queries must never start while the first is still in flight: that
+// pile-up on the four connections of the pool is what made the Overview expire
+// while a run was dialing.
+func TestCampaignPanelReadsAreSingleFlight(t *testing.T) {
+	m, st := campaignsModel(t)
+	if _, err := st.EnsureCampaign(context.Background(), "promo"); err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	p := newCampaignPanel("promo")
+	p.tab = tabOverview
+
+	if cmd := p.refresh(m); cmd == nil {
+		t.Fatal("the first refresh emitted nothing, want the Overview read")
+	}
+	if !p.reading() {
+		t.Fatal("the read was emitted without arming the single-flight guard")
+	}
+	for i := 0; i < 3; i++ {
+		if cmd := p.refresh(m); cmd != nil {
+			t.Fatalf("refresh %d started a second read while one was in flight", i)
+		}
+	}
+	// Even the forced refresh respects the guard: two sequences must never overlap.
+	if cmd := p.refreshForce(m, true); cmd != nil {
+		t.Error("a forced refresh overlapped the in-flight read")
+	}
+
+	// Switching tabs reads the new tab immediately: the flight is per tab.
+	p.tab = tabConfig
+	if cmd := p.refresh(m); cmd == nil {
+		t.Error("switching tabs was blocked by the in-flight read of the previous tab")
+	}
+
+	// An answer frees the guard whatever it carries; a timeout is an answer too.
+	p.update(m, dataMsg{key: "campaign-config", err: context.DeadlineExceeded})
+	if p.flight["campaign-config"] {
+		t.Error("a failed read left the single-flight guard armed")
+	}
+	p.tab = tabOverview
+	p.update(m, dataMsg{key: "campaign-overview", err: context.DeadlineExceeded})
+	if p.reading() {
+		t.Error("the answer did not clear the single-flight guard")
+	}
+	if cmd := p.refresh(m); cmd == nil {
+		t.Error("after the answer the refresh emitted nothing")
+	}
+}
+
+// A read that runs out of time is a busy database, not a broken screen: the
+// counters already painted must survive and the banner must be a soft note
+// instead of the red error that used to replace the whole dashboard.
+func TestOverviewKeepsTheDataWhenTheReadTimesOut(t *testing.T) {
+	now := time.Now().UTC()
+	m, p := overviewPanel(t, overviewFixture(now))
+	before := p.overview
+
+	p.handleData(m, dataMsg{key: "campaign-overview", err: context.DeadlineExceeded})
+
+	if m.bannerKind != bannerInfo {
+		t.Errorf("banner kind = %v, want bannerInfo for a timeout", m.bannerKind)
+	}
+	if m.bannerText == "" {
+		t.Error("a timeout published no note at all")
+	}
+	if p.overview.campaign != before.campaign || p.overview.stats.Failed != before.stats.Failed {
+		t.Errorf("a timeout replaced the painted counters: %+v", p.overview.stats)
+	}
+	if len(p.samples) != 0 {
+		t.Errorf("a timeout fed %d samples into the sparkline ring", len(p.samples))
+	}
+
+	// Any other error is real and still deserves the red banner.
+	p.handleData(m, dataMsg{key: "campaign-overview", err: store.ErrNotFound})
+	if m.bannerKind != bannerErr {
+		t.Errorf("banner kind = %v, want bannerErr for a real error", m.bannerKind)
+	}
+}
+
+// The cause counts come from a cached aggregate over the whole call_logs history
+// while stats.Failed is the failure counter of this refresh: mixing them as
+// numerator and denominator reported shares over 100 %.
+func TestTopCauseSharesNeverExceedOneHundredPercent(t *testing.T) {
+	now := time.Now().UTC()
+	d := overviewFixture(now)
+	d.causes = []store.HangupCauseStat{
+		{Value: "Call Rejected", Count: 190200},
+		{Value: "5", Count: 166200},
+		{Value: "Normal Clearing", Count: 115700},
+	}
+	d.stats.Failed = 1000 // the cached ranking is far ahead of this refresh
+	m, p := overviewPanel(t, d)
+
+	view := strings.Join(p.overviewLines(m), "\n")
+	if !strings.Contains(view, "Top Causes:") {
+		t.Fatalf("the dashboard has no cause line:\n%s", view)
+	}
+	for _, line := range p.overviewLines(m) {
+		if !strings.Contains(line, "Top Causes:") {
+			continue
+		}
+		for _, token := range strings.Split(line, "(") {
+			if i := strings.Index(token, "%"); i > 0 {
+				var v float64
+				if _, err := fmt.Sscanf(token[:i], "%g", &v); err == nil && v > 100 {
+					t.Errorf("cause share %v%% is over 100%%: %q", v, line)
+				}
+			}
+		}
+	}
+	// The shares are of the ranking itself: 190200 of 472100 is ~40.3 %.
+	if !strings.Contains(view, "Call Rejected(40.3%)") {
+		t.Errorf("the share was not computed against the ranking total:\n%s", view)
 	}
 }

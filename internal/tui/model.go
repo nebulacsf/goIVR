@@ -208,6 +208,13 @@ type rowsInvalidator interface {
 	invalidateRows()
 }
 
+// readingReporter is a panel that can tell the status bar a read of the screen
+// is in flight: with a busy database the tick fires faster than the query
+// returns, and the operator has to see that as slowness and not as a freeze.
+type readingReporter interface {
+	reading() bool
+}
+
 // refreshNow is the manual refresh: like refresh, but bypassing any cache.
 func (m *Model) refreshNow() tea.Cmd {
 	if f, ok := m.top().(forceRefresher); ok {
@@ -417,6 +424,12 @@ func (m *Model) statusBar() string {
 		"db " + m.deps.DBPath,
 		"campaign " + campaign,
 		"refreshed " + refreshed,
+	}
+	// A read still in flight is shown as such: with a busy database the tick
+	// fires faster than the query returns, and the operator has to read that as
+	// slowness instead of a frozen screen.
+	if r, ok := m.top().(readingReporter); ok && r.reading() {
+		parts = append(parts, "reading…")
 	}
 	line := strings.Join(parts, "  ·  ")
 	if m.w > 0 {

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -140,6 +141,22 @@ type campaignPanel struct {
 	causesFailed int
 	causesInit   bool
 
+	// The LISTS block is the other aggregate of the screen: ListRows walks the
+	// leads of the campaign and counts the call_logs of each list, so it is
+	// reused for listsCacheTTL and re-read when the lead counter moved (an
+	// import or a delete is exactly what changes the number of rows).
+	listsRows  []store.ListSummary
+	listsAt    time.Time
+	listsTotal int
+	listsInit  bool
+
+	// flight holds the dataMsg key of every read this panel has emitted and not
+	// yet received. The tick fires every two seconds and a slow read takes
+	// longer than that, so without this guard three sequences of six queries
+	// would overlap on the four connections of the pool and expire by
+	// congestion rather than by cost. It only ever moves on the event loop.
+	flight map[string]bool
+
 	lists    tableView
 	listCols []table.Column
 
@@ -234,6 +251,54 @@ func newCampaignPanel(name string) *campaignPanel {
 
 func (p *campaignPanel) title(*Model) string { return "campaign " + p.name }
 
+// tabKey is the dataMsg key of the active tab. It is also the key of the
+// single-flight guard, so the panel can hold at most one read in flight per
+// tab and a slow query of the tab the operator left can never block the one
+// they are looking at.
+func (p *campaignPanel) tabKey() string {
+	switch p.tab {
+	case tabLists:
+		return "campaign-lists"
+	case tabLeads:
+		return "campaign-leads"
+	case tabCalls:
+		return "campaign-calls"
+	case tabRuns:
+		return "campaign-runs"
+	case tabConfig:
+		return "campaign-config"
+	default:
+		return "campaign-overview"
+	}
+}
+
+// arm marks the read of a tab as in flight and reports whether it may be
+// emitted: a key already flying is refused. It runs on the event loop, which is
+// what makes the guard race-free.
+func (p *campaignPanel) arm(key string) bool {
+	if p.flight == nil {
+		p.flight = map[string]bool{}
+	}
+	if p.flight[key] {
+		return false
+	}
+	p.flight[key] = true
+	return true
+}
+
+// reading reports whether a read of the active tab is in flight: the status bar
+// shows it so a slow database reads as a slow screen, not as a stuck one.
+func (p *campaignPanel) reading() bool { return p.flight[p.tabKey()] }
+
+// invalidateRows drops the cached aggregates of the campaign screen, so the
+// next refresh reads them again after a bridged command changed the data.
+func (p *campaignPanel) invalidateRows() {
+	p.listsInit = false
+	p.listsAt = time.Time{}
+	p.causesInit = false
+	p.causesAt = time.Time{}
+}
+
 func (p *campaignPanel) init(m *Model) tea.Cmd {
 	m.activeCampaign = p.name
 	return p.refresh(m)
@@ -284,14 +349,30 @@ func (p *campaignPanel) helpForTab() screenKeys {
 // refresh loads only the active tab: the leads and calls queries are the
 // expensive ones and there is no point running them while the operator is
 // looking at the counters.
-func (p *campaignPanel) refresh(m *Model) tea.Cmd {
+func (p *campaignPanel) refresh(m *Model) tea.Cmd { return p.refreshForce(m, false) }
+
+// refreshForce is the read of the active tab; force bypasses the aggregate
+// caches of the tab (the manual `r` key).
+//
+// Two things keep a slow database from turning into a red banner. The first is
+// single flight: the tick fires every two seconds and a heavy read takes
+// longer, so a second sequence of queries must never start while the first is
+// still in flight; that pile-up on the four connections of the pool is what
+// made the Overview expire while a run was dialing. The second is that the
+// flight is keyed by the tab, so switching tabs reads the new one immediately
+// instead of waiting for a query nobody is waiting for any more.
+func (p *campaignPanel) refreshForce(m *Model, force bool) tea.Cmd {
+	key := p.tabKey()
+	if !p.arm(key) {
+		return nil
+	}
 	switch p.tab {
 	case tabOverview:
-		return fetch("campaign-overview", func(ctx context.Context) (overviewResult, error) {
-			return p.loadOverview(ctx, m)
+		return fetch(key, func(ctx context.Context) (overviewResult, error) {
+			return p.loadOverview(ctx, m, force)
 		})
 	case tabLists:
-		return fetch("campaign-lists", func(ctx context.Context) ([]store.ListSummary, error) {
+		return fetch(key, func(ctx context.Context) ([]store.ListSummary, error) {
 			c, err := m.deps.Store.CampaignByName(ctx, p.name)
 			if err != nil {
 				return nil, err
@@ -299,7 +380,7 @@ func (p *campaignPanel) refresh(m *Model) tea.Cmd {
 			return m.deps.Store.ListRows(ctx, c.ID)
 		})
 	case tabLeads:
-		return fetch("campaign-leads", func(ctx context.Context) (leadsData, error) {
+		return fetch(key, func(ctx context.Context) (leadsData, error) {
 			c, err := m.deps.Store.CampaignByName(ctx, p.name)
 			if err != nil {
 				return leadsData{}, err
@@ -324,7 +405,7 @@ func (p *campaignPanel) refresh(m *Model) tea.Cmd {
 			return leadsData{rows: rows}, err
 		})
 	case tabCalls:
-		return fetch("campaign-calls", func(ctx context.Context) (callsData, error) {
+		return fetch(key, func(ctx context.Context) (callsData, error) {
 			c, err := m.deps.Store.CampaignByName(ctx, p.name)
 			if err != nil {
 				return callsData{}, err
@@ -339,7 +420,7 @@ func (p *campaignPanel) refresh(m *Model) tea.Cmd {
 			return callsData{rows: rows}, err
 		})
 	case tabRuns:
-		return fetch("campaign-runs", func(ctx context.Context) (runsData, error) {
+		return fetch(key, func(ctx context.Context) (runsData, error) {
 			c, err := m.deps.Store.CampaignByName(ctx, p.name)
 			if err != nil {
 				return runsData{}, err
@@ -352,7 +433,7 @@ func (p *campaignPanel) refresh(m *Model) tea.Cmd {
 			return runsData{rows: rows}, err
 		})
 	default:
-		return fetch("campaign-config", func(ctx context.Context) (campaignData, error) {
+		return fetch(key, func(ctx context.Context) (campaignData, error) {
 			c, err := m.deps.Store.CampaignByName(ctx, p.name)
 			if err != nil {
 				return campaignData{}, err
@@ -368,17 +449,27 @@ func (p *campaignPanel) refresh(m *Model) tea.Cmd {
 // the CLI cannot show different numbers for the same moment. It returns the
 // sample the next refresh diffs against, and does not compute the delta
 // itself: that happens on the event loop, where the previous sample lives.
-func (p *campaignPanel) loadOverview(ctx context.Context, m *Model) (overviewResult, error) {
-	c, err := m.deps.Store.CampaignByName(ctx, p.name)
+//
+// Every store call goes through read, so each one carries its own deadline:
+// the six queries of a refresh no longer share a single budget, which is what
+// used to expire the whole sequence as soon as one of them was slow.
+func (p *campaignPanel) loadOverview(ctx context.Context, m *Model, force bool) (overviewResult, error) {
+	c, err := read(ctx, func(ctx context.Context) (*store.Campaign, error) {
+		return m.deps.Store.CampaignByName(ctx, p.name)
+	})
 	if err != nil {
 		return overviewResult{}, err
 	}
 	now := time.Now().UTC()
-	stats, err := m.deps.Store.CampaignStats(ctx, c.ID)
+	stats, err := read(ctx, func(ctx context.Context) (store.Stats, error) {
+		return m.deps.Store.CampaignStats(ctx, c.ID)
+	})
 	if err != nil {
 		return overviewResult{}, err
 	}
-	runs, err := m.deps.Store.ListRunStates(ctx, c.ID)
+	runs, err := read(ctx, func(ctx context.Context) ([]store.RunState, error) {
+		return m.deps.Store.ListRunStates(ctx, c.ID)
+	})
 	if err != nil {
 		return overviewResult{}, err
 	}
@@ -394,19 +485,23 @@ func (p *campaignPanel) loadOverview(ctx context.Context, m *Model) (overviewRes
 			cap = r.MaxChannels
 		}
 	}
-	rate, err := m.deps.Store.CallRateSince(ctx, c.ID, now.Add(-5*time.Minute))
+	rate, err := read(ctx, func(ctx context.Context) (store.CallRate, error) {
+		return m.deps.Store.CallRateSince(ctx, c.ID, now.Add(-5*time.Minute))
+	})
 	if err != nil {
 		return overviewResult{}, err
 	}
 	causes := p.loadCauses(ctx, m, c.ID, stats.Failed, now)
-	hooksP, hooksD, err := m.deps.Store.WebhookQueueDepth(ctx)
+	type hookDepth struct{ pending, dead int }
+	hooks, err := read(ctx, func(ctx context.Context) (hookDepth, error) {
+		pending, dead, err := m.deps.Store.WebhookQueueDepth(ctx)
+		return hookDepth{pending: pending, dead: dead}, err
+	})
 	if err != nil {
 		return overviewResult{}, err
 	}
-	lists, err := m.deps.Store.ListRows(ctx, c.ID)
-	if err != nil {
-		return overviewResult{}, err
-	}
+	hooksP, hooksD := hooks.pending, hooks.dead
+	lists := p.loadLists(ctx, m, c.ID, stats.Total, now, force)
 	finalized := stats.Total - stats.Pending - stats.InProgress
 	if finalized < 0 {
 		finalized = 0
@@ -474,6 +569,29 @@ func (p *campaignPanel) loadCauses(ctx context.Context, m *Model, campaignID int
 	}
 	p.causes, p.causesAt, p.causesFailed, p.causesInit = causes, now, failed, true
 	return causes
+}
+
+// loadLists returns the per-list counters of the LISTS block, recomputing them
+// only when the cache expired or the number of leads moved (an import, a
+// delete or a reset is exactly what changes it). ListRows aggregates every lead
+// of the campaign and counts the call_logs of each list, so it is the other
+// heavy read of the screen.
+//
+// It is best-effort like loadCauses: a failed read keeps the counters the
+// operator was already reading and leaves the cache untouched, so the next tick
+// retries instead of serving a stale answer as fresh.
+func (p *campaignPanel) loadLists(ctx context.Context, m *Model, campaignID int64, total int, now time.Time, force bool) []store.ListSummary {
+	if !force && p.listsInit && total == p.listsTotal && now.Sub(p.listsAt) < listsCacheTTL {
+		return p.listsRows
+	}
+	rows, err := read(ctx, func(ctx context.Context) ([]store.ListSummary, error) {
+		return m.deps.Store.ListRows(ctx, campaignID)
+	})
+	if err != nil {
+		return p.listsRows
+	}
+	p.listsRows, p.listsAt, p.listsTotal, p.listsInit = rows, now, total, true
+	return rows
 }
 
 // freshOriginated sums the originated counter of the live runs only: a stale
@@ -574,7 +692,18 @@ func (p *campaignPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 }
 
 func (p *campaignPanel) handleData(m *Model, d dataMsg) tea.Cmd {
+	// The answer frees the flight whatever it says: an error is an answer too,
+	// and leaving the guard armed on a failure would freeze the screen forever.
+	delete(p.flight, d.key)
 	if d.err != nil {
+		if errors.Is(d.err, context.DeadlineExceeded) || errors.Is(d.err, context.Canceled) {
+			// Best-effort: a read that ran out of time is a database that is
+			// busy, not a screen that is broken. The counters already painted
+			// are kept and the next tick retries; a banner here would replace a
+			// useful dashboard with an error for a condition that fixes itself.
+			m.setBanner(bannerInfo, "read timed out: keeping the last counters, retrying on the next tick")
+			return nil
+		}
 		m.setBanner(bannerErr, d.err.Error())
 		return nil
 	}
@@ -1180,13 +1309,21 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 	if len(o.causes) == 0 {
 		lines = append(lines, m.th.dim.Render("  Top Causes: none yet"))
 	} else {
+		// The share is computed against the sum of the ranking itself, not
+		// against stats.Failed: the counts come from a cached aggregate over the
+		// whole call_logs history while stats.Failed is the failure counter of
+		// this refresh, so mixing them reported shares over 100 %.
+		ranked := 0
+		for _, cause := range o.causes {
+			ranked += cause.Count
+		}
 		parts := make([]string, 0, len(o.causes))
 		for _, cause := range o.causes {
 			value := cause.Value
 			if value == "" {
 				value = "(none)"
 			}
-			parts = append(parts, value+"("+percent(share(cause.Count, s.Failed))+")")
+			parts = append(parts, value+"("+percent(share(cause.Count, ranked))+")")
 		}
 		lines = append(lines, truncateStr("  Top Causes: "+strings.Join(parts, " "), width))
 	}

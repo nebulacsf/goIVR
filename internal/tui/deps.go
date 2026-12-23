@@ -72,9 +72,21 @@ type Deps struct {
 	HeartbeatTTL time.Duration
 }
 
-// queryTimeout bounds every read the dashboards issue, so a busy database
-// cannot freeze the event loop for long.
-const queryTimeout = 5 * time.Second
+// readTimeout bounds one dashboard read of the store, so a busy database cannot
+// freeze the event loop for long.
+//
+// It is the budget of a single query, not of a whole refresh: the Overview asks
+// six questions in a row and each of them gets its own context (see read), so a
+// slow sequence cannot expire the deadline of the queries that follow. It is
+// deliberately above busy_timeout(5000) of the store, so waiting for a writer
+// surfaces as a slow read instead of a deadline.
+const readTimeout = 10 * time.Second
+
+// listsCacheTTL is how long the per-list counters of the Overview are reused.
+// ListRows aggregates every lead of the campaign and counts the call_logs of
+// each list, so it is the heaviest read of the campaign screen; the live
+// counters around it (run_state) keep their own read on every tick.
+const listsCacheTTL = 10 * time.Second
 
 // aggregateTimeout is the budget of the whole-table aggregates a dashboard
 // issues (the hangup-cause ranking). They walk more rows than the point reads
@@ -97,7 +109,7 @@ const campaignsCacheTTL = 30 * time.Second
 
 // queryContext is the context of one dashboard read.
 func (d Deps) queryContext() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), queryTimeout)
+	return context.WithTimeout(context.Background(), readTimeout)
 }
 
 // aggregateContext derives the context of one aggregate read. It deliberately
@@ -108,13 +120,26 @@ func aggregateContext(ctx context.Context) (context.Context, context.CancelFunc)
 	return context.WithTimeout(context.WithoutCancel(ctx), aggregateTimeout)
 }
 
+// read runs one store call of a dashboard sequence with a deadline of its own.
+// The Overview asks six questions in a row; sharing one budget made a slow
+// reading look like a broken one, because the deadline measured their sum
+// instead of each query. Detaching from the parent context is what makes the
+// deadline per call: an answer that arrives late is still discarded by the key
+// in dataMsg, so cancelling here would only throw away work already done.
+func read[T any](ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readTimeout)
+	defer cancel()
+	return fn(cctx)
+}
+
 // fetch runs one dashboard read off the event loop. The key in the returned
 // dataMsg lets the panel that asked ignore an answer that belongs to a query it
 // is no longer waiting for (a slow read from a screen the operator already
-// left).
+// left). The context it hands to fn is the outer budget of the sequence; the
+// individual store calls of that sequence derive their own deadline with read.
 func fetch[T any](key string, fn func(ctx context.Context) (T, error)) tea.Cmd {
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
 		defer cancel()
 		v, err := fn(ctx)
 		return dataMsg{key: key, data: v, err: err}

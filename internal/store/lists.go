@@ -209,6 +209,22 @@ func (s *Store) ResolveList(ctx context.Context, campaignID int64, ref string) (
 // call_logs per list, which is what made the LISTS block of the Overview expire
 // while a run was filling the log.
 func (s *Store) ListRows(ctx context.Context, campaignID int64) ([]ListSummary, error) {
+	return s.ListRowsWindow(ctx, campaignID, Window{})
+}
+
+// ListRowsWindow is ListRows with the per-list call counter restricted to the
+// attempts started inside the window; the lead counters stay as they are.
+func (s *Store) ListRowsWindow(ctx context.Context, campaignID int64, w Window) ([]ListSummary, error) {
+	callWhere := `cl.list_id = l.id`
+	callArgs := make([]any, 0, 2)
+	if since := w.SinceStamp(); since != "" {
+		callWhere += ` AND cl.started_at >= ?`
+		callArgs = append(callArgs, since)
+	}
+	if until := w.UntilStamp(); until != "" {
+		callWhere += ` AND cl.started_at < ?`
+		callArgs = append(callArgs, until)
+	}
 	q := `SELECT ` + listColumns + `,
 	             COUNT(ld.id),
 	             COALESCE(SUM(ld.state = ?), 0),
@@ -221,17 +237,20 @@ func (s *Store) ListRows(ctx context.Context, campaignID int64) ([]ListSummary, 
 	             COALESCE(SUM(ld.state = ?), 0),
 	             COALESCE(SUM(ld.state = ?), 0),
 	             COALESCE(SUM(ld.state = ?), 0),
-	             (SELECT COUNT(*) FROM call_logs cl WHERE cl.list_id = l.id)
+	             (SELECT COUNT(*) FROM call_logs cl WHERE ` + callWhere + `)
 	      FROM lists l
 	      JOIN campaigns c ON c.id = l.campaign_id
 	      LEFT JOIN leads ld ON ld.list_id = l.id`
-	args := []any{
+	args := make([]any, 0, 12+len(callArgs)+1)
+	args = append(args,
 		string(StatePending),
 		string(StateDialing), string(StateRinging), string(StateInCall),
 		string(StateDialing), string(StateRinging), string(StateInCall),
 		string(StateInterested), string(StateAnswered), string(StateNoAnswer),
 		string(StateBusy), string(StateFailed),
-	}
+	)
+	args = append(args, callArgs...)
+
 	if campaignID > 0 {
 		q += ` WHERE l.campaign_id = ?`
 		args = append(args, campaignID)

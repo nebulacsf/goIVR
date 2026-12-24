@@ -117,6 +117,11 @@ type Model struct {
 	lastRefresh    time.Time
 	quitting       bool
 
+	// window is the range every windowed aggregate reports on. It lives here
+	// because the selector is global: the root screen and every campaign tab
+	// read the same one, and the default is always today.
+	window dateWindow
+
 	// liveRun is the run supervisor of this session, kept here even after its
 	// screen is popped: the child process outlives the screen, so quitting from
 	// anywhere in the interface still has to ask what to do with it.
@@ -142,9 +147,10 @@ func newModel(deps Deps) *Model {
 		help: h,
 		// The campaigns table is the entry screen; it is the only one that is
 		// always meaningful, even against an empty database.
-		stack: []panel{newCampaignsPanel()},
-		w:     100,
-		h:     30,
+		stack:  []panel{newCampaignsPanel()},
+		window: defaultWindow(),
+		w:      100,
+		h:      30,
 	}
 }
 
@@ -344,8 +350,28 @@ func (m *Model) handleGlobal(k tea.KeyMsg) (tea.Cmd, bool) {
 		if _, open := m.top().(*palettePanel); !open {
 			return m.push(newPalettePanel(m)), true
 		}
+	case "t":
+		if _, open := m.top().(*windowPanel); !open {
+			return m.push(newWindowPanel(m.window)), true
+		}
 	}
 	return nil, false
+}
+
+// setWindow applies the selection the window modal returned: it invalidates the
+// cached aggregates of every panel on the stack (the same walk the bridged
+// commands do, because a new range makes every cached aggregate stale) and
+// re-reads the visible screen immediately so the numbers never lag behind the
+// label.
+func (m *Model) setWindow(w dateWindow) tea.Cmd {
+	m.window = w
+	for _, p := range m.stack {
+		if inv, ok := p.(rowsInvalidator); ok {
+			inv.invalidateRows()
+		}
+	}
+	m.setBanner(bannerInfo, "window: "+w.label(time.Now().UTC()))
+	return m.refreshNow()
 }
 
 // requestQuit ends the program unless the session owns something that cannot be
@@ -423,6 +449,7 @@ func (m *Model) statusBar() string {
 	parts := []string{
 		"db " + m.deps.DBPath,
 		"campaign " + campaign,
+		"window " + m.window.label(time.Now().UTC()),
 		"refreshed " + refreshed,
 	}
 	// A read still in flight is shown as such: with a busy database the tick

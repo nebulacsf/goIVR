@@ -92,11 +92,13 @@ func (r Run) EffectiveStatus(now time.Time, ttl time.Duration) RunStatus {
 }
 
 // RunFilter narrows ListRuns. A zero CampaignID means every campaign, an empty
-// Status every status and a zero Limit means a sensible default.
+// Status every status, a zero Limit means a sensible default and a zero Window
+// the whole history.
 type RunFilter struct {
 	CampaignID int64
 	Status     RunStatus
 	Limit      int
+	Window     Window
 }
 
 // defaultRunLimit caps a listing where the caller did not ask for a number, so
@@ -258,10 +260,15 @@ func (s *Store) ListRuns(ctx context.Context, f RunFilter, now time.Time, ttl ti
 		limit = defaultRunLimit
 	}
 	query := `SELECT ` + runColumns + ` FROM runs`
-	args := make([]any, 0, 2)
+	where := make([]string, 0, 3)
+	args := make([]any, 0, 4)
 	if f.CampaignID > 0 {
-		query += ` WHERE campaign_id = ?`
+		where = append(where, "campaign_id = ?")
 		args = append(args, f.CampaignID)
+	}
+	where, args = f.Window.clause("started_at", where, args)
+	if len(where) > 0 {
+		query += ` WHERE ` + strings.Join(where, " AND ")
 	}
 	query += ` ORDER BY started_at DESC, id DESC`
 	// When a status filter is active the limit cannot be pushed into SQL: rows

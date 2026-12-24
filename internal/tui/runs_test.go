@@ -169,7 +169,7 @@ func TestCampaignRunsTabReadsTheExecutionsOfTheCampaign(t *testing.T) {
 	if got := p.runs.selectedID(); got != itoa64(mine) {
 		t.Errorf("selected id = %q, want %q", got, itoa64(mine))
 	}
-	if line := p.runFilterLine(); !strings.Contains(line, "(f) status") {
+	if line := p.runFilterLine(m); !strings.Contains(line, "(f) status") {
 		t.Errorf("the Runs tab filter line does not name the filter key: %q", line)
 	}
 }

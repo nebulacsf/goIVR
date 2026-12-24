@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -163,12 +164,24 @@ func (s *Store) PruneRunStates(ctx context.Context, campaignID int64, olderThan 
 // `run` is active: call_logs only receives a row when the call reaches its final
 // state, so this is "attempts finished in the window", not "attempts in flight".
 func (s *Store) CallRateSince(ctx context.Context, campaignID int64, since time.Time) (CallRate, error) {
-	out := CallRate{Since: since, ByOutcome: make(map[string]int)}
-	query := `SELECT outcome, COUNT(*) FROM call_logs WHERE started_at >= ?`
-	args := []any{since.UTC().Format(timeLayout)}
+	return s.CallRateWindow(ctx, campaignID, Window{Since: since})
+}
+
+// CallRateWindow is CallRateSince with both bounds of the window applied, so it
+// answers "which outcomes did the attempts of this range end with". It backs the
+// WINDOW block of the Overview and the historical fallback of the call rate.
+func (s *Store) CallRateWindow(ctx context.Context, campaignID int64, w Window) (CallRate, error) {
+	out := CallRate{Since: w.Since, ByOutcome: make(map[string]int)}
+	where := make([]string, 0, 3)
+	args := make([]any, 0, 3)
+	where, args = w.clause("started_at", where, args)
 	if campaignID > 0 {
-		query += ` AND campaign_id = ?`
+		where = append(where, `campaign_id = ?`)
 		args = append(args, campaignID)
+	}
+	query := `SELECT outcome, COUNT(*) FROM call_logs`
+	if len(where) > 0 {
+		query += ` WHERE ` + strings.Join(where, " AND ")
 	}
 	query += ` GROUP BY outcome`
 	rows, err := s.db.QueryContext(ctx, query, args...)

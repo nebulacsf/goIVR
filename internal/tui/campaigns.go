@@ -40,6 +40,10 @@ type campaignsPanel struct {
 	rowsAt       time.Time
 	rowsInit     bool
 	rowsInFlight bool
+	// rowsWindow is the identity of the window the cached counters were read
+	// for: switching the selector has to miss the cache instead of painting the
+	// CALLS total of the previous range.
+	rowsWindow string
 }
 
 func newCampaignsPanel() *campaignsPanel {
@@ -100,13 +104,15 @@ func (p *campaignsPanel) refreshForce(m *Model, force bool) tea.Cmd {
 			return live, nil
 		}),
 	}
-	due := force || !p.rowsInit || time.Since(p.rowsAt) >= campaignsCacheTTL
+	win := m.window.resolve(time.Now())
+	winKey := win.SinceStamp() + "|" + win.UntilStamp()
+	due := force || !p.rowsInit || p.rowsWindow != winKey || time.Since(p.rowsAt) >= campaignsCacheTTL
 	if due && !p.rowsInFlight {
 		p.rowsInFlight = true
 		cmds = append(cmds, fetch("campaigns-rows", func(ctx context.Context) ([]store.CampaignSummary, error) {
 			actx, cancel := aggregateContext(ctx)
 			defer cancel()
-			return m.deps.Store.ListCampaigns(actx)
+			return m.deps.Store.ListCampaignsWindow(actx, win)
 		}))
 	}
 	return tea.Batch(cmds...)
@@ -116,6 +122,7 @@ func (p *campaignsPanel) refreshForce(m *Model, force bool) tea.Cmd {
 func (p *campaignsPanel) invalidateRows() {
 	p.rowsInit = false
 	p.rowsAt = time.Time{}
+	p.rowsWindow = ""
 }
 
 func (p *campaignsPanel) help(*Model) screenKeys {
@@ -124,7 +131,7 @@ func (p *campaignsPanel) help(*Model) screenKeys {
 		group(b.Enter, b.Create, b.Delete, b.Import, b.Setup, b.Export, b.Run, b.Stop),
 		group(b.Activate, key.NewBinding(key.WithKeys("N"), key.WithHelp("N", "rename selected")),
 			key.NewBinding(key.WithKeys("C"), key.WithHelp("C", "clone selected")),
-			b.Webhooks, b.Runs, b.Maint),
+			b.Webhooks, b.Runs, b.Maint, b.Window),
 		group(b.Up, b.Down, b.Refresh, b.Palette, b.Help, b.Quit),
 	)
 }
@@ -182,6 +189,8 @@ func (p *campaignsPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 			rows, _ := d.data.([]store.CampaignSummary)
 			now := time.Now().UTC()
 			p.rowsInit, p.rowsAt = true, now
+			win := m.window.resolve(now)
+			p.rowsWindow = win.SinceStamp() + "|" + win.UntilStamp()
 			p.applyData(campaignsData{rows: rows, runs: p.data.runs, taken: now})
 			return nil
 		}
@@ -327,7 +336,7 @@ func (p *campaignsPanel) view(m *Model) string {
 	// The rename/clone/archive/delete keys only exist once a campaign is
 	// selected, so they are announced here instead of in the one-line footer,
 	// which would wrap on an 80-column terminal.
-	hint := summary + ", as of " + formatClock(p.data.taken)
+	hint := summary + ", as of " + formatClock(p.data.taken) + ", window " + m.window.label(time.Now())
 	if name := p.tbl.selectedID(); name != "" {
 		hint += "   (N) rename  (C) clone  (a/A) activate/archive  (d) delete  (enter) open " + name
 	}

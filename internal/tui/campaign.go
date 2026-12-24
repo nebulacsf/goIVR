@@ -48,6 +48,12 @@ type overviewData struct {
 	eta    time.Duration
 	etaSet bool
 
+	// winStats is the outcome breakdown of the call_logs started inside the
+	// selected window. It is separate from stats (the current queue) because
+	// only call_logs carries a timestamp: the WINDOW block is the historical
+	// report, the pipeline above it is the live queue.
+	winStats store.CallWindowStats
+
 	// warnings lists the situations where the counters misrepresent the real
 	// concurrency (dead heartbeats, several runs, live calls over the cap, a
 	// stored max-channels the live process does not use).
@@ -139,6 +145,10 @@ type campaignPanel struct {
 	causes       []store.HangupCauseStat
 	causesAt     time.Time
 	causesFailed int
+	// causesWindow is the identity of the window the cached ranking was read
+	// for: changing the selector has to miss the cache, or the ranking of the
+	// previous range would be painted under the new label until the TTL expires.
+	causesWindow string
 	causesInit   bool
 
 	// The LISTS block is the other aggregate of the screen: ListRows walks the
@@ -149,6 +159,9 @@ type campaignPanel struct {
 	listsAt    time.Time
 	listsTotal int
 	listsInit  bool
+	// listsWindow is the window identity the cached list rows were read for,
+	// for the same reason as causesWindow.
+	listsWindow string
 
 	// flight holds the dataMsg key of every read this panel has emitted and not
 	// yet received. The tick fires every two seconds and a slow read takes
@@ -171,7 +184,6 @@ type campaignPanel struct {
 	callCols    []table.Column
 	callOutcome string
 	callPhone   string
-	callSince   string
 	callLimit   int
 
 	// runs is the execution history of this campaign. It reads the same rows
@@ -315,7 +327,7 @@ func (p *campaignPanel) helpForTab() screenKeys {
 	case tabLists:
 		return hints(
 			group(b.Pause, b.Activate, b.Archive, b.Delete, b.AllBut, b.NewItem, b.Import),
-			group(b.Tab, b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
+			group(b.Tab, b.Window, b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
 		)
 	case tabLeads:
 		return hints(
@@ -324,12 +336,12 @@ func (p *campaignPanel) helpForTab() screenKeys {
 		)
 	case tabCalls:
 		return hints(
-			group(b.Enter),
+			group(b.Enter, b.Window),
 			group(b.Tab, b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
 		)
 	case tabRuns:
 		return hints(
-			group(b.Stop, b.Enter, b.Filter),
+			group(b.Stop, b.Enter, b.Filter, b.Window),
 			group(b.Tab, b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
 		)
 	case tabConfig:
@@ -339,7 +351,7 @@ func (p *campaignPanel) helpForTab() screenKeys {
 		)
 	default:
 		return hints(
-			group(b.Run, b.Stop, b.Import),
+			group(b.Run, b.Stop, b.Import, b.Window),
 			group(b.Tab, b.Up, b.Down, key.NewBinding(key.WithKeys("pgup", "pgdown"), key.WithHelp("pgup/pgdn", "page")),
 				b.Refresh, b.Back, b.Help, b.Quit),
 		)
@@ -377,7 +389,7 @@ func (p *campaignPanel) refreshForce(m *Model, force bool) tea.Cmd {
 			if err != nil {
 				return nil, err
 			}
-			return m.deps.Store.ListRows(ctx, c.ID)
+			return m.deps.Store.ListRowsWindow(ctx, c.ID, m.window.resolve(time.Now()))
 		})
 	case tabLeads:
 		return fetch(key, func(ctx context.Context) (leadsData, error) {
@@ -410,11 +422,16 @@ func (p *campaignPanel) refreshForce(m *Model, force bool) tea.Cmd {
 			if err != nil {
 				return callsData{}, err
 			}
+			// The window selector is the only time bound of this tab: the two
+			// bounds it resolves to travel as full UTC timestamps, so the store
+			// compares them literally and never reinterprets a bare day.
+			w := m.window.resolve(time.Now())
 			rows, err := m.deps.Store.ListCallLogs(ctx, store.CallLogFilter{
 				CampaignID: c.ID,
 				Phone:      p.callPhone,
 				Outcome:    p.callOutcome,
-				Since:      p.callSince,
+				Since:      w.SinceStamp(),
+				Until:      w.UntilStamp(),
 				Limit:      p.callLimit,
 			})
 			return callsData{rows: rows}, err
@@ -425,7 +442,7 @@ func (p *campaignPanel) refreshForce(m *Model, force bool) tea.Cmd {
 			if err != nil {
 				return runsData{}, err
 			}
-			f := store.RunFilter{CampaignID: c.ID, Limit: p.runLimit}
+			f := store.RunFilter{CampaignID: c.ID, Limit: p.runLimit, Window: m.window.resolve(time.Now())}
 			if p.runState != "" {
 				f.Status = store.RunStatus(strings.ToUpper(strings.TrimSpace(p.runState)))
 			}
@@ -491,7 +508,17 @@ func (p *campaignPanel) loadOverview(ctx context.Context, m *Model, force bool) 
 	if err != nil {
 		return overviewResult{}, err
 	}
-	causes := p.loadCauses(ctx, m, c.ID, stats.Failed, now)
+	// The selected window is resolved on every refresh, so the dashboards roll
+	// over to the new day by themselves and the store receives absolute UTC
+	// bounds it can compare literally.
+	win := m.window.resolve(now)
+	winStats, err := read(ctx, func(ctx context.Context) (store.CallWindowStats, error) {
+		return m.deps.Store.CallWindowStatsFor(ctx, c.ID, win)
+	})
+	if err != nil {
+		return overviewResult{}, err
+	}
+	causes := p.loadCauses(ctx, m, c.ID, winStats.Total, win, now)
 	type hookDepth struct{ pending, dead int }
 	hooks, err := read(ctx, func(ctx context.Context) (hookDepth, error) {
 		pending, dead, err := m.deps.Store.WebhookQueueDepth(ctx)
@@ -512,6 +539,7 @@ func (p *campaignPanel) loadOverview(ctx context.Context, m *Model, force bool) 
 		runs:      runs,
 		fresh:     fresh,
 		rate:      rate,
+		winStats:  winStats,
 		causes:    causes,
 		hooksP:    hooksP,
 		hooksD:    hooksD,
@@ -554,20 +582,21 @@ func (p *campaignPanel) loadOverview(ctx context.Context, m *Model, force bool) 
 // It is best-effort: a failed aggregate keeps the previous ranking instead of
 // failing the whole refresh, because a stale ranking is still a useful
 // diagnosis while a banner replaces the dashboard with an error.
-func (p *campaignPanel) loadCauses(ctx context.Context, m *Model, campaignID int64, failed int, now time.Time) []store.HangupCauseStat {
-	if p.causesInit && failed == p.causesFailed && now.Sub(p.causesAt) < causesCacheTTL {
+func (p *campaignPanel) loadCauses(ctx context.Context, m *Model, campaignID int64, windowTotal int, win store.Window, now time.Time) []store.HangupCauseStat {
+	key := win.SinceStamp() + "|" + win.UntilStamp()
+	if p.causesInit && windowTotal == p.causesFailed && key == p.causesWindow && now.Sub(p.causesAt) < causesCacheTTL {
 		return p.causes
 	}
 	actx, cancel := aggregateContext(ctx)
 	defer cancel()
-	causes, err := m.deps.Store.TopHangupCauses(actx, campaignID, 3)
+	causes, err := m.deps.Store.TopHangupCausesWindow(actx, campaignID, 3, win)
 	if err != nil {
 		// Keep what the operator was already reading. causesAt is left
 		// untouched so the next tick retries instead of serving a ranking
 		// marked as fresh: a slow database recovers on its own.
 		return p.causes
 	}
-	p.causes, p.causesAt, p.causesFailed, p.causesInit = causes, now, failed, true
+	p.causes, p.causesAt, p.causesFailed, p.causesWindow, p.causesInit = causes, now, windowTotal, key, true
 	return causes
 }
 
@@ -581,16 +610,18 @@ func (p *campaignPanel) loadCauses(ctx context.Context, m *Model, campaignID int
 // operator was already reading and leaves the cache untouched, so the next tick
 // retries instead of serving a stale answer as fresh.
 func (p *campaignPanel) loadLists(ctx context.Context, m *Model, campaignID int64, total int, now time.Time, force bool) []store.ListSummary {
-	if !force && p.listsInit && total == p.listsTotal && now.Sub(p.listsAt) < listsCacheTTL {
+	win := m.window.resolve(now)
+	key := win.SinceStamp() + "|" + win.UntilStamp()
+	if !force && p.listsInit && total == p.listsTotal && key == p.listsWindow && now.Sub(p.listsAt) < listsCacheTTL {
 		return p.listsRows
 	}
 	rows, err := read(ctx, func(ctx context.Context) ([]store.ListSummary, error) {
-		return m.deps.Store.ListRows(ctx, campaignID)
+		return m.deps.Store.ListRowsWindow(ctx, campaignID, win)
 	})
 	if err != nil {
 		return p.listsRows
 	}
-	p.listsRows, p.listsAt, p.listsTotal, p.listsInit = rows, now, total, true
+	p.listsRows, p.listsAt, p.listsTotal, p.listsWindow, p.listsInit = rows, now, total, key, true
 	return rows
 }
 
@@ -800,14 +831,14 @@ func (p *campaignPanel) applyRuns(rows []store.Run, ttl time.Duration) {
 	p.runs.setRows(out, ids)
 }
 
-func (p *campaignPanel) runFilterLine() string {
+func (p *campaignPanel) runFilterLine(m *Model) string {
 	status := p.runState
 	if status == "" {
 		status = "any"
 	}
-	return "filters: status=" + status + " limit=" + itoa(p.runLimit) +
+	return "filters: window=" + m.window.label(time.Now()) + " status=" + status + " limit=" + itoa(p.runLimit) +
 		" rows=" + itoa(p.runs.rowCount()) +
-		"   (f) status  (x) stop the campaign  (enter) detail"
+		"   (f) status  (x) stop the campaign  (t) window  (enter) detail"
 }
 
 func (p *campaignPanel) runsAction(m *Model, k tea.KeyMsg, b bindings) (tea.Cmd, bool) {
@@ -1036,12 +1067,6 @@ func (p *campaignPanel) callsAction(m *Model, k tea.KeyMsg, b bindings) (tea.Cmd
 				p.callPhone = v
 				return p.refresh(mm)
 			})), true
-	case key.Matches(k, key.NewBinding(key.WithKeys("s"))):
-		return m.push(newPromptPanel("only calls started on or after (YYYY-MM-DD, empty clears)", "2026-06-01", p.callSince,
-			func(mm *Model, v string) tea.Cmd {
-				p.callSince = v
-				return p.refresh(mm)
-			})), true
 	case key.Matches(k, b.Enter):
 		phone := p.calls.cell(5)
 		if phone == "" {
@@ -1102,17 +1127,17 @@ func (p *campaignPanel) view(m *Model) string {
 	case tabOverview:
 		body = p.overviewView(m)
 	case tabLists:
-		p.lists.resize(m.bodyWidth(), m.bodyHeight()-2)
-		body = p.lists.view(m)
+		p.lists.resize(m.bodyWidth(), m.bodyHeight()-3)
+		body = m.th.dim.Render(p.listFilterLine(m)) + "\n" + p.lists.view(m)
 	case tabLeads:
 		p.leads.resize(m.bodyWidth(), m.bodyHeight()-2)
 		body = m.th.dim.Render(p.leadFilterLine()) + "\n" + p.leads.view(m)
 	case tabCalls:
 		p.calls.resize(m.bodyWidth(), m.bodyHeight()-2)
-		body = m.th.dim.Render(p.callFilterLine()) + "\n" + p.calls.view(m)
+		body = m.th.dim.Render(p.callFilterLine(m)) + "\n" + p.calls.view(m)
 	case tabRuns:
 		p.runs.resize(m.bodyWidth(), m.bodyHeight()-2)
-		body = m.th.dim.Render(p.runFilterLine()) + "\n" + p.runs.view(m)
+		body = m.th.dim.Render(p.runFilterLine(m)) + "\n" + p.runs.view(m)
 	case tabConfig:
 		body = p.configView(m)
 	}
@@ -1137,7 +1162,7 @@ func (p *campaignPanel) leadFilterLine() string {
 		"   (f) state  (F) phone  (L) list"
 }
 
-func (p *campaignPanel) callFilterLine() string {
+func (p *campaignPanel) callFilterLine(m *Model) string {
 	outcome := p.callOutcome
 	if outcome == "" {
 		outcome = "any"
@@ -1146,13 +1171,16 @@ func (p *campaignPanel) callFilterLine() string {
 	if phone == "" {
 		phone = "any"
 	}
-	since := p.callSince
-	if since == "" {
-		since = "always"
-	}
-	return "filters: outcome=" + outcome + " phone=" + phone + " since=" + since +
+	return "filters: window=" + m.window.label(time.Now()) + " outcome=" + outcome + " phone=" + phone +
 		" limit=" + itoa(p.callLimit) + " rows=" + itoa(p.calls.rowCount()) +
-		"   (o) outcome  (F) phone  (s) since"
+		"   (o) outcome  (F) phone  (t) window"
+}
+
+// listFilterLine is the header of the Lists tab: the lead counters are the
+// current queue, only the CALLS column of each row is restricted to the window.
+func (p *campaignPanel) listFilterLine(m *Model) string {
+	return "window=" + m.window.label(time.Now()) + " (CALLS column)  rows=" + itoa(p.lists.rowCount()) +
+		"   (t) window"
 }
 
 // overviewLines builds the whole live dashboard: the header with the stored
@@ -1223,6 +1251,31 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 	if o.fresh == 0 {
 		lines = append(lines, m.th.dim.Render("  no live run: nothing is being dialed for this campaign"))
 	}
+	lines = append(lines, "")
+
+	// --- window -----------------------------------------------------------
+	// Everything in this block comes from call_logs, the only table with a
+	// timestamp per attempt: it is the historical report of the selected range
+	// and it survives `lists delete` and `reset`. The pipeline above stays the
+	// live queue, so the two blocks cannot be confused for each other.
+	ws := o.winStats
+	winLabel := m.window.label(o.taken)
+	shareWin := func(count, total int) float64 {
+		if total <= 0 {
+			return 0
+		}
+		return float64(count) / float64(total)
+	}
+	winASR := shareWin(ws.Answered, ws.Total)
+	winConv := shareWin(ws.Pressed1, ws.Answered)
+	lines = append(lines, m.th.section.Render(truncateStr("WINDOW ("+winLabel+": "+humanInt(ws.Total)+
+		" dial attempts in call_logs)", width)))
+	lines = append(lines, truncateStr("  Pressed 1: "+humanInt(ws.Pressed1)+" ("+percent(winConv)+" ans)   "+
+		"Answered (no 1): "+humanInt(ws.Answered-ws.Pressed1)+"   "+
+		"ASR: "+percent(winASR)+"   Conversion: "+percent(winConv), width))
+	lines = append(lines, truncateStr("  No Answer: "+humanInt(ws.NoAnswer)+" ("+percent(shareWin(ws.NoAnswer, ws.Total))+")   "+
+		"Busy: "+humanInt(ws.Busy)+" ("+percent(shareWin(ws.Busy, ws.Total))+")   "+
+		"Failed: "+humanInt(ws.Failed)+" ("+percent(shareWin(ws.Failed, ws.Total))+")", width))
 	lines = append(lines, "")
 
 	// --- trends -----------------------------------------------------------

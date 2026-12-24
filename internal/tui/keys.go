@@ -39,6 +39,7 @@ type bindings struct {
 	Backup   key.Binding
 	Prune    key.Binding
 	Flush    key.Binding
+	Window   key.Binding
 }
 
 func newBindings() bindings {
@@ -74,6 +75,7 @@ func newBindings() bindings {
 		Backup:   key.NewBinding(key.WithKeys("b"), key.WithHelp("b", "backup")),
 		Prune:    key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "prune dry-run")),
 		Flush:    key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "flush now")),
+		Window:   key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "time window")),
 	}
 }
 

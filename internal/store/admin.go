@@ -161,6 +161,24 @@ func (s *Store) CampaignNames(ctx context.Context) (map[int64]string, error) {
 // a timer must cache the result (the TUI does, with campaignsCacheTTL) or read
 // only CampaignNames when the counters are not the product.
 func (s *Store) ListCampaigns(ctx context.Context) ([]CampaignSummary, error) {
+	return s.ListCampaignsWindow(ctx, Window{})
+}
+
+// ListCampaignsWindow is ListCampaigns with the call counter restricted to the
+// window: the CALLS column then answers "how many attempts ran in this range"
+// while the lead counters keep being the current state of the queue, because
+// `leads` stores no per-state timestamp to window on.
+func (s *Store) ListCampaignsWindow(ctx context.Context, w Window) ([]CampaignSummary, error) {
+	callsWhere, callsArgs := w.clause("cl.started_at", []string{"cl.campaign_id = c.id"}, nil)
+	args := []any{
+		string(StatePending),
+		string(StateDialing), string(StateRinging), string(StateInCall),
+		string(StateDialing), string(StateRinging), string(StateInCall),
+		string(StateInterested), string(StateAnswered), string(StateNoAnswer),
+		string(StateBusy), string(StateFailed),
+	}
+	args = append(args, callsArgs...)
+	args = append(args, WebhookPending, WebhookSending, WebhookDead)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT c.id, c.name, c.trunk, c.context, c.exten, c.webhook_url, c.created_at,
 		        c.trunk <> '',
@@ -175,7 +193,7 @@ func (s *Store) ListCampaigns(ctx context.Context) ([]CampaignSummary, error) {
 		        COALESCE(SUM(l.state = ?), 0),
 		        COALESCE(SUM(l.state = ?), 0),
 		        COALESCE(SUM(l.state = ?), 0),
-		        (SELECT COUNT(*) FROM call_logs cl WHERE cl.campaign_id = c.id),
+		        (SELECT COUNT(*) FROM call_logs cl WHERE `+strings.Join(callsWhere, " AND ")+`),
 		        (SELECT COUNT(*) FROM webhook_queue w WHERE w.campaign_id = c.id AND w.state IN (?, ?)),
 		        (SELECT COUNT(*) FROM webhook_queue w WHERE w.campaign_id = c.id AND w.state = ?),
 		        c.status,
@@ -184,13 +202,7 @@ func (s *Store) ListCampaigns(ctx context.Context) ([]CampaignSummary, error) {
 		 FROM campaigns c
 		 LEFT JOIN leads l ON l.campaign_id = c.id
 		 GROUP BY c.id
-		 ORDER BY c.id`,
-		string(StatePending),
-		string(StateDialing), string(StateRinging), string(StateInCall),
-		string(StateDialing), string(StateRinging), string(StateInCall),
-		string(StateInterested), string(StateAnswered), string(StateNoAnswer),
-		string(StateBusy), string(StateFailed),
-		WebhookPending, WebhookSending, WebhookDead)
+		 ORDER BY c.id`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: list campaigns: %w", err)
 	}
@@ -466,6 +478,41 @@ type HangupCauseStat struct {
 	Count int
 }
 
+// CallWindowStats is the outcome breakdown of the attempts started inside a
+// window, counted from call_logs rather than from `leads`: the log is a
+// self-contained snapshot, so these numbers survive `lists delete` and a lead
+// reset, which is exactly what a windowed report has to do.
+type CallWindowStats struct {
+	Total    int
+	Pressed1 int // INTERESTED_1
+	Answered int // INTERESTED_1 + ANSWERED_NO_DTMF
+	NoAnswer int
+	Busy     int
+	Failed   int
+}
+
+// CallWindowStatsFor aggregates call_logs by outcome inside the window. The
+// outcomes are the lead states stored in call_logs.outcome, plus the
+// ORIGINATE_REJECTED rows of a rejected dial; a rejected attempt counts as a
+// failure, because the lead never reached a callee.
+func (s *Store) CallWindowStatsFor(ctx context.Context, campaignID int64, w Window) (CallWindowStats, error) {
+	rate, err := s.CallRateWindow(ctx, campaignID, w)
+	if err != nil {
+		return CallWindowStats{}, err
+	}
+	var st CallWindowStats
+	st.Total = rate.Total
+	st.Pressed1 = rate.ByOutcome[string(StateInterested)]
+	st.Answered = st.Pressed1 + rate.ByOutcome[string(StateAnswered)]
+	st.NoAnswer = rate.ByOutcome[string(StateNoAnswer)]
+	st.Busy = rate.ByOutcome[string(StateBusy)]
+	st.Failed = st.Total - st.Pressed1 - rate.ByOutcome[string(StateAnswered)] - st.NoAnswer - st.Busy
+	if st.Failed < 0 {
+		st.Failed = 0
+	}
+	return st, nil
+}
+
 // TopHangupCauses ranks the hangup causes of a campaign, most frequent first.
 // It is what tells a dirty lead list (a dominant CAUSE 1 / unallocated number)
 // apart from a saturated trunk (a burst of CAUSE 34 / congestion), which is the
@@ -481,14 +528,26 @@ type HangupCauseStat struct {
 // refreshes on a timer (the dashboards) must cache the result instead of
 // issuing it on every tick: with a run dialing, the table grows while it reads.
 func (s *Store) TopHangupCauses(ctx context.Context, campaignID int64, limit int) ([]HangupCauseStat, error) {
+	return s.TopHangupCausesWindow(ctx, campaignID, limit, Window{})
+}
+
+// TopHangupCausesWindow is TopHangupCauses restricted to the call_logs started
+// inside the window, so the ranking describes the same attempts as the other
+// windowed counters instead of the whole history.
+func (s *Store) TopHangupCausesWindow(ctx context.Context, campaignID int64, limit int, w Window) ([]HangupCauseStat, error) {
 	if limit <= 0 {
 		limit = 3
 	}
-	q := `SELECT hangup_cause, COUNT(*) AS n FROM call_logs`
-	args := make([]any, 0, 2)
+	where := make([]string, 0, 3)
+	args := make([]any, 0, 4)
 	if campaignID > 0 {
-		q += ` WHERE campaign_id = ?`
+		where = append(where, `campaign_id = ?`)
 		args = append(args, campaignID)
+	}
+	where, args = w.clause("started_at", where, args)
+	q := `SELECT hangup_cause, COUNT(*) AS n FROM call_logs`
+	if len(where) > 0 {
+		q += ` WHERE ` + strings.Join(where, " AND ")
 	}
 	q += ` GROUP BY hangup_cause ORDER BY n DESC, hangup_cause LIMIT ?`
 	args = append(args, limit)

@@ -541,7 +541,7 @@ func TestOverviewCachesTheCauseRanking(t *testing.T) {
 	p := newCampaignPanel("promo")
 	p.tab = tabOverview
 	now := time.Now().UTC()
-	first := p.loadCauses(ctx, m, camp.ID, 5, now)
+	first := p.loadCauses(ctx, m, camp.ID, 5, store.Window{}, now)
 	if len(first) != 1 || first[0].Value != "Call rejected" {
 		t.Fatalf("first ranking = %+v, want the only logged cause", first)
 	}
@@ -549,24 +549,24 @@ func TestOverviewCachesTheCauseRanking(t *testing.T) {
 	// A call that ends while the cache is still valid must not be visible yet:
 	// that is the query the dashboard was reissuing every tick.
 	log("User busy")
-	cached := p.loadCauses(ctx, m, camp.ID, 5, now.Add(2*time.Second))
+	cached := p.loadCauses(ctx, m, camp.ID, 5, store.Window{}, now.Add(2*time.Second))
 	if len(cached) != 1 {
 		t.Fatalf("ranking inside the TTL = %+v, want the cached one", cached)
 	}
 
 	// The failure counter moving is the signal a call ended, so it invalidates.
-	afterFailure := p.loadCauses(ctx, m, camp.ID, 6, now.Add(3*time.Second))
+	afterFailure := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(3*time.Second))
 	if len(afterFailure) != 2 {
 		t.Fatalf("ranking after the failure counter moved = %+v, want both causes", afterFailure)
 	}
 
 	// And so does the TTL, even with the counters untouched.
 	log("Normal Congestion")
-	stale := p.loadCauses(ctx, m, camp.ID, 6, now.Add(4*time.Second))
+	stale := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(4*time.Second))
 	if len(stale) != 2 {
 		t.Fatalf("ranking right after the refresh = %+v, want the two known causes", stale)
 	}
-	expired := p.loadCauses(ctx, m, camp.ID, 6, now.Add(causesCacheTTL+5*time.Second))
+	expired := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(causesCacheTTL+5*time.Second))
 	if len(expired) != 3 {
 		t.Fatalf("ranking after the TTL = %+v, want the third cause", expired)
 	}
@@ -592,7 +592,7 @@ func TestOverviewKeepsTheRankingWhenTheAggregateFails(t *testing.T) {
 	p := newCampaignPanel("promo")
 	p.tab = tabOverview
 	now := time.Now().UTC()
-	p.loadCauses(ctx, m, camp.ID, 1, now)
+	p.loadCauses(ctx, m, camp.ID, 1, store.Window{}, now)
 	if len(p.causes) != 1 {
 		t.Fatalf("setup: ranking = %+v, want one cause", p.causes)
 	}
@@ -602,7 +602,7 @@ func TestOverviewKeepsTheRankingWhenTheAggregateFails(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	kept := p.loadCauses(ctx, m, camp.ID, 2, now.Add(time.Minute))
+	kept := p.loadCauses(ctx, m, camp.ID, 2, store.Window{}, now.Add(time.Minute))
 	if len(kept) != 1 || kept[0].Value != "Call rejected" {
 		t.Fatalf("ranking after a failed aggregate = %+v, want the previous one", kept)
 	}

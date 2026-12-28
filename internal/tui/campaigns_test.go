@@ -344,7 +344,11 @@ func TestCampaignsTableShowsTransientBreakdownInsteadOfNAAndBusy(t *testing.T) {
 				Total: 10, Pending: 4, InProgress: 6,
 				Dialing: 3, Ringing: 2, InCall: 1,
 				NoAnswer: 7, Busy: 8,
+				Interested: 4, AnsweredNoDtm: 9, Failed: 11,
 			},
+			// The window counters differ from the lead stats on purpose: the
+			// 1/ANSWER/FAIL columns must show these, not the lifetime ones.
+			Window: store.CallWindowStats{Total: 20, Pressed1: 2, AnsweredNoDtm: 3, Failed: 5},
 		}},
 		runs:  map[int64]int{},
 		taken: time.Now().UTC(),
@@ -369,10 +373,17 @@ func TestCampaignsTableShowsTransientBreakdownInsteadOfNAAndBusy(t *testing.T) {
 	}
 
 	cells := root.tbl.tbl.Rows()[0]
-	// ID, NAME, STATUS, RUN, LEADS, PEND, DIAL, RINGING, INCALL, ...
+	// ID, NAME, STATUS, RUN, LEADS, PEND, DIAL, RINGING, INCALL, 1, ANSWER, FAIL, ...
 	for i, want := range map[int]string{6: "3", 7: "2", 8: "1"} {
 		if cells[i] != want {
 			t.Errorf("cell %d (%s) = %q, want %q", i, titles[i], cells[i], want)
+		}
+	}
+	// The 1/ANSWER/FAIL columns are the window of the summary, not the lifetime
+	// lead stats: 2/3/5, not 4/9/11.
+	for i, want := range map[int]string{9: "2", 10: "3", 11: "5"} {
+		if cells[i] != want {
+			t.Errorf("cell %d (%s) = %q, want the window value %q", i, titles[i], cells[i], want)
 		}
 	}
 }

@@ -156,7 +156,7 @@ func (p *campaignsPanel) applyData(d campaignsData) {
 		rows = append(rows, row(p.cols,
 			itoa64(c.ID), c.Name, string(c.Status), runBadge, humanInt(c.Total), humanInt(c.Pending),
 			humanInt(c.Dialing), humanInt(c.Ringing), humanInt(c.InCall),
-			humanInt(c.Interested), humanInt(c.AnsweredNoDtm), humanInt(c.Failed),
+			humanInt(c.Window.Pressed1), humanInt(c.Window.AnsweredNoDtm), humanInt(c.Window.Failed),
 			humanInt(c.Calls), humanInt(c.HooksPending+c.HooksDead), configured))
 		ids = append(ids, c.Name)
 	}

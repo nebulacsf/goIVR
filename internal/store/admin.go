@@ -30,6 +30,12 @@ type CampaignSummary struct {
 	// of `goivr campaigns` prints.
 	LastRunAt     *time.Time
 	LastRunStatus string
+	// Window is the outcome breakdown of the attempts started inside the window
+	// the read was asked for. It is a field of its own instead of replacing the
+	// Stats above because Stats is the state of `leads` (a live snapshot with no
+	// timestamp to window on), while Window is the call_logs history: the CLI
+	// keeps printing Stats and the TUI chooses the field per column.
+	Window CallWindowStats
 }
 
 // LeadRow is a lead joined with the name of its campaign and of its list, so a
@@ -238,11 +244,22 @@ func (s *Store) ListCampaignsWindow(ctx context.Context, w Window) ([]CampaignSu
 		c.LastRunStatus = lastState.String
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// The windowed outcome breakdown is a second, single grouped query instead
+	// of six scalar subqueries per campaign: the lead counters above are the
+	// live queue, this is the call_logs history of the range. An open window
+	// still fills the field, with the whole log as its range.
+	st, err := s.OutcomeTotalsByCampaign(ctx, w)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Window = st[out[i].ID]
+	}
+	return out, nil
 }
-
-// ListLeads returns leads newest-first by id, filtered by state and by a
-// partial phone match.
 func (s *Store) ListLeads(ctx context.Context, f LeadFilter) ([]LeadRow, error) {
 	where := make([]string, 0, 3)
 	args := make([]any, 0, 4)
@@ -482,13 +499,105 @@ type HangupCauseStat struct {
 // window, counted from call_logs rather than from `leads`: the log is a
 // self-contained snapshot, so these numbers survive `lists delete` and a lead
 // reset, which is exactly what a windowed report has to do.
+//
+// Answered is kept as Pressed1 + AnsweredNoDtm so the ASR and the conversion
+// ratio have one number to divide by, and the two halves stay explicit so the
+// view never has to recompute one of them by subtraction.
+//
+// Failed is the remainder over Total: a row whose outcome is empty or
+// ORIGINATE_REJECTED never reached a callee, so it is a failure and not a
+// bucket of its own.
 type CallWindowStats struct {
-	Total    int
-	Pressed1 int // INTERESTED_1
-	Answered int // INTERESTED_1 + ANSWERED_NO_DTMF
-	NoAnswer int
-	Busy     int
-	Failed   int
+	Total         int
+	Pressed1      int // INTERESTED_1
+	AnsweredNoDtm int // ANSWERED_NO_DTMF
+	Answered      int // Pressed1 + AnsweredNoDtm
+	NoAnswer      int
+	Busy          int
+	Failed        int
+}
+
+// windowStatsFromOutcomes turns one (outcome -> count) grouping into the
+// breakdown the dashboards print. Every windowed read funnels through it, so the
+// campaign, list and overview numbers cannot disagree on what counts as what.
+func windowStatsFromOutcomes(total int, byOutcome map[string]int) CallWindowStats {
+	st := CallWindowStats{Total: total}
+	st.Pressed1 = byOutcome[string(StateInterested)]
+	st.AnsweredNoDtm = byOutcome[string(StateAnswered)]
+	st.Answered = st.Pressed1 + st.AnsweredNoDtm
+	st.NoAnswer = byOutcome[string(StateNoAnswer)]
+	st.Busy = byOutcome[string(StateBusy)]
+	st.Failed = st.Total - st.Answered - st.NoAnswer - st.Busy
+	if st.Failed < 0 {
+		st.Failed = 0
+	}
+	return st
+}
+
+// OutcomeTotalsByCampaign aggregates call_logs inside the window, grouped by
+// campaign and outcome. One grouped query serves every campaign of the table
+// instead of six scalar subqueries per row, which is exactly the shape that
+// multiplies the cost: idx_call_logs_campaign_started answers it as a single
+// index scan.
+func (s *Store) OutcomeTotalsByCampaign(ctx context.Context, w Window) (map[int64]CallWindowStats, error) {
+	return s.outcomeTotals(ctx, "campaign_id", 0, w)
+}
+
+// OutcomeTotalsByList is the per-list counterpart of OutcomeTotalsByCampaign. A
+// zero campaignID covers every campaign.
+func (s *Store) OutcomeTotalsByList(ctx context.Context, campaignID int64, w Window) (map[int64]CallWindowStats, error) {
+	return s.outcomeTotals(ctx, "list_id", campaignID, w)
+}
+
+// outcomeTotals groups call_logs by (keyColumn, outcome) and folds each group
+// into a CallWindowStats. Totals are accumulated per key so Failed can be
+// computed as the remainder once every outcome of that key is known.
+func (s *Store) outcomeTotals(ctx context.Context, keyColumn string, campaignID int64, w Window) (map[int64]CallWindowStats, error) {
+	where := make([]string, 0, 3)
+	args := make([]any, 0, 3)
+	where, args = w.clause("started_at", where, args)
+	if campaignID > 0 {
+		where = append(where, `campaign_id = ?`)
+		args = append(args, campaignID)
+	}
+	q := `SELECT ` + keyColumn + `, outcome, COUNT(*) FROM call_logs`
+	if len(where) > 0 {
+		q += ` WHERE ` + strings.Join(where, " AND ")
+	}
+	q += ` GROUP BY ` + keyColumn + `, outcome`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: outcome totals: %w", err)
+	}
+	defer rows.Close()
+
+	totals := make(map[int64]int)
+	byOutcome := make(map[int64]map[string]int)
+	for rows.Next() {
+		var (
+			key     int64
+			outcome string
+			n       int
+		)
+		if err := rows.Scan(&key, &outcome, &n); err != nil {
+			return nil, err
+		}
+		totals[key] += n
+		group := byOutcome[key]
+		if group == nil {
+			group = make(map[string]int)
+			byOutcome[key] = group
+		}
+		group[outcome] += n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make(map[int64]CallWindowStats, len(totals))
+	for key, total := range totals {
+		out[key] = windowStatsFromOutcomes(total, byOutcome[key])
+	}
+	return out, nil
 }
 
 // CallWindowStatsFor aggregates call_logs by outcome inside the window. The
@@ -500,17 +609,7 @@ func (s *Store) CallWindowStatsFor(ctx context.Context, campaignID int64, w Wind
 	if err != nil {
 		return CallWindowStats{}, err
 	}
-	var st CallWindowStats
-	st.Total = rate.Total
-	st.Pressed1 = rate.ByOutcome[string(StateInterested)]
-	st.Answered = st.Pressed1 + rate.ByOutcome[string(StateAnswered)]
-	st.NoAnswer = rate.ByOutcome[string(StateNoAnswer)]
-	st.Busy = rate.ByOutcome[string(StateBusy)]
-	st.Failed = st.Total - st.Pressed1 - rate.ByOutcome[string(StateAnswered)] - st.NoAnswer - st.Busy
-	if st.Failed < 0 {
-		st.Failed = 0
-	}
-	return st, nil
+	return windowStatsFromOutcomes(rate.Total, rate.ByOutcome), nil
 }
 
 // TopHangupCauses ranks the hangup causes of a campaign, most frequent first.

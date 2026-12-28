@@ -546,8 +546,11 @@ func (p *campaignPanel) loadOverview(ctx context.Context, m *Model, force bool) 
 		lists:     lists,
 		taken:     now,
 		finalized: finalized,
-		answered:  stats.Interested + stats.AnsweredNoDtm,
-		cap:       cap,
+		// answered is the denominator of the conversion ratio and now comes from
+		// the window, like every other outcome of the dashboard: stats is the
+		// live queue and carries no timestamp to window on.
+		answered: winStats.Answered,
+		cap:      cap,
 	}
 	data.warnings = overviewWarnings(data, m.deps.HeartbeatTTL)
 	// With no previous sample yet the ETA falls back to the call_logs window,
@@ -781,7 +784,7 @@ func (p *campaignPanel) applyLists(rows []store.ListSummary) {
 		out = append(out, row(p.listCols,
 			itoa64(l.ID), l.Name, string(l.Status), humanInt(l.Total), humanInt(l.Pending),
 			humanInt(l.Dialing), humanInt(l.Ringing), humanInt(l.InCall),
-			humanInt(l.Interested), humanInt(l.AnsweredNoDtm), humanInt(l.Failed),
+			humanInt(l.Window.Pressed1), humanInt(l.Window.AnsweredNoDtm), humanInt(l.Window.Failed),
 			humanInt(l.Calls), formatTS(l.CreatedAt), l.Source))
 		ids = append(ids, l.Name)
 	}
@@ -1177,10 +1180,11 @@ func (p *campaignPanel) callFilterLine(m *Model) string {
 }
 
 // listFilterLine is the header of the Lists tab: the lead counters are the
-// current queue, only the CALLS column of each row is restricted to the window.
+// current queue, the 1/ANSWER/FAIL/CALLS columns of each row are restricted to
+// the window.
 func (p *campaignPanel) listFilterLine(m *Model) string {
-	return "window=" + m.window.label(time.Now()) + " (CALLS column)  rows=" + itoa(p.lists.rowCount()) +
-		"   (t) window"
+	return "window=" + m.window.label(time.Now()) + " (1/ANSWER/FAIL/CALLS columns; LEADS/PEND/DIAL/RINGING/INCALL are the live queue)" +
+		"  rows=" + itoa(p.lists.rowCount()) + "   (t) window"
 }
 
 // overviewLines builds the whole live dashboard: the header with the stored
@@ -1221,7 +1225,7 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 	case o.etaSet:
 		eta = "ETA ~" + o.eta.Round(time.Second).String()
 	}
-	lines = append(lines, barLineStyled(m.th, "PROGRESS", "  [", "] "+percent(done)+"  ("+commaInt(o.finalized)+" / "+
+	lines = append(lines, barLineStyled(m.th, "PROGRESS (live queue)", "  [", "] "+percent(done)+"  ("+commaInt(o.finalized)+" / "+
 		commaInt(s.Total)+" finalized │ "+commaInt(s.Pending)+" to go │ "+eta+")", done, width, m.th.barFill))
 	lines = append(lines, "")
 
@@ -1253,31 +1257,6 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 	}
 	lines = append(lines, "")
 
-	// --- window -----------------------------------------------------------
-	// Everything in this block comes from call_logs, the only table with a
-	// timestamp per attempt: it is the historical report of the selected range
-	// and it survives `lists delete` and `reset`. The pipeline above stays the
-	// live queue, so the two blocks cannot be confused for each other.
-	ws := o.winStats
-	winLabel := m.window.label(o.taken)
-	shareWin := func(count, total int) float64 {
-		if total <= 0 {
-			return 0
-		}
-		return float64(count) / float64(total)
-	}
-	winASR := shareWin(ws.Answered, ws.Total)
-	winConv := shareWin(ws.Pressed1, ws.Answered)
-	lines = append(lines, m.th.section.Render(truncateStr("WINDOW ("+winLabel+": "+humanInt(ws.Total)+
-		" dial attempts in call_logs)", width)))
-	lines = append(lines, truncateStr("  Pressed 1: "+humanInt(ws.Pressed1)+" ("+percent(winConv)+" ans)   "+
-		"Answered (no 1): "+humanInt(ws.Answered-ws.Pressed1)+"   "+
-		"ASR: "+percent(winASR)+"   Conversion: "+percent(winConv), width))
-	lines = append(lines, truncateStr("  No Answer: "+humanInt(ws.NoAnswer)+" ("+percent(shareWin(ws.NoAnswer, ws.Total))+")   "+
-		"Busy: "+humanInt(ws.Busy)+" ("+percent(shareWin(ws.Busy, ws.Total))+")   "+
-		"Failed: "+humanInt(ws.Failed)+" ("+percent(shareWin(ws.Failed, ws.Total))+")", width))
-	lines = append(lines, "")
-
 	// --- trends -----------------------------------------------------------
 	// The sparklines are drawn from the in-memory ring of the last refreshes,
 	// so the shape of the last ~80 s is visible without storing anything.
@@ -1295,25 +1274,26 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 	lines = append(lines, "")
 
 	// --- outcomes next to the health block --------------------------------
-	asr, conv := 0.0, 0.0
-	if o.finalized > 0 {
-		asr = float64(o.answered) / float64(o.finalized)
-	}
-	if o.answered > 0 {
-		conv = float64(s.Interested) / float64(o.answered)
-	}
+	// Every number in this block comes from call_logs inside the selected
+	// window: the pipeline and the progress bar above are the live queue (the
+	// state of `leads`, which carries no timestamp to window on), this is the
+	// history of the range and it survives `lists delete` and `reset`.
+	ws := o.winStats
+	winLabel := m.window.label(o.taken)
 	share := func(count, total int) float64 {
 		if total <= 0 {
 			return 0
 		}
 		return float64(count) / float64(total)
 	}
+	asr := share(ws.Answered, ws.Total)
+	conv := share(ws.Pressed1, ws.Answered)
 	outcomes := []string{
-		"[★] Pressed 1:        " + humanInt(s.Interested) + " (" + percent(conv) + " ans / " + percent(share(s.Interested, s.Total)) + " tot)",
-		"[·] Answered (no 1):  " + humanInt(s.AnsweredNoDtm) + " (" + percent(share(s.AnsweredNoDtm, s.Total)) + ")",
-		"[·] No Answer:        " + humanInt(s.NoAnswer) + " (" + percent(share(s.NoAnswer, s.Total)) + ")",
-		"[·] Busy:             " + humanInt(s.Busy) + " (" + percent(share(s.Busy, s.Total)) + ")",
-		"[!] Failed:           " + humanInt(s.Failed) + " (" + percent(share(s.Failed, o.finalized)) + " fin)",
+		"[★] Pressed 1:        " + humanInt(ws.Pressed1) + " (" + percent(conv) + " ans / " + percent(share(ws.Pressed1, ws.Total)) + " tot)",
+		"[·] Answered (no 1):  " + humanInt(ws.AnsweredNoDtm) + " (" + percent(share(ws.AnsweredNoDtm, ws.Total)) + ")",
+		"[·] No Answer:        " + humanInt(ws.NoAnswer) + " (" + percent(share(ws.NoAnswer, ws.Total)) + ")",
+		"[·] Busy:             " + humanInt(ws.Busy) + " (" + percent(share(ws.Busy, ws.Total)) + ")",
+		"[!] Failed:           " + humanInt(ws.Failed) + " (" + percent(share(ws.Failed, ws.Total)) + ")",
 	}
 	window := "5m"
 	calls5m := humanInt(o.rate.Total)
@@ -1341,7 +1321,7 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 		rightWidth = 24
 	}
 	lines = append(lines, m.th.section.Render(truncateStr(
-		padRight("OUTCOMES (Finalized: "+humanInt(o.finalized)+")", leftWidth)+
+		padRight("OUTCOMES ("+winLabel+": "+humanInt(ws.Total)+" attempts)", leftWidth)+
 			gap+"HEALTH & RATES (Last "+window+": "+humanInt(o.rate.Total)+")", width)))
 	for i := 0; i < len(outcomes) || i < len(health); i++ {
 		left, right := "", ""
@@ -1403,7 +1383,7 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 		head := "  " + padRight(l.Name, 24) + " "
 		status := padRight(string(l.Status), 8)
 		tail := " leads=" + humanInt(l.Total) + " pending=" + humanInt(l.Pending) +
-			" pressed1=" + humanInt(l.Interested) + " calls=" + humanInt(l.Calls)
+			" pressed1=" + humanInt(l.Window.Pressed1) + " calls=" + humanInt(l.Calls)
 		if len([]rune(head+status+tail)) > width {
 			lines = append(lines, truncateStr(head+string(l.Status)+tail, width))
 			continue

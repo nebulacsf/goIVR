@@ -65,10 +65,16 @@ type List struct {
 
 // ListSummary is one row of `goivr lists`: the list plus its lead counters and
 // how many calls were logged against it.
+//
+// Window is the outcome breakdown of the attempts of that list started inside
+// the window the read was asked for, counted from call_logs; the embedded Stats
+// stays the state of `leads`. They are two different facts and the callers pick
+// per column, which is what lets the CLI keep printing the lifetime totals.
 type ListSummary struct {
 	List
 	Stats
-	Calls int
+	Calls  int
+	Window CallWindowStats
 }
 
 // ListDeleteImpact is what `lists delete` reports and what `--dry-run` prints:
@@ -282,7 +288,20 @@ func (s *Store) ListRowsWindow(ctx context.Context, campaignID int64, w Window) 
 		r.UpdatedAt, _ = time.Parse(timeLayout, updatedAt)
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// The windowed outcome breakdown is one grouped query for every list, the
+	// same shape ListRowsWindow uses for the call counter: the lead counters
+	// above are the live queue, this is the call_logs history of the range.
+	st, err := s.OutcomeTotalsByList(ctx, campaignID, w)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Window = st[out[i].ID]
+	}
+	return out, nil
 }
 
 // SetListStatus moves a list to a new status and reports whether the row

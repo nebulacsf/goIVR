@@ -25,6 +25,13 @@ func overviewFixture(now time.Time) overviewData {
 		Dialing: 160, Ringing: 60, InCall: 40,
 		Interested: 15, AnsweredNoDtm: 120, NoAnswer: 20, Busy: 5, Failed: 900,
 	}
+	// The window counters are deliberately different from the stats above: the
+	// view reads them per block, so a fixture that shared the numbers could not
+	// tell which source a block is really painting.
+	winStats := store.CallWindowStats{
+		Total: 400, Pressed1: 7, AnsweredNoDtm: 33, Answered: 40,
+		NoAnswer: 210, Busy: 90, Failed: 60,
+	}
 	runs := []store.RunState{{
 		CampaignID: 1, PID: 4242, MaxChannels: 100,
 		HeartbeatAt: now.Add(-2 * time.Second),
@@ -32,18 +39,22 @@ func overviewFixture(now time.Time) overviewData {
 		Originated:  500, Interested: 12, InFlight: 100, SlotsUsed: 100,
 	}}
 	return overviewData{
-		campaign:  camp,
-		stats:     stats,
-		runs:      runs,
-		fresh:     1,
-		rate:      store.CallRate{Since: now.Add(-5 * time.Minute), Total: 300},
-		causes:    []store.HangupCauseStat{{Value: "NO_ANSWER", Count: 600}, {Value: "USER_BUSY", Count: 100}},
-		hooksP:    3,
-		hooksD:    1,
-		lists:     []store.ListSummary{{Name: "2026-06-01", Status: store.ListActive, Total: 2000, Pending: 700, Interested: 15, Calls: 1200}},
+		campaign: camp,
+		stats:    stats,
+		winStats: winStats,
+		runs:     runs,
+		fresh:    1,
+		rate:     store.CallRate{Since: now.Add(-5 * time.Minute), Total: 300},
+		causes:   []store.HangupCauseStat{{Value: "NO_ANSWER", Count: 600}, {Value: "USER_BUSY", Count: 100}},
+		hooksP:   3,
+		hooksD:   1,
+		lists: []store.ListSummary{{
+			Name: "2026-06-01", Status: store.ListActive, Total: 2000, Pending: 700, Interested: 15, Calls: 1200,
+			Window: store.CallWindowStats{Total: 1200, Pressed1: 7, AnsweredNoDtm: 33, Failed: 12},
+		}},
 		taken:     now,
 		finalized: 1040,
-		answered:  135,
+		answered:  winStats.Answered,
 		cap:       100,
 	}
 }
@@ -208,11 +219,13 @@ func TestOverviewViewShowsBarsPipelineOutcomesAndCPS(t *testing.T) {
 		"100/100",
 		"Ringing: 60",
 		"In call (IVR): 40",
-		"Pressed 1:        15",
-		"Answered (no 1):  120",
-		"No Answer:        20",
-		"Busy:             5",
-		"Failed:           900",
+		"Pressed 1:        7",
+		"Answered (no 1):  33",
+		"No Answer:        210",
+		"Busy:             90",
+		"Failed:           60",
+		"OUTCOMES (today",
+		"attempts)",
 		"ASR (Answer Rate)",
 		"Conversion (of ans)",
 		"Observed CPS:        10",
@@ -470,8 +483,10 @@ func TestListsTableShowsTransientBreakdownInsteadOfNAAndBusy(t *testing.T) {
 			Total: 10, Pending: 4, InProgress: 6,
 			Dialing: 3, Ringing: 2, InCall: 1,
 			NoAnswer: 7, Busy: 8,
+			Interested: 4, AnsweredNoDtm: 9, Failed: 11,
 		},
-		Calls: 12,
+		Calls:  12,
+		Window: store.CallWindowStats{Total: 12, Pressed1: 2, AnsweredNoDtm: 3, Failed: 5},
 	}})
 
 	titles := make([]string, 0, len(p.listCols))
@@ -493,10 +508,16 @@ func TestListsTableShowsTransientBreakdownInsteadOfNAAndBusy(t *testing.T) {
 	}
 
 	cells := p.lists.tbl.Rows()[0]
-	// ID, LIST, STATUS, LEADS, PEND, DIAL, RINGING, INCALL, ...
+	// ID, LIST, STATUS, LEADS, PEND, DIAL, RINGING, INCALL, 1, ANSWER, FAIL, ...
 	for i, want := range map[int]string{5: "3", 6: "2", 7: "1"} {
 		if cells[i] != want {
 			t.Errorf("cell %d (%s) = %q, want %q", i, titles[i], cells[i], want)
+		}
+	}
+	// 1/ANSWER/FAIL are the window of the list (2/3/5), not its lifetime stats.
+	for i, want := range map[int]string{8: "2", 9: "3", 10: "5"} {
+		if cells[i] != want {
+			t.Errorf("cell %d (%s) = %q, want the window value %q", i, titles[i], cells[i], want)
 		}
 	}
 }

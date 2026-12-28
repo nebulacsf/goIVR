@@ -52,7 +52,11 @@ type DBStats struct {
 	OrphanRuns int
 	// OrphanStates counts the heartbeats in run_state that expired as well.
 	OrphanStates int
-	Taken        time.Time
+	// MissingIndexes lists the indexes of the plan the file does not have yet:
+	// the answer to "do I still owe a `goivr db update`", which is otherwise
+	// invisible and shows up only as a dashboard that takes seconds.
+	MissingIndexes []string
+	Taken          time.Time
 }
 
 // BytesInUse is the part of the file that holds data: PageCount - FreelistCount
@@ -128,6 +132,14 @@ func (s *Store) DBStats(ctx context.Context, ttl time.Duration, now time.Time) (
 		`SELECT COUNT(*) FROM run_state WHERE heartbeat_at < ?`, cutoff).Scan(&out.OrphanStates); err != nil {
 		return out, fmt.Errorf("store: db stats: count run_state: %w", err)
 	}
+	// Missing indexes are reported here so the lack of a `goivr db update`
+	// after an upgrade shows up in `db status` instead of as a dashboard that
+	// silently takes seconds. The check reads sqlite_master, so it is cheap.
+	missing, err := s.MissingIndexNames(ctx)
+	if err != nil {
+		return out, err
+	}
+	out.MissingIndexes = missing
 	return out, nil
 }
 
@@ -159,6 +171,9 @@ type SchemaReport struct {
 	Missing []string
 	// ForeignKeyViolations counts rows whose foreign key points nowhere.
 	ForeignKeyViolations int
+	// MissingIndexes lists the indexes of the plan this binary expects that the
+	// file does not have: the action is `goivr db update`.
+	MissingIndexes []string
 }
 
 // CheckSchema reports whether the schema is complete for this binary.
@@ -182,7 +197,15 @@ func (s *Store) CheckSchema(ctx context.Context) (SchemaReport, error) {
 	for rows.Next() {
 		out.ForeignKeyViolations++
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	missingIdx, err := s.MissingIndexNames(ctx)
+	if err != nil {
+		return out, err
+	}
+	out.MissingIndexes = missingIdx
+	return out, nil
 }
 
 // BackupTo writes a consistent hot copy of the database to out using SQLite's

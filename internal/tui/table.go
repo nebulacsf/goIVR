@@ -16,17 +16,28 @@ type tableView struct {
 	tbl      table.Model
 	ids      []string
 	empty    string
+	pending  string // shown instead of empty while the first read is in flight
+	loading  bool
 	styledBy bool // plain theme currently applied
 	styled   bool
 }
 
+// newTableView builds a table with the message shown when it has no rows.
+// While the first read is in flight the "loading…" placeholder is shown instead
+// of that message, so an operator never reads "no campaigns yet" on a database
+// that simply has not answered yet.
 func newTableView(cols []table.Column, empty string) tableView {
 	m := table.New(
 		table.WithColumns(cols),
 		table.WithFocused(true),
 	)
-	return tableView{tbl: m, empty: empty}
+	return tableView{tbl: m, empty: empty, pending: "loading…"}
 }
+
+// setLoading marks the first read of this table as in flight (or finished): it
+// is what turns the placeholder on and off. setRows clears it as well, so the
+// arrival of data can never leave a stale placeholder behind.
+func (t *tableView) setLoading(on bool) { t.loading = on }
 
 // applyTheme installs the header and cell styles of the current theme. The
 // theme of the very first frame is decided before the terminal has reported
@@ -57,6 +68,7 @@ func (t *tableView) applyTheme(th theme) {
 func (t *tableView) setRows(rows []table.Row, ids []string) {
 	t.tbl.SetRows(rows)
 	t.ids = ids
+	t.loading = false
 	if n := len(rows); n == 0 {
 		t.tbl.SetCursor(0)
 	} else if c := t.tbl.Cursor(); c >= n {
@@ -116,10 +128,16 @@ func (t *tableView) cell(col int) string {
 func (t *tableView) rowCount() int { return len(t.tbl.Rows()) }
 
 // view renders the table, or the empty message when there are no rows: a header
-// with nothing under it reads like a bug.
+// with nothing under it reads like a bug. While the first read is still in
+// flight the loading placeholder replaces that message, because "no campaigns
+// yet" is a wrong and alarming thing to print about a database that has simply
+// not answered.
 func (t *tableView) view(m *Model) string {
 	t.applyTheme(m.th)
 	if len(t.tbl.Rows()) == 0 {
+		if t.loading {
+			return m.th.dim.Render(t.pending)
+		}
 		return m.th.dim.Render(t.empty)
 	}
 	return t.tbl.View()

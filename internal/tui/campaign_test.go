@@ -562,7 +562,7 @@ func TestOverviewCachesTheCauseRanking(t *testing.T) {
 	p := newCampaignPanel("promo")
 	p.tab = tabOverview
 	now := time.Now().UTC()
-	first := p.loadCauses(ctx, m, camp.ID, 5, store.Window{}, now)
+	first := p.loadCauses(ctx, m, camp.ID, 5, store.Window{}, now, 0)
 	if len(first) != 1 || first[0].Value != "Call rejected" {
 		t.Fatalf("first ranking = %+v, want the only logged cause", first)
 	}
@@ -570,24 +570,24 @@ func TestOverviewCachesTheCauseRanking(t *testing.T) {
 	// A call that ends while the cache is still valid must not be visible yet:
 	// that is the query the dashboard was reissuing every tick.
 	log("User busy")
-	cached := p.loadCauses(ctx, m, camp.ID, 5, store.Window{}, now.Add(2*time.Second))
+	cached := p.loadCauses(ctx, m, camp.ID, 5, store.Window{}, now.Add(2*time.Second), 0)
 	if len(cached) != 1 {
 		t.Fatalf("ranking inside the TTL = %+v, want the cached one", cached)
 	}
 
 	// The failure counter moving is the signal a call ended, so it invalidates.
-	afterFailure := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(3*time.Second))
+	afterFailure := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(3*time.Second), 2)
 	if len(afterFailure) != 2 {
 		t.Fatalf("ranking after the failure counter moved = %+v, want both causes", afterFailure)
 	}
 
 	// And so does the TTL, even with the counters untouched.
 	log("Normal Congestion")
-	stale := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(4*time.Second))
+	stale := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(4*time.Second), 2)
 	if len(stale) != 2 {
 		t.Fatalf("ranking right after the refresh = %+v, want the two known causes", stale)
 	}
-	expired := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(causesCacheTTL+5*time.Second))
+	expired := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(causesCacheTTL+5*time.Second), 3)
 	if len(expired) != 3 {
 		t.Fatalf("ranking after the TTL = %+v, want the third cause", expired)
 	}
@@ -613,7 +613,7 @@ func TestOverviewKeepsTheRankingWhenTheAggregateFails(t *testing.T) {
 	p := newCampaignPanel("promo")
 	p.tab = tabOverview
 	now := time.Now().UTC()
-	p.loadCauses(ctx, m, camp.ID, 1, store.Window{}, now)
+	p.loadCauses(ctx, m, camp.ID, 1, store.Window{}, now, 1)
 	if len(p.causes) != 1 {
 		t.Fatalf("setup: ranking = %+v, want one cause", p.causes)
 	}
@@ -623,7 +623,7 @@ func TestOverviewKeepsTheRankingWhenTheAggregateFails(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	kept := p.loadCauses(ctx, m, camp.ID, 2, store.Window{}, now.Add(time.Minute))
+	kept := p.loadCauses(ctx, m, camp.ID, 2, store.Window{}, now.Add(time.Minute), 1)
 	if len(kept) != 1 || kept[0].Value != "Call rejected" {
 		t.Fatalf("ranking after a failed aggregate = %+v, want the previous one", kept)
 	}
@@ -674,7 +674,9 @@ func TestCampaignPanelReadsAreSingleFlight(t *testing.T) {
 		t.Error("a failed read left the single-flight guard armed")
 	}
 	p.tab = tabOverview
-	p.update(m, dataMsg{key: "campaign-overview", err: context.DeadlineExceeded})
+	// The Overview arms its first read under the identity key: that is the one
+	// whose answer frees the guard.
+	p.update(m, dataMsg{key: "campaign-identity", err: context.DeadlineExceeded})
 	if p.reading() {
 		t.Error("the answer did not clear the single-flight guard")
 	}
@@ -747,5 +749,123 @@ func TestTopCauseSharesNeverExceedOneHundredPercent(t *testing.T) {
 	// The shares are of the ranking itself: 190200 of 472100 is ~40.3 %.
 	if !strings.Contains(view, "Call Rejected(40.3%)") {
 		t.Errorf("the share was not computed against the ranking total:\n%s", view)
+	}
+}
+
+// The Overview paints in two phases: the campaign row and the heartbeats first,
+// which needs no aggregate, and the counters afterwards. While phase 1 runs the
+// screen must already show the campaign instead of "loading…".
+func TestOverviewRefreshesInTwoPhases(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	if err := st.UpsertRunState(ctx, store.RunState{
+		CampaignID: camp.ID, PID: 4242, MaxChannels: 100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := newCampaignPanel("promo")
+	p.tab = tabOverview
+	// push runs the panel's init, which is what emits the first refresh.
+	cmd := m.push(p)
+	if cmd == nil {
+		t.Fatal("the first refresh emitted nothing")
+	}
+	if !p.reading() {
+		t.Error("the status bar does not report phase 1 as in flight")
+	}
+	first := cmdMessages(t, cmd)
+	keys := dataKeys(first)
+	if len(keys) != 1 || keys[0] != "campaign-identity" {
+		t.Fatalf("the first Overview refresh emitted %v, want the identity read", keys)
+	}
+	if view := strings.Join(p.overviewLines(m), "\n"); !strings.Contains(view, "loading…") {
+		t.Errorf("before phase 1 the Overview shows:\n%s", view)
+	}
+
+	// Phase 1 paints the campaign and asks for the counters right behind it.
+	var phase2 tea.Cmd
+	for _, msg := range first {
+		if _, c := m.Update(msg); c != nil {
+			phase2 = c
+		}
+	}
+	if !strings.Contains(p.overview.campaign.Name, "promo") {
+		t.Errorf("phase 1 did not paint the campaign: %+v", p.overview.campaign)
+	}
+	if phase2 == nil {
+		t.Fatal("phase 1 did not trigger the counters read")
+	}
+	if keys := dataKeys(cmdMessages(t, phase2)); !hasKey(keys, "campaign-overview") {
+		t.Errorf("phase 1 emitted %v, want the counters read", keys)
+	}
+}
+
+// Phase 2 must never replace the counters already on screen with a zero it did
+// not read: a failed or partial refresh keeps what the operator is reading.
+func TestOverviewPhaseOneKeepsTheCounters(t *testing.T) {
+	now := time.Now().UTC()
+	d := overviewFixture(now)
+	m, p := overviewPanel(t, d)
+
+	// Phase 1 of a later refresh only carries the identity.
+	camp := *d.campaign
+	p.handleData(m, dataMsg{key: "campaign-identity", data: overviewIdentity{
+		campaign:  &camp,
+		runs:      d.runs,
+		fresh:     d.fresh,
+		cap:       d.cap,
+		watermark: 9,
+	}})
+
+	if p.overview.stats.Total != d.stats.Total || p.overview.stats.Interested != d.stats.Interested {
+		t.Errorf("phase 1 replaced the lead counters: %+v, want %+v", p.overview.stats, d.stats)
+	}
+	if p.overview.winStats.Total != d.winStats.Total || p.overview.winStats.Pressed1 != d.winStats.Pressed1 {
+		t.Errorf("phase 1 replaced the window counters: %+v, want %+v", p.overview.winStats, d.winStats)
+	}
+	if len(p.overview.lists) != len(d.lists) || len(p.overview.causes) != len(d.causes) {
+		t.Errorf("phase 1 dropped the lists or the cause ranking: %d/%d", len(p.overview.lists), len(p.overview.causes))
+	}
+	if p.overview.campaign == nil || p.overview.campaign.Name != camp.Name {
+		t.Errorf("phase 1 did not apply the campaign identity: %+v", p.overview.campaign)
+	}
+	if p.watermark != 9 {
+		t.Errorf("watermark = %d, want the one phase 1 read (9)", p.watermark)
+	}
+}
+
+// The cached aggregates of the screen are keyed on the call_logs watermark too:
+// with an expired TTL and no new attempt, the ranking is reused instead of being
+// recomputed over the whole table.
+func TestOverviewReusesTheCacheWhenTheLogDidNotGrow(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	if err := st.InsertCallLog(ctx, store.CallLog{
+		CampaignID: camp.ID, Outcome: string(store.StateFailed),
+		HangupCause: "Call rejected", StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p := newCampaignPanel("promo")
+	p.tab = tabOverview
+	now := time.Now().UTC()
+	first := p.loadCauses(ctx, m, camp.ID, 1, store.Window{}, now, 1)
+	if len(first) != 1 {
+		t.Fatalf("first ranking = %+v, want the one cause", first)
+	}
+	// A later call moved the log, but the ranking is asked again with the same
+	// watermark: the cache answers with the ranking of that watermark.
+	again := p.loadCauses(ctx, m, camp.ID, 1, store.Window{}, now.Add(causesCacheTTL+time.Second), 1)
+	if len(again) != 1 || again[0].Value != "Call rejected" {
+		t.Fatalf("ranking for the same watermark = %+v, want the cached one", again)
 	}
 }

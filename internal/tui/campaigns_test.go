@@ -593,3 +593,152 @@ func TestCampaignsRootKeepsTheTableWhenTheAggregateFails(t *testing.T) {
 		t.Errorf("a failed aggregate marked the counters as fresh: rowsAt = %v, want %v", root.rowsAt, stamped)
 	}
 }
+
+// The entry screen is the first thing an operator sees, and the aggregate it
+// needs walks the whole database: while the first read is in flight the table
+// must say "loading…", never the empty-state message that announces there are
+// no campaigns.
+func TestCampaignsRootShowsLoadingInsteadOfTheEmptyState(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	if _, err := st.EnsureCampaign(ctx, "promo"); err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	root := m.top().(*campaignsPanel)
+
+	// Emit the refresh and never answer it: the read is in flight.
+	cmd := root.refresh(m)
+	if cmd == nil {
+		t.Fatal("the first refresh emitted nothing")
+	}
+	if view := root.view(m); !strings.Contains(view, "loading…") {
+		t.Fatalf("the first paint does not say loading:\n%s", view)
+	} else if strings.Contains(view, "no campaigns yet") {
+		t.Errorf("the first paint announced there are no campaigns:\n%s", view)
+	}
+	if !root.reading() {
+		t.Error("the entry screen does not report its read as in flight")
+	}
+
+	// Phase 1 paints the campaigns themselves as soon as it answers, and the
+	// counters read it arms is reported as in flight until it is answered.
+	pendingRows := false
+	for _, msg := range cmdMessages(t, cmd) {
+		if d, ok := msg.(dataMsg); ok && d.key == "campaigns-rows" {
+			pendingRows = true
+			continue
+		}
+		m.Update(msg)
+	}
+	if view := root.view(m); !strings.Contains(view, "promo") {
+		t.Errorf("phase 1 did not paint the campaign:\n%s", view)
+	}
+	if !pendingRows {
+		t.Fatal("the refresh did not emit the counters read")
+	}
+	if !root.reading() {
+		t.Error("the counters read that phase 1 triggers is not reported as in flight")
+	}
+
+	// The counters arrive last and fill the numbers in place.
+	root.update(m, dataMsg{key: "campaigns-rows", data: []store.CampaignSummary{{
+		Campaign: store.Campaign{ID: 1, Name: "promo"},
+		Stats:    store.Stats{Total: 1234, Pending: 56},
+	}}})
+	view := root.view(m)
+	if !strings.Contains(view, "1.2k") || !strings.Contains(view, "56") {
+		t.Errorf("phase 2 did not paint the counters:\n%s", view)
+	}
+	if root.reading() {
+		t.Error("the entry screen still reports a read in flight after the answer")
+	}
+}
+
+// The two phases must never paint a zero the operator did not read: until the
+// counters of a campaign arrive its cells are placeholders, and once they are
+// painted a later shell refresh keeps them.
+func TestCampaignsRootKeepsTheCountersWhileShellsArrive(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	root := m.top().(*campaignsPanel)
+	root.update(m, dataMsg{key: "campaigns-shells", data: campaignsShells{
+		shells:    []store.CampaignShell{{Campaign: *camp}},
+		watermark: 1,
+	}})
+	if got := root.tbl.tbl.Rows(); len(got) != 1 || got[0][1] != "promo" {
+		t.Fatalf("the shells painted %v, want the promo row", got)
+	}
+	if got := root.tbl.tbl.Rows()[0][4]; got != "…" {
+		t.Errorf("LEADS cell before the counters = %q, want the placeholder", got)
+	}
+
+	total := store.CampaignSummary{Campaign: *camp, Stats: store.Stats{Total: 5000, Pending: 10}}
+	root.update(m, dataMsg{key: "campaigns-rows", data: []store.CampaignSummary{total}})
+	if got := root.tbl.tbl.Rows()[0][4]; got != "5.0k" {
+		t.Fatalf("LEADS cell after phase 2 = %q, want the counter", got)
+	}
+
+	// A later shell refresh only knows the identity: the counters already read
+	// must survive it instead of being replaced by the placeholder.
+	root.update(m, dataMsg{key: "campaigns-shells", data: campaignsShells{
+		shells:    []store.CampaignShell{{Campaign: *camp}},
+		watermark: 2,
+	}})
+	if got := root.tbl.tbl.Rows()[0][4]; got != "5.0k" {
+		t.Errorf("LEADS cell after a shell refresh = %q, want the counter kept", got)
+	}
+}
+
+// The counters are keyed on the call_logs watermark: once the TTL expired, a
+// database where nothing new was logged must not be aggregated again.
+func TestCampaignsRootReusesTheCountersWhenTheLogDidNotGrow(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	root := m.top().(*campaignsPanel)
+	rows := []store.CampaignSummary{{Campaign: *camp, Stats: store.Stats{Total: 7, Pending: 7}}}
+	root.update(m, dataMsg{key: "campaigns-shells", data: campaignsShells{
+		shells:    []store.CampaignShell{{Campaign: *camp}},
+		watermark: 42,
+	}})
+	root.update(m, dataMsg{key: "campaigns-rows", data: rows})
+	if !root.rowsInit || root.rowsWatermark != 42 {
+		t.Fatalf("setup: rowsInit=%v watermark=%d, want true/42", root.rowsInit, root.rowsWatermark)
+	}
+
+	// The TTL expired but phase 1 reports the same watermark: the answer is the
+	// cached one, so the store is not asked again.
+	root.rowsAt = time.Now().UTC().Add(-campaignsCacheTTL - time.Second)
+	root.update(m, dataMsg{key: "campaigns-shells", data: campaignsShells{
+		shells:    []store.CampaignShell{{Campaign: *camp}},
+		watermark: 42,
+	}})
+	for _, msg := range cmdMessages(t, root.refresh(m)) {
+		d, ok := msg.(dataMsg)
+		if ok && d.key == "campaigns-rows" {
+			// The read was answered from the cache: it returns the same rows.
+			got, _ := d.data.([]store.CampaignSummary)
+			if len(got) != 1 || got[0].Total != 7 {
+				t.Errorf("cached counters = %+v, want the previous rows", got)
+			}
+		}
+		m.Update(msg)
+	}
+
+	// A new attempt moves the watermark and forces the aggregate again.
+	root.rowsAt = time.Now().UTC().Add(-campaignsCacheTTL - time.Second)
+	root.update(m, dataMsg{key: "campaigns-shells", data: campaignsShells{
+		shells:    []store.CampaignShell{{Campaign: *camp}},
+		watermark: 43,
+	}})
+	if got := deliverRootRefresh(t, m, root.refresh(m)); !hasKey(got, "campaigns-rows") {
+		t.Errorf("a grown call_logs did not trigger the counters read: %v", got)
+	}
+}

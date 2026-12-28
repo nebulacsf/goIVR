@@ -21,12 +21,32 @@ type campaignsData struct {
 	taken time.Time
 }
 
+// campaignsShells is the cheap half of a refresh: the identity of every campaign
+// and the highest call_logs id, with no aggregate over `leads`, `call_logs` or
+// `webhook_queue`. It is what paints the table immediately, and the watermark is
+// the freshness token the counters cache is keyed on.
+type campaignsShells struct {
+	shells    []store.CampaignShell
+	watermark int64
+}
+
 // campaignsPanel is the entry screen: every campaign with the counters
 // `goivr campaigns` prints and a live-run badge.
 type campaignsPanel struct {
 	tbl  tableView
 	cols []table.Column
 	data campaignsData
+
+	// shells is the last identity read. It is what the table is drawn from
+	// until the counters of the same refresh arrive, so the operator sees the
+	// campaigns in milliseconds even when the aggregate takes seconds.
+	shells          []store.CampaignShell
+	shellsInFlight  bool
+	shellsAt        time.Time
+	shellsInit      bool
+	watermark       int64 // last call_logs MAX(id) seen, part of the cache key
+	rowsWatermark   int64 // watermark the cached counters were read at
+	keepPlaceholder bool  // table shows "loading…" instead of the empty message
 
 	// The counters come from ListCampaigns, an aggregate over every lead, call
 	// and webhook row of the database, so they are a cached read: asked once
@@ -87,6 +107,13 @@ func (p *campaignsPanel) refresh(m *Model) tea.Cmd {
 // refreshForce is refresh with the counters cache bypassed: the manual `r` key
 // and the invalidation after a bridged command use it, so import/setup/delete
 // show up immediately instead of after campaignsCacheTTL.
+//
+// The read is emitted in two phases with very different costs. Phase 1 is the
+// shells plus the heartbeats plus the call_logs watermark: one row per campaign
+// and one MAX(id), so the table is drawn in milliseconds even when the
+// aggregate of phase 2 takes seconds. Phase 2 is the counters, and it is only
+// asked when the cache expired, the window changed, nobody else is reading them
+// or the operator forced it.
 func (p *campaignsPanel) refreshForce(m *Model, force bool) tea.Cmd {
 	cmds := []tea.Cmd{
 		fetch("campaigns-runs", func(ctx context.Context) (map[int64]int, error) {
@@ -104,12 +131,39 @@ func (p *campaignsPanel) refreshForce(m *Model, force bool) tea.Cmd {
 			return live, nil
 		}),
 	}
+	if !p.shellsInFlight {
+		p.shellsInFlight = true
+		cmds = append(cmds, fetch("campaigns-shells", func(ctx context.Context) (campaignsShells, error) {
+			shells, err := m.deps.Store.CampaignShells(ctx)
+			if err != nil {
+				return campaignsShells{}, err
+			}
+			wm, err := m.deps.Store.CallLogWatermark(ctx)
+			if err != nil {
+				return campaignsShells{}, err
+			}
+			return campaignsShells{shells: shells, watermark: wm}, nil
+		}))
+	}
 	win := m.window.resolve(time.Now())
 	winKey := win.SinceStamp() + "|" + win.UntilStamp()
 	due := force || !p.rowsInit || p.rowsWindow != winKey || time.Since(p.rowsAt) >= campaignsCacheTTL
 	if due && !p.rowsInFlight {
 		p.rowsInFlight = true
+		// While nothing has been painted yet the table shows "loading…": the
+		// alternative is the empty-state message, which would tell the operator
+		// there are no campaigns on a database that simply has not answered.
+		p.tbl.setLoading(p.shellsAt.IsZero())
+		// If the TTL expired but no call was logged since the cached read
+		// (watermark unchanged), the aggregate would return exactly the same
+		// numbers, so the read is answered from the cache. The decision is
+		// taken here, on the event loop, because it reads panel state.
+		cached := p.rowsInit && !force && p.rowsWindow == winKey && p.watermark == p.rowsWatermark
+		cachedRows := p.data.rows
 		cmds = append(cmds, fetch("campaigns-rows", func(ctx context.Context) ([]store.CampaignSummary, error) {
+			if cached && len(cachedRows) > 0 {
+				return cachedRows, nil
+			}
 			actx, cancel := aggregateContext(ctx)
 			defer cancel()
 			return m.deps.Store.ListCampaignsWindow(actx, win)
@@ -117,6 +171,11 @@ func (p *campaignsPanel) refreshForce(m *Model, force bool) tea.Cmd {
 	}
 	return tea.Batch(cmds...)
 }
+
+// reading reports whether a read of this screen is in flight, which the status
+// bar shows as "reading…": the entry screen is the first thing the operator
+// sees, and a slow database there must read as slowness and not as a freeze.
+func (p *campaignsPanel) reading() bool { return p.rowsInFlight || p.shellsInFlight }
 
 // invalidateRows drops the counters cache, so the next refresh reads them again.
 func (p *campaignsPanel) invalidateRows() {
@@ -138,29 +197,70 @@ func (p *campaignsPanel) help(*Model) screenKeys {
 
 func (p *campaignsPanel) applyData(d campaignsData) {
 	p.data = d
+	if len(p.shells) > 0 {
+		p.paint(p.shells, d)
+		return
+	}
 	rows := make([]table.Row, 0, len(d.rows))
 	ids := make([]string, 0, len(d.rows))
 	for _, c := range d.rows {
-		runBadge := "-"
-		switch n := d.runs[c.ID]; n {
-		case 0:
-		case 1:
-			runBadge = "live"
-		default:
-			runBadge = "dup x" + itoa(n)
-		}
-		configured := "no"
-		if c.Configured {
-			configured = "yes"
-		}
-		rows = append(rows, row(p.cols,
-			itoa64(c.ID), c.Name, string(c.Status), runBadge, humanInt(c.Total), humanInt(c.Pending),
-			humanInt(c.Dialing), humanInt(c.Ringing), humanInt(c.InCall),
-			humanInt(c.Window.Pressed1), humanInt(c.Window.AnsweredNoDtm), humanInt(c.Window.Failed),
-			humanInt(c.Calls), humanInt(c.HooksPending+c.HooksDead), configured))
+		rows = append(rows, p.summaryRow(c, d.runs))
 		ids = append(ids, c.Name)
 	}
 	p.tbl.setRows(rows, ids)
+}
+
+// paint draws the table from the campaign shells, which is the cheap identity
+// read of phase 1. The counters of every row come from the summaries of the last
+// aggregate when there is one and are shown as "…" when there is not: what the
+// operator already read is never replaced by a zero.
+func (p *campaignsPanel) paint(shells []store.CampaignShell, d campaignsData) {
+	known := make(map[int64]store.CampaignSummary, len(d.rows))
+	for _, c := range d.rows {
+		known[c.ID] = c
+	}
+	rows := make([]table.Row, 0, len(shells))
+	ids := make([]string, 0, len(shells))
+	for _, sh := range shells {
+		if c, ok := known[sh.ID]; ok {
+			rows = append(rows, p.summaryRow(c, d.runs))
+		} else {
+			rows = append(rows, row(p.cols,
+				itoa64(sh.ID), sh.Name, string(sh.Status), runBadgeOf(d.runs[sh.ID]), "…", "…",
+				"…", "…", "…", "…", "…", "…", "…", "…", configuredText(sh.Configured)))
+		}
+		ids = append(ids, sh.Name)
+	}
+	p.tbl.setRows(rows, ids)
+}
+
+// summaryRow renders one campaign with its counters.
+func (p *campaignsPanel) summaryRow(c store.CampaignSummary, runs map[int64]int) table.Row {
+	return row(p.cols,
+		itoa64(c.ID), c.Name, string(c.Status), runBadgeOf(runs[c.ID]), humanInt(c.Total), humanInt(c.Pending),
+		humanInt(c.Dialing), humanInt(c.Ringing), humanInt(c.InCall),
+		humanInt(c.Window.Pressed1), humanInt(c.Window.AnsweredNoDtm), humanInt(c.Window.Failed),
+		humanInt(c.Calls), humanInt(c.HooksPending+c.HooksDead), configuredText(c.Configured))
+}
+
+// runBadgeOf names the live-run badge of one campaign: "-" when nothing is
+// dialing it, "live" for one process and "dup xN" when several are.
+func runBadgeOf(n int) string {
+	switch n {
+	case 0:
+		return "-"
+	case 1:
+		return "live"
+	default:
+		return "dup x" + itoa(n)
+	}
+}
+
+func configuredText(ok bool) string {
+	if ok {
+		return "yes"
+	}
+	return "no"
 }
 
 func (p *campaignsPanel) update(m *Model, msg tea.Msg) tea.Cmd {
@@ -178,6 +278,16 @@ func (p *campaignsPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 			// rebuilt in place instead of waiting for the counters.
 			p.applyData(campaignsData{rows: p.data.rows, runs: p.data.runs, taken: p.data.taken})
 			return nil
+		case "campaigns-shells":
+			p.shellsInFlight = false
+			if d.err != nil {
+				return nil
+			}
+			res, _ := d.data.(campaignsShells)
+			p.shells, p.watermark = res.shells, res.watermark
+			p.shellsAt, p.shellsInit = time.Now().UTC(), true
+			p.paint(p.shells, p.data)
+			return nil
 		case "campaigns-rows":
 			p.rowsInFlight = false
 			if d.err != nil {
@@ -191,6 +301,7 @@ func (p *campaignsPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 			p.rowsInit, p.rowsAt = true, now
 			win := m.window.resolve(now)
 			p.rowsWindow = win.SinceStamp() + "|" + win.UntilStamp()
+			p.rowsWatermark = p.watermark
 			p.applyData(campaignsData{rows: rows, runs: p.data.runs, taken: now})
 			return nil
 		}
@@ -319,7 +430,7 @@ func (p *campaignsPanel) view(m *Model) string {
 	// itself gives up a row for it.
 	p.tbl.resize(m.bodyWidth(), m.bodyHeight()-1)
 	out := p.tbl.view(m)
-	if len(p.data.rows) == 0 {
+	if p.tbl.rowCount() == 0 {
 		return out
 	}
 	live := 0

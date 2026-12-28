@@ -562,3 +562,90 @@ func TestNormalizeUntil(t *testing.T) {
 		}
 	}
 }
+
+// CampaignShells is the cheap first paint of the root screen: one row per
+// campaign with its last run and nothing aggregated from leads or call_logs.
+func TestCampaignShellsReadIdentityWithoutAggregating(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.ImportLeads(ctx, camp.ID, 0, []LeadInput{{Phone: "600111222"}, {Phone: "600111333"}}); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	if _, _, err := st.BeginRun(ctx, camp, 4242, 5, 10, started, 15*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	shells, err := st.CampaignShells(ctx)
+	if err != nil {
+		t.Fatalf("CampaignShells: %v", err)
+	}
+	if len(shells) != 1 {
+		t.Fatalf("shells = %d, want the one campaign", len(shells))
+	}
+	got := shells[0]
+	if got.Name != "promo" || !got.Configured == (camp.Trunk != "") {
+		t.Errorf("shell = %+v, want the stored identity", got)
+	}
+	if got.Status != CampaignStatusActive {
+		t.Errorf("status = %q, want ACTIVE", got.Status)
+	}
+	if got.LastRunAt == nil || got.LastRunStatus == "" {
+		t.Errorf("shell has no last run: %+v", got)
+	}
+	if got.LastRunAt != nil && !got.LastRunAt.Equal(started) {
+		t.Errorf("LastRunAt = %v, want %v", got.LastRunAt, started)
+	}
+}
+
+// CallLogWatermark is the cache key of the dashboards: the highest call_logs id,
+// which moves only when a new attempt is written.
+func TestCallLogWatermarkTracksTheHighestCallLogID(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty, err := st.CallLogWatermark(ctx)
+	if err != nil {
+		t.Fatalf("CallLogWatermark on an empty log: %v", err)
+	}
+	if empty != 0 {
+		t.Errorf("watermark of an empty call_logs = %d, want 0", empty)
+	}
+	for i := 0; i < 2; i++ {
+		if err := st.InsertCallLog(ctx, CallLog{
+			CampaignID: camp.ID, Phone: "600111222", Outcome: string(StateBusy),
+			StartedAt: time.Now().UTC(), FinishedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := st.CallLogWatermark(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != 2 {
+		t.Errorf("watermark = %d, want 2 after two inserts", first)
+	}
+	// Reading it again does not move it: it is the freshness token, not a clock.
+	again, err := st.CallLogWatermark(ctx)
+	if err != nil || again != first {
+		t.Errorf("second read = %d (err %v), want %d", again, err, first)
+	}
+	if err := st.InsertCallLog(ctx, CallLog{
+		CampaignID: camp.ID, Phone: "600111333", Outcome: string(StateFailed),
+		StartedAt: time.Now().UTC(), FinishedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	third, err := st.CallLogWatermark(ctx)
+	if err != nil || third != 3 {
+		t.Errorf("watermark after a new attempt = %d (err %v), want 3", third, err)
+	}
+}

@@ -1135,8 +1135,9 @@ un `run` marcando.
 
 | Subcomando | Qué hace |
 | --- | --- |
-| `db status` | Informe de tamaño, páginas libres, filas y avisos |
+| `db status` | Informe de tamaño, páginas libres, filas y avisos (incluye los índices que faltan) |
 | `db check` | `PRAGMA quick_check` + coherencia de esquema + `foreign_key_check`; sale con error si algo falla |
+| `db update` | Construye los índices del plan que falten: es el comando de actualización tras cambiar de versión |
 | `db backup --out <ruta>` | `VACUUM INTO`: copia consistente en caliente; falla si el destino existe |
 | `db prune` | Borra historia antigua con umbral explícito (`--calls-before`, `--webhooks-before`, `--runs-before`); primero cuenta, solo borra con `--yes` |
 | `db vacuum` | `VACUUM`: devuelve las páginas libres e informa de cuánto recuperó |
@@ -1154,6 +1155,39 @@ goivr db vacuum
 `db prune` sin ningún umbral devuelve error en vez de vaciar la historia. Nunca
 toca leads, campañas ni listas; no purga `PENDING`/`SENDING` ni una ejecución
 abierta, que es lo único que todavía puede cerrarse con su motivo real.
+
+### `db update` — índices para bases grandes
+
+Con cientos de miles de `call_logs`, los dashboards (`goivr tui`, `goivr status
+--watch`, `goivr campaigns`) agregan esa tabla por resultado, por causa de colgado
+y por lista dentro de una ventana temporal. Los índices cubrientes que convierten
+esas agregaciones en *index-only scan* se construyen una sola vez:
+
+```bash
+goivr db backup --out antes-de-update.db   # un índice cubriente ocupa casi lo que call_logs
+goivr stop --campaign promo                # CREATE INDEX toma el lock de escritura
+goivr db update --dry-run                  # plan, filas y tamaño estimado por índice
+goivr db update
+# missing indexes: 2
+#   idx_call_logs_campaign_window   CREATE INDEX IF NOT EXISTS ...
+# size before: 812.0 MiB (+12.0 MiB WAL)
+#   built idx_call_logs_campaign_window     4120ms
+# built 2 index(es); size after: 1.4 GiB, delta 590.0 MiB
+```
+
+- **Cuándo hace falta.** Una base nueva o pequeña no lo necesita: el arranque
+  construye solo los índices que faltan mientras la tabla quepa en unos pocos
+  miles de filas (`autoIndexMaxRows`). Por encima, el arranque los salta y el
+  comando explícito es el único camino, para no tomar el lock de escritura en
+  cada inicio.
+- **Qué se bloquea.** `db update` se niega a correr con un `goivr run` marcando
+  (latido fresco en `run_state`), porque con `busy_timeout` a 5 s el dialer
+  empezaría a fallar transiciones de lead. `--force` acepta esa ventana corta de
+  bloqueo; detener la campaña con `goivr stop` es la otra opción.
+- **Cómo saber que falta.** `goivr db status` imprime `indexes: N missing` con
+  los nombres, y `goivr db check` los incluye como incoherencia de esquema. Un
+  dashboard que tarda segundos después de actualizar el binario es casi siempre
+  un `db update` pendiente.
 
 ---
 

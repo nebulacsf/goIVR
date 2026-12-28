@@ -260,6 +260,83 @@ func (s *Store) ListCampaignsWindow(ctx context.Context, w Window) ([]CampaignSu
 	}
 	return out, nil
 }
+
+// CampaignShell is the identity of a campaign plus its last run: everything the
+// root screen needs to draw its rows except the counters. It is what the first
+// paint of the TUI is made of, so it deliberately runs no aggregate over `leads`,
+// `call_logs` or `webhook_queue`: one row per campaign, two indexed scalar reads
+// per row, and the numbers arrive later from ListCampaignsWindow.
+type CampaignShell struct {
+	Campaign
+	Configured    bool
+	LastRunAt     *time.Time
+	LastRunStatus string
+}
+
+// CampaignShells reads every campaign without aggregating anything. The two
+// subqueries on `runs` are index lookups (idx_runs_campaign_started), so the
+// cost is proportional to the number of campaigns and not to the number of
+// leads or calls.
+func (s *Store) CampaignShells(ctx context.Context) ([]CampaignShell, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT c.id, c.name, c.trunk, c.context, c.exten, c.webhook_url, c.created_at,
+		        c.trunk <> '', c.status,
+		        (SELECT r.started_at FROM runs r WHERE r.campaign_id = c.id ORDER BY r.started_at DESC, r.id DESC LIMIT 1),
+		        (SELECT r.status FROM runs r WHERE r.campaign_id = c.id ORDER BY r.started_at DESC, r.id DESC LIMIT 1)
+		 FROM campaigns c
+		 ORDER BY c.id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: campaign shells: %w", err)
+	}
+	defer rows.Close()
+
+	var out []CampaignShell
+	for rows.Next() {
+		var (
+			c         CampaignShell
+			ts        string
+			status    string
+			lastAt    sql.NullString
+			lastState sql.NullString
+		)
+		if err := rows.Scan(&c.ID, &c.Name, &c.Trunk, &c.Context, &c.Exten, &c.WebhookURL, &ts,
+			&c.Configured, &status, &lastAt, &lastState); err != nil {
+			return nil, err
+		}
+		c.CreatedAt, _ = time.Parse(timeLayout, ts)
+		c.Status = CampaignStatus(status)
+		if c.Status == "" || !c.Status.Valid() {
+			c.Status = CampaignStatusActive
+		}
+		if lastAt.Valid && lastAt.String != "" {
+			if t, err := time.Parse(timeLayout, lastAt.String); err == nil {
+				c.LastRunAt = &t
+			}
+		}
+		c.LastRunStatus = lastState.String
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// CallLogWatermark returns the highest call_logs id of the database. It is the
+// freshness token the dashboards put in their cache keys, next to the window
+// and the campaign: `SELECT MAX(id)` on an INTEGER PRIMARY KEY is a single
+// b-tree lookup, so asking "did anything get logged since the last read" costs
+// O(1) instead of the O(n) of recomputing the aggregate it guards.
+//
+// It is deliberately global instead of per campaign: one query answers for
+// every screen, and a log written to another campaign only means one extra
+// recomputation of a cached aggregate, never a wrong number. A zero answer
+// means call_logs is empty.
+func (s *Store) CallLogWatermark(ctx context.Context) (int64, error) {
+	var id sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(id) FROM call_logs`).Scan(&id); err != nil {
+		return 0, fmt.Errorf("store: call log watermark: %w", err)
+	}
+	return id.Int64, nil
+}
+
 func (s *Store) ListLeads(ctx context.Context, f LeadFilter) ([]LeadRow, error) {
 	where := make([]string, 0, 3)
 	args := make([]any, 0, 4)

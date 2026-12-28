@@ -215,28 +215,10 @@ CREATE TABLE IF NOT EXISTS stop_request (
     reason       TEXT    NOT NULL DEFAULT ''
 );
 
-CREATE INDEX IF NOT EXISTS idx_leads_campaign_state ON leads (campaign_id, state);
-CREATE INDEX IF NOT EXISTS idx_leads_list_state     ON leads (list_id, state);
-CREATE INDEX IF NOT EXISTS idx_lists_campaign_status ON lists (campaign_id, status);
-CREATE INDEX IF NOT EXISTS idx_call_logs_lead       ON call_logs (lead_id);
-CREATE INDEX IF NOT EXISTS idx_call_logs_uniqueid   ON call_logs (uniqueid);
-CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_started ON call_logs (campaign_id, started_at);
-CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_phone   ON call_logs (campaign_id, phone);
--- Covers the per-list call counter of Store.ListRows (the LISTS block of the
--- Overview) and the impact reports of `lists delete` and `campaigns delete`.
--- Without it every list costs a full scan of call_logs, so a campaign with two
--- lists re-scanned the whole table on every refresh of the dashboard.
-CREATE INDEX IF NOT EXISTS idx_call_logs_list             ON call_logs (list_id);
--- Covers the hangup-cause ranking of one campaign (Store.TopHangupCauses): the
--- aggregate is answered by an index-only scan, already ordered by cause, so a
--- table that grows while a run is dialing does not turn the dashboard read into
--- a full scan.
-CREATE INDEX IF NOT EXISTS idx_call_logs_campaign_cause   ON call_logs (campaign_id, hangup_cause);
-CREATE INDEX IF NOT EXISTS idx_webhook_queue_due    ON webhook_queue (state, next_attempt_at);
--- Per-campaign counts of the outbox (`ListCampaigns`, `CampaignDeleteImpact`):
--- an index-only scan instead of walking every queued row of the campaign.
-CREATE INDEX IF NOT EXISTS idx_webhook_queue_campaign_state ON webhook_queue (campaign_id, state);
-CREATE INDEX IF NOT EXISTS idx_webhook_queue_lead   ON webhook_queue (lead_id);
-CREATE INDEX IF NOT EXISTS idx_run_state_heartbeat  ON run_state (heartbeat_at);
-CREATE INDEX IF NOT EXISTS idx_runs_campaign_started ON runs (campaign_id, started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_stop_request_at      ON stop_request (requested_at);
+--
+-- The indexes of this schema are NOT declared here: they live in
+-- internal/store/indexes.go (IndexPlan), which is the single source of truth
+-- that both `migrate` and `goivr db update` apply. Keeping the DDL in one place
+-- is what guarantees an existing production file ends up with the same query
+-- plans as a freshly created one.
+

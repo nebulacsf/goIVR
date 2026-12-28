@@ -278,11 +278,28 @@ goivr webhooks purge --state SENT --older-than 720h --dry-run
 ```bash
 goivr db status                      # tamaño, páginas libres, filas por tabla
 goivr db check                       # quick_check + esquema + claves foráneas
+goivr db update                      # construye los índices que falten (tras actualizar)
 goivr db backup --out copia.db       # VACUUM INTO, nunca sobreescribe
 goivr db prune --calls-before 720h --dry-run
 goivr db prune --calls-before 720h --yes
 goivr db vacuum                      # devuelve las páginas libres
 ```
+
+`db update` es el comando de actualización: aplica el plan de índices del binario
+a un fichero creado por una versión anterior. Una base nueva o pequeña no lo
+necesita (el arranque construye solo lo que falta mientras la tabla quepa en unos
+pocos miles de filas), pero una que ya tiene cientos de miles de `call_logs` sí:
+los índices cubrientes que convierten las agregaciones del dashboard en
+*index-only scan* solo los construye este comando. `db status` y `db check`
+imprimen los índices que faltan, así que una actualización pendiente se ve en
+lugar de parecer una máquina lenta.
+
+`CREATE INDEX` toma el lock de escritura del fichero, así que `db update` se niega
+a correr con un `goivr run` marcando (latido fresco en `run_state`) salvo
+`--force`; con `--dry-run` imprime el plan y el espacio estimado sin construir
+nada. Lanza antes `goivr db backup`: un índice cubriente sobre `call_logs`
+duplica aproximadamente el espacio de esa tabla. El comando informa del tamaño del
+fichero antes y después y de los milisegundos de cada índice.
 
 `db prune` sin ningún umbral no hace nada: hay que nombrar `--calls-before`,
 `--webhooks-before` o `--runs-before`. Primero imprime el recuento y solo borra

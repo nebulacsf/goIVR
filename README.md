@@ -65,9 +65,17 @@ goivr webhooks --state DEAD                     # leads que pulsaron 1 y no se e
 goivr webhooks retry --campaign promo           # devolverlos a la cola
 goivr webhooks flush --campaign promo           # entregarlos ahora, sin Asterisk
 goivr db status                                 # tamaño, páginas libres, filas
+goivr db update                                 # construye los índices que falten (tras actualizar)
 goivr db backup --out copia.db                  # copia consistente (VACUUM INTO)
 goivr db prune --calls-before 720h --dry-run    # retención con umbral explícito
 ```
+
+Tras actualizar el binario sobre una base con cientos de miles de `call_logs`,
+`goivr db update` construye una sola vez los índices cubrientes que hacen que las
+agregaciones de `tui`/`status`/`campaigns` sean *index-only scan*; una base nueva
+o pequeña no lo necesita (el arranque construye solo lo que falta) y `db status`
+dice qué índices siguen pendientes. Detén el `run` antes (`goivr stop`) o acepta
+la ventana de bloqueo con `--force`, y haz `db backup` primero.
 
 Una campaña `ARCHIVED` conserva listas, leads e historial pero `run` e `import`
 la rechazan hasta `campaigns activate`. Cada `goivr run` deja una fila durable en

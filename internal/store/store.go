@@ -50,6 +50,24 @@ var ErrNotFound = errors.New("store: not found")
 
 const timeLayout = "2006-01-02T15:04:05Z"
 
+// storeDSNPragmas is the query string every connection is opened with. It is a
+// constant so the two branches of Open (absolute and relative path) cannot drift
+// apart, and so the review of a performance change has one line to look at.
+//
+//   - busy_timeout(5000)   wait for a writer instead of failing fast.
+//   - journal_mode(WAL)    readers never block the dialer writer.
+//   - foreign_keys(1)      the schema relies on the cascades.
+//   - synchronous(NORMAL)  safe with WAL and much cheaper than FULL.
+//   - cache_size(-65536)   64 MiB page cache per connection: the default 2 MB
+//     evicts a page on nearly every step of a big aggregate.
+//   - mmap_size(268435456) read the file through the OS cache, no copy.
+//   - temp_store(MEMORY)   the GROUP BY of the dashboards spills to RAM instead
+//     of to a temp file.
+//   - _txlock=immediate    take the write lock when the transaction starts.
+const storeDSNPragmas = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)" +
+	"&_pragma=synchronous(NORMAL)&_pragma=cache_size(-65536)&_pragma=mmap_size(268435456)" +
+	"&_pragma=temp_store(MEMORY)&_txlock=immediate"
+
 func nowStr() string { return time.Now().UTC().Format(timeLayout) }
 
 // Store wraps the SQLite database. It is safe for concurrent use: all writes
@@ -213,16 +231,25 @@ func Open(path string) (*Store, error) {
 	}
 	// WAL keeps readers (status/export) from blocking the dialer writer;
 	// busy_timeout makes concurrent writers wait instead of failing fast.
+	//
+	// cache_size and mmap_size are per-connection and are what keep a dashboard
+	// read from re-reading the same pages over and over: the default cache is
+	// about 2 MB, which for a file of hundreds of megabytes means an eviction
+	// on nearly every page of a big aggregate. A negative cache_size is a
+	// budget in KiB, so -65536 is 64 MB; mmap_size lets SQLite read the file
+	// through the OS page cache without a copy.
 	dsn := fmt.Sprintf(
-		"file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate",
+		"file:%s?%s",
 		url.PathEscape(path),
+		storeDSNPragmas,
 	)
 	if strings.HasPrefix(path, "/") {
 		// PathEscape keeps the leading slash untouched (slashes are legal in
 		// the path component), so absolute paths stay absolute.
 		dsn = fmt.Sprintf(
-			"file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_txlock=immediate",
+			"file:%s?%s",
 			path,
+			storeDSNPragmas,
 		)
 	}
 	db, err := sql.Open("sqlite", dsn)
@@ -251,7 +278,16 @@ func Open(path string) (*Store, error) {
 func (s *Store) Path() string { return s.path }
 
 // Close releases the database handle.
-func (s *Store) Close() error { return s.db.Close() }
+//
+// PRAGMA optimize before closing is what keeps the planner's statistics honest
+// across runs: SQLite decides there whether the queries it served during this
+// session need a fresh ANALYZE, so the next process picks the new covering
+// indexes without a full ANALYZE at startup. It is cheap (a no-op when nothing
+// changed) and best-effort: a failure must not stop the handle from closing.
+func (s *Store) Close() error {
+	_, _ = s.db.ExecContext(context.Background(), "PRAGMA optimize")
+	return s.db.Close()
+}
 
 // DB exposes the raw handle for advanced use (tests, ad-hoc queries).
 func (s *Store) DB() *sql.DB { return s.db }
@@ -263,11 +299,10 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	// Tables first, indexes last: on a pre-v5 file `leads` has no list_id yet,
 	// so an index over that column can only be created once the v5 step below
-	// has rebuilt the table.
-	var indexes []string
+	// has rebuilt the table. The DDL of the indexes lives in indexes.go, which
+	// is also what `goivr db update` applies, so the two paths cannot drift.
 	for _, stmt := range splitStatements(schemaSQL) {
 		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt)), "CREATE INDEX") {
-			indexes = append(indexes, stmt)
 			continue
 		}
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -302,10 +337,13 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.migrateAutoReset(ctx); err != nil {
 		return err
 	}
-	for _, stmt := range indexes {
-		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("store: apply schema index: %w\nstatement: %s", err, stmt)
-		}
+	// Indexes are applied last, once every table has its final shape, because
+	// the v5 rebuild above moves the columns some of them index. Only the
+	// missing ones are built and only while the table is still small enough to
+	// afford it: a big file is left to `goivr db update`, which the operator
+	// runs once per upgrade (see indexes.go).
+	if err := s.applyIndexesAtStartup(ctx); err != nil {
+		return err
 	}
 	if version < schemaVersion {
 		if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {

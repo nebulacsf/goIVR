@@ -29,6 +29,7 @@ func newDBCmd(a *app) *cobra.Command {
 
   db status   size, free pages, journal mode, row counts and what needs attention
   db check    SQLite's own quick_check plus the schema coherence check
+  db update   build the indexes this release needs (run it once per upgrade)
   db backup   a consistent hot copy (VACUUM INTO), never overwriting the target
   db prune    delete old call_logs, webhook_queue and runs rows with an explicit bound
   db vacuum   give back the free pages left behind by db prune
@@ -42,6 +43,7 @@ None of them touches leads, campaigns or lists.`,
 	cmd.AddCommand(
 		newDBStatusCmd(a),
 		newDBCheckCmd(a),
+		newDBUpdateCmd(a),
 		newDBBackupCmd(a),
 		newDBPruneCmd(a),
 		newDBVacuumCmd(a),
@@ -94,6 +96,14 @@ It is a read-only report: safe while a ` + "`goivr run`" + ` is dialing.`,
 			fmt.Fprintf(out, "\nwebhooks:       %d queued, %d dead\n", stats.HooksPending, stats.HooksDead)
 			fmt.Fprintf(out, "executions:     %d open, %d orphaned (heartbeat expired)\n", stats.RunsOpen, stats.OrphanRuns)
 			fmt.Fprintf(out, "heartbeats:     %d orphaned\n", stats.OrphanStates)
+			if len(stats.MissingIndexes) > 0 {
+				fmt.Fprintf(out, "indexes:        %d missing (%s)\n", len(stats.MissingIndexes),
+					strings.Join(stats.MissingIndexes, ", "))
+				fmt.Fprintln(out, "\nthe dashboards are slower than they should be: run `goivr db update` "+
+					"(stop the dialer first, or pass --force; `goivr db backup` before)")
+			} else {
+				fmt.Fprintln(out, "indexes:        complete")
+			}
 			if stats.HooksDead > 0 {
 				fmt.Fprintf(out, "\n%d dead webhook(s): look at them with `goivr webhooks --state DEAD` "+
 					"and recover them with `goivr webhooks retry --campaign <name>`\n", stats.HooksDead)
@@ -139,6 +149,12 @@ the command exit 1, so it can be used from a cron job or a health probe.`,
 				fmt.Fprintln(out, "missing columns: none")
 			}
 			fmt.Fprintf(out, "foreign key violations: %d\n", report.ForeignKeyViolations)
+			if len(report.MissingIndexes) > 0 {
+				fmt.Fprintf(out, "missing indexes: %s\n", strings.Join(report.MissingIndexes, ", "))
+				fmt.Fprintln(out, "  (run `goivr db update` to build them: the dashboards stay correct but slower)")
+			} else {
+				fmt.Fprintln(out, "missing indexes: none")
+			}
 
 			healthy := len(lines) == 1 && strings.EqualFold(strings.TrimSpace(lines[0]), "ok") &&
 				len(report.Missing) == 0 && report.ForeignKeyViolations == 0
@@ -149,6 +165,110 @@ the command exit 1, so it can be used from a cron job or a health probe.`,
 			return nil
 		},
 	}
+	return cmd
+}
+
+func newDBUpdateCmd(a *app) *cobra.Command {
+	var (
+		dryRun bool
+		force  bool
+	)
+	cmd := &cobra.Command{
+		Use:   "update",
+		Short: "Build the indexes this release needs on an existing database",
+		Long: `Applies the index plan of this binary to a database created by an older
+release. It is the command to run once after upgrading goivr on a database that
+already holds hundreds of thousands of call_logs: the dashboards aggregate that
+table by outcome, by hangup cause and by list inside a time window, and the
+covering indexes that turn those aggregates into index-only scans are only built
+by this command on a big file.
+
+A freshly created database and a small one need nothing: ` + "`goivr init`" + `, and the
+startup of any command, build the missing indexes by themselves while the table
+still fits in a few thousand rows. ` + "`goivr db status`" + ` and ` + "`goivr db check`" + ` say
+which indexes are still missing, so an upgrade that was never completed is
+visible instead of looking like a slow machine.
+
+CREATE INDEX takes the write lock of the file for as long as it runs, so this
+command refuses to run while a ` + "`goivr run`" + ` is dialing: with busy_timeout at
+5 seconds the dialer would start failing lead transitions. Stop the campaign
+(` + "`goivr stop`" + `), or pass ` + "`--force`" + ` to accept a short window of blocked writes.
+Run ` + "`goivr db backup`" + ` first: building a covering index on call_logs roughly
+doubles the space that table occupies on disk.
+
+With ` + "`--dry-run`" + ` it prints the plan, the rows of each table and the space each
+index is expected to take, and changes nothing.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := a.requireStore()
+			if err != nil {
+				return err
+			}
+			ctx := commandContext(cmd)
+			out := cmd.OutOrStdout()
+
+			missing, err := st.MissingIndexes(ctx)
+			if err != nil {
+				return err
+			}
+			if len(missing) == 0 {
+				fmt.Fprintln(out, "indexes: up to date, nothing to build")
+				return nil
+			}
+			fmt.Fprintf(out, "missing indexes: %d\n", len(missing))
+			for _, spec := range missing {
+				fmt.Fprintf(out, "  %-40s %s\n", spec.Name, spec.DDL())
+			}
+			if dryRun {
+				est, err := st.EstimateMissingIndexBytes(ctx)
+				if err != nil {
+					return err
+				}
+				w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+				fmt.Fprintln(out, "\nINDEX\tESTIMATED")
+				var total int64
+				for _, e := range est {
+					fmt.Fprintf(w, "%s\t%s\n", e.Spec.Name, humanBytes(e.Bytes))
+					total += e.Bytes
+				}
+				if err := w.Flush(); err != nil {
+					return err
+				}
+				fmt.Fprintf(out, "\ntotal estimated: %s (the size is a rough upper bound: it counts the full "+
+					"width of every indexed column)\n", humanBytes(total))
+				fmt.Fprintln(out, "dry run: nothing was built")
+				return nil
+			}
+			if !force {
+				runs, err := st.ListRunStates(ctx, 0)
+				if err != nil {
+					return err
+				}
+				now := time.Now().UTC()
+				for _, r := range runs {
+					if now.Sub(r.HeartbeatAt) <= runHeartbeatTTL {
+						return fmt.Errorf("a `goivr run` is dialing (pid %d): stop it with `goivr stop` "+
+							"or pass --force to build the indexes while it runs", r.PID)
+					}
+				}
+			}
+
+			before, beforeWAL := st.FileBytes()
+			fmt.Fprintf(out, "\nsize before: %s (+%s WAL)\n", humanBytes(before), humanBytes(beforeWAL))
+			created, err := st.ApplyIndexes(ctx, func(spec store.IndexSpec, took time.Duration) {
+				fmt.Fprintf(out, "  built %-40s %s\n", spec.Name, took.Round(time.Millisecond))
+			})
+			if err != nil {
+				return err
+			}
+			after, afterWAL := st.FileBytes()
+			fmt.Fprintf(out, "built %d index(es); size after: %s (+%s WAL), delta %s\n",
+				len(created), humanBytes(after), humanBytes(afterWAL), humanBytes(after-before))
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the plan and the estimated size and stop there")
+	cmd.Flags().BoolVar(&force, "force", false, "build the indexes even while a `goivr run` is dialing")
 	return cmd
 }
 

@@ -160,3 +160,100 @@ func TestDBVacuumReportsSizesAndKeepsTheDatabaseUsable(t *testing.T) {
 		t.Errorf("the database is unreadable after vacuum: %v", err)
 	}
 }
+
+// `db update` is the upgrade command: it builds the indexes of the plan that the
+// file is missing, prints the plan first with --dry-run, and refuses to take the
+// write lock while a run is dialing.
+func TestDBUpdateBuildsMissingIndexesAndRefusesALiveRun(t *testing.T) {
+	a, st := newReportTestApp(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A complete database has nothing to do.
+	out, err := runStandaloneCmd(t, newDBCmd(a), "update")
+	if err != nil {
+		t.Fatalf("db update on a complete database: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "up to date") {
+		t.Errorf("db update on a complete database = %q, want it to say up to date", out)
+	}
+
+	// Drop a covering index: the dry run announces it and builds nothing.
+	const victim = "idx_call_logs_campaign_window"
+	if _, err := st.DB().ExecContext(ctx, "DROP INDEX "+victim); err != nil {
+		t.Fatalf("drop %s: %v", victim, err)
+	}
+	preview, err := runStandaloneCmd(t, newDBCmd(a), "update", "--dry-run")
+	if err != nil {
+		t.Fatalf("db update --dry-run: %v\n%s", err, preview)
+	}
+	for _, want := range []string{"missing indexes: 1", victim, "estimated", "dry run: nothing was built"} {
+		if !strings.Contains(preview, want) {
+			t.Errorf("dry run output is missing %q:\n%s", want, preview)
+		}
+	}
+	missing, err := st.MissingIndexes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(missing) != 1 || missing[0].Name != victim {
+		t.Fatalf("the dry run built %+v, want nothing", missing)
+	}
+
+	// A live heartbeat refuses the build: CREATE INDEX holds the write lock.
+	if err := st.UpsertRunState(ctx, store.RunState{CampaignID: camp.ID, PID: 4242, MaxChannels: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runStandaloneCmd(t, newDBCmd(a), "update"); err == nil {
+		t.Error("db update ran while a goivr run was dialing")
+	} else if !strings.Contains(err.Error(), "goivr run") {
+		t.Errorf("refusal error = %q, want it to name the live run", err)
+	}
+	// The stale heartbeat of a killed process must not block forever.
+	if _, err := st.DB().ExecContext(ctx,
+		`UPDATE run_state SET heartbeat_at = ? WHERE pid = 4242`,
+		time.Now().UTC().Add(-2*runHeartbeatTTL).Format("2006-01-02T15:04:05Z")); err != nil {
+		t.Fatal(err)
+	}
+
+	applied, err := runStandaloneCmd(t, newDBCmd(a), "update")
+	if err != nil {
+		t.Fatalf("db update: %v\n%s", err, applied)
+	}
+	for _, want := range []string{"built " + victim, "size before:", "size after:", "built 1 index"} {
+		if !strings.Contains(applied, want) {
+			t.Errorf("db update output is missing %q:\n%s", want, applied)
+		}
+	}
+	if left, err := st.MissingIndexes(ctx); err != nil || len(left) != 0 {
+		t.Errorf("after db update %d index(es) are still missing (err %v)", len(left), err)
+	}
+}
+
+// `db status` and `db check` name the missing indexes, so an upgrade that was
+// never applied is visible instead of showing up as a slow dashboard.
+func TestDBStatusAndCheckReportMissingIndexes(t *testing.T) {
+	a, st := newReportTestApp(t)
+	ctx := context.Background()
+	const victim = "idx_call_logs_list_window"
+	if _, err := st.DB().ExecContext(ctx, "DROP INDEX "+victim); err != nil {
+		t.Fatalf("drop %s: %v", victim, err)
+	}
+	status, err := runStandaloneCmd(t, newDBCmd(a), "status")
+	if err != nil {
+		t.Fatalf("db status: %v\n%s", err, status)
+	}
+	if !strings.Contains(status, "indexes:        1 missing") || !strings.Contains(status, victim) {
+		t.Errorf("db status does not name the missing index:\n%s", status)
+	}
+	check, err := runStandaloneCmd(t, newDBCmd(a), "check")
+	if err != nil {
+		t.Fatalf("db check: %v\n%s", err, check)
+	}
+	if !strings.Contains(check, "missing indexes: "+victim) {
+		t.Errorf("db check does not name the missing index:\n%s", check)
+	}
+}

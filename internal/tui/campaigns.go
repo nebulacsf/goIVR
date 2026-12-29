@@ -177,6 +177,25 @@ func (p *campaignsPanel) refreshForce(m *Model, force bool) tea.Cmd {
 // sees, and a slow database there must read as slowness and not as a freeze.
 func (p *campaignsPanel) reading() bool { return p.rowsInFlight || p.shellsInFlight }
 
+// ownsDataKey claims the three reads of the root screen. It is what lets the
+// counters of this screen land here after the operator has opened a campaign on
+// top of it: a dropped answer would leave rowsInFlight armed for good.
+func (p *campaignsPanel) ownsDataKey(key string) bool {
+	switch key {
+	case "campaigns-runs", "campaigns-shells", "campaigns-rows":
+		return true
+	}
+	return false
+}
+
+// resetFlight drops the in-flight guards of this screen, so a hard refresh can
+// ask again even if an answer was lost somewhere. Safe to force: the reads are
+// pure, so a duplicated one costs a query and nothing else.
+func (p *campaignsPanel) resetFlight() {
+	p.rowsInFlight = false
+	p.shellsInFlight = false
+}
+
 // invalidateRows drops the counters cache, so the next refresh reads them again.
 func (p *campaignsPanel) invalidateRows() {
 	p.rowsInit = false
@@ -191,7 +210,7 @@ func (p *campaignsPanel) help(*Model) screenKeys {
 		group(b.Activate, key.NewBinding(key.WithKeys("N"), key.WithHelp("N", "rename selected")),
 			key.NewBinding(key.WithKeys("C"), key.WithHelp("C", "clone selected")),
 			b.Webhooks, b.Runs, b.Maint, b.Window),
-		group(b.Up, b.Down, b.Refresh, b.Palette, b.Help, b.Quit),
+		group(b.Up, b.Down, b.Refresh, b.HardRefresh, b.Palette, b.Help, b.Quit),
 	)
 }
 
@@ -351,7 +370,7 @@ func (p *campaignsPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 		if name == "" {
 			return nil
 		}
-		return bridgeCmd(m.deps.Bridge, "stop "+name, []string{"stop", "--campaign", name})
+		return m.bridge("stop "+name, []string{"stop", "--campaign", name})
 	case key.Matches(k, key.NewBinding(key.WithKeys("N"))):
 		if name == "" {
 			return nil
@@ -368,13 +387,13 @@ func (p *campaignsPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 		if name == "" {
 			return nil
 		}
-		return bridgeCmd(m.deps.Bridge, "campaigns archive "+name,
+		return m.bridge("campaigns archive "+name,
 			[]string{"campaigns", "archive", "--campaign", name})
 	case key.Matches(k, key.NewBinding(key.WithKeys("a"))):
 		if name == "" {
 			return nil
 		}
-		return bridgeCmd(m.deps.Bridge, "campaigns activate "+name,
+		return m.bridge("campaigns activate "+name,
 			[]string{"campaigns", "activate", "--campaign", name})
 	case key.Matches(k, b.Webhooks):
 		return m.push(newWebhooksPanel(name))

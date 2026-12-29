@@ -132,7 +132,7 @@ func (th theme) statusChip(status string) lipgloss.Style {
 		return th.chipLive
 	case "PAUSED":
 		return th.chipPaused
-	case "BUSY", "NO_ANSWER":
+	case "BUSY", "NO_ANSWER", "DELETING":
 		return th.chipWarn
 	case "FAILED", "CRASHED", "DEAD":
 		return th.chipDead

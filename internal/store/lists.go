@@ -15,20 +15,30 @@ import (
 //	ACTIVE    its PENDING leads are eligible for dialing
 //	PAUSED    kept, temporarily not dialed; reversible with `lists activate`
 //	ARCHIVED  kept for the record; terminal, and the normal end of a list
+//	DELETING  transient mark written by the delete itself: the list is being
+//	          removed right now and its leads are going with it
 //
 // Only ACTIVE matters to the dialer: ClaimPendingLeads filters on it, so
 // pausing a list mid-run stops new claims without touching the calls in flight.
+// DELETING has the same effect for free, which is what makes a long delete stop
+// taking new work the moment it starts.
 type ListStatus string
 
 const (
 	ListActive   ListStatus = "ACTIVE"
 	ListPaused   ListStatus = "PAUSED"
 	ListArchived ListStatus = "ARCHIVED"
+	// ListDeleting is never set by `lists pause/activate/archive`: only
+	// DeleteList writes it, and only to make a cascade that takes minutes
+	// visible to every other reader while it runs. A list left in DELETING (the
+	// delete died with the process) is still a normal list whose leads are still
+	// there, and deleting it again finishes the job.
+	ListDeleting ListStatus = "DELETING"
 )
 
 // AllListStatuses lists every list status in lifecycle order.
 func AllListStatuses() []ListStatus {
-	return []ListStatus{ListActive, ListPaused, ListArchived}
+	return []ListStatus{ListActive, ListPaused, ListArchived, ListDeleting}
 }
 
 // Valid reports whether s is a known list status.
@@ -306,9 +316,33 @@ func (s *Store) ListRowsWindow(ctx context.Context, campaignID int64, w Window) 
 
 // SetListStatus moves a list to a new status and reports whether the row
 // actually changed.
+//
+// DELETING is refused in both directions. Writing it would let an operator
+// mark a list as going away without deleting it, and reading it out would let
+// `lists activate` resurrect a list whose cascade is halfway through. The only
+// way in is DeleteList and the only way out is that same delete finishing, so
+// the message names the command that resolves the state instead of just
+// refusing.
 func (s *Store) SetListStatus(ctx context.Context, listID int64, status ListStatus) error {
+	if status == ListDeleting {
+		return fmt.Errorf(
+			"store: list %d: DELETING is a transient mark written by `goivr lists delete` itself, not a status you can set",
+			listID)
+	}
 	if !status.Valid() {
 		return fmt.Errorf("store: unknown list status %q (valid: %s)", status, listStatusList())
+	}
+	var current string
+	if err := s.db.QueryRowContext(ctx, `SELECT status FROM lists WHERE id = ?`, listID).Scan(&current); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("store: set list %d status: %w", listID, err)
+	}
+	if ListStatus(current) == ListDeleting {
+		return fmt.Errorf(
+			"store: list %d is being deleted (status DELETING): wait for `goivr lists delete` to finish, "+
+				"or run it again to complete an interrupted delete", listID)
 	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE lists SET status = ?, updated_at = ? WHERE id = ?`,
@@ -365,6 +399,21 @@ func (s *Store) ListDeleteImpact(ctx context.Context, listID int64) (ListDeleteI
 // A list with INTERESTED_1 leads is refused unless force is set: those rows are
 // what `export --only-interested` prints, and losing them silently would be the
 // one data loss this delete can still cause.
+//
+// The cascade of a million leads takes minutes, and a statement that long is
+// invisible to everybody else: the TUI, `goivr status` and `goivr lists` would
+// keep showing the list with all its leads until it vanished. So the list is
+// first marked DELETING, in its own autocommit statement, *before* the DELETE.
+// In WAL a reader never blocks on a writer, so the mark is what other
+// connections see while the cascade runs, and the side effects come free:
+// ClaimPendingLeads filters `li.status = 'ACTIVE'` and the auto-reset only
+// recycles ACTIVE lists, so a live dialer stops taking work from a list that is
+// on its way out without a single change in the dialer.
+//
+// The DELETE itself stays one statement, hence one transaction: atomic. If it
+// fails the mark stays behind (a list in DELETING whose leads are still there)
+// and running the command again finishes the job, because nothing filters
+// DELETING out of the lookup.
 func (s *Store) DeleteList(ctx context.Context, listID int64, force bool) (ListDeleteImpact, error) {
 	imp, err := s.ListDeleteImpact(ctx, listID)
 	if err != nil {
@@ -376,14 +425,46 @@ func (s *Store) DeleteList(ctx context.Context, listID int64, force bool) (ListD
 				"(their call_logs and pending webhooks are kept); archive it instead, or pass --force",
 			imp.ListName, imp.Interested)
 	}
+	// Autocommit on purpose: inside the DELETE's transaction the mark would
+	// become visible at the same instant the row disappears, which is the
+	// problem this exists to solve.
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE lists SET status = ?, updated_at = ? WHERE id = ?`,
+		string(ListDeleting), nowStr(), listID); err != nil {
+		if isBusyErr(err) {
+			return imp, fmt.Errorf(
+				"store: mark list %q as DELETING: another writer is holding the database: retry in a moment (%w)",
+				imp.ListName, err)
+		}
+		return imp, fmt.Errorf("store: mark list %q as DELETING: %w", imp.ListName, err)
+	}
 	res, err := s.db.ExecContext(ctx, `DELETE FROM lists WHERE id = ?`, listID)
 	if err != nil {
-		return imp, fmt.Errorf("store: delete list %d: %w", listID, err)
+		if isBusyErr(err) {
+			return imp, fmt.Errorf(
+				"store: delete list %q: another writer is holding the database: retry in a moment (%w)",
+				imp.ListName, err)
+		}
+		return imp, fmt.Errorf("store: delete list %q: %w", imp.ListName, err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return imp, ErrNotFound
 	}
 	return imp, nil
+}
+
+// isBusyErr reports whether err is SQLite telling us another connection holds
+// the write lock. It is matched by message because the driver wraps the code in
+// an error the store cannot type-assert portably; the two strings are the ones
+// modernc.org/sqlite emits for the busy and locked classes.
+func isBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(msg, "sqlite_busy")
 }
 
 // ListStats aggregates the counters of one list. A zero listID means the whole

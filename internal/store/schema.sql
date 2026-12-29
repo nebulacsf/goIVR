@@ -68,9 +68,13 @@ CREATE TABLE IF NOT EXISTS campaigns (
 
 -- One row per uploaded batch of leads. The name is unique inside a campaign
 -- only: two campaigns may both have a list called "2026-06-01". `status` is
--- ACTIVE (dialable), PAUSED (kept, temporarily not dialed) or ARCHIVED (kept
--- for the record, terminal). Deleting a list is a real delete that cascades
--- into its leads and leaves call_logs and webhook_queue untouched.
+-- ACTIVE (dialable), PAUSED (kept, temporarily not dialed), ARCHIVED (kept
+-- for the record, terminal) or DELETING, a transient mark that `lists delete`
+-- writes in its own statement before the cascade: it is what every other
+-- reader sees while a delete of hundreds of thousands of leads runs, and it
+-- doubles as the "stop claiming leads from here" signal because the dialer
+-- only ever claims from ACTIVE lists. Deleting a list is a real delete that
+-- cascades into its leads and leaves call_logs and webhook_queue untouched.
 CREATE TABLE IF NOT EXISTS lists (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     campaign_id INTEGER NOT NULL REFERENCES campaigns (id) ON DELETE CASCADE,

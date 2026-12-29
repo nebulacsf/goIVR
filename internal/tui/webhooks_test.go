@@ -88,7 +88,7 @@ func TestWebhooksRetryConfirmRunsTheBridgedCommand(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("accepting the retry modal returned no command")
 	}
-	cmd()
+	cmdMessages(t, cmd)
 	if len(b.ran) != 1 {
 		t.Fatalf("the bridge ran %d command(s), want 1", len(b.ran))
 	}
@@ -113,7 +113,7 @@ func TestWebhooksPurgeKeyAlwaysAsksForADryRun(t *testing.T) {
 	if purge == nil {
 		t.Fatal("purge returned no command")
 	}
-	purge()
+	cmdMessages(t, purge)
 	if len(b.ran) != 1 {
 		t.Fatalf("the bridge ran %d command(s), want 1", len(b.ran))
 	}
@@ -138,7 +138,7 @@ func TestWebhooksFlushScopesTheCampaignExplicitly(t *testing.T) {
 	if flush == nil {
 		t.Fatal("flush returned no command")
 	}
-	flush()
+	cmdMessages(t, flush)
 	if len(b.ran) == 0 || !strings.Contains(strings.Join(b.ran[0], " "), "--campaign promo") {
 		t.Errorf("bridged flush = %v, want --campaign promo", b.ran)
 	}
@@ -202,7 +202,7 @@ func TestMaintenanceBackupRunsTheBridgedCommand(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("enter on the backup prompt returned no command")
 	}
-	cmd()
+	cmdMessages(t, cmd)
 	if len(b.ran) != 1 {
 		t.Fatalf("the bridge ran %d command(s), want 1", len(b.ran))
 	}

@@ -101,13 +101,17 @@ func deleteListConfirm(campaign string, imp store.ListDeleteImpact) *confirmPane
 		"  webhooks kept:      " + itoa(imp.WebhooksPending),
 		"",
 		"call_logs and webhook_queue survive the delete; the leads do not.",
+		"",
+		"the list is marked DELETING while its leads go: the delete cannot be cancelled",
+		"half-way, and until it finishes the list keeps showing its rows. If it is",
+		"interrupted, run the delete again to finish it.",
 	}
 	return newConfirmPanel("delete list "+imp.ListName, body,
 		confirmChoice{
 			key:   "y",
 			label: "delete the list and its leads",
 			run: func(m *Model) tea.Cmd {
-				return bridgeCmd(m.deps.Bridge, "lists delete "+imp.ListName,
+				return m.bridge("lists delete "+imp.ListName,
 					[]string{"lists", "delete", "--campaign", campaign, "--list", imp.ListName})
 			},
 		},
@@ -115,7 +119,7 @@ func deleteListConfirm(campaign string, imp store.ListDeleteImpact) *confirmPane
 			key:   "f",
 			label: "delete even with INTERESTED_1 leads (--force)",
 			run: func(m *Model) tea.Cmd {
-				return bridgeCmd(m.deps.Bridge, "lists delete --force "+imp.ListName,
+				return m.bridge("lists delete --force "+imp.ListName,
 					[]string{"lists", "delete", "--campaign", campaign, "--list", imp.ListName, "--force"})
 			},
 		},
@@ -123,7 +127,7 @@ func deleteListConfirm(campaign string, imp store.ListDeleteImpact) *confirmPane
 			key:   "A",
 			label: "archive it instead (keeps the leads, never dialed again)",
 			run: func(m *Model) tea.Cmd {
-				return bridgeCmd(m.deps.Bridge, "lists archive "+imp.ListName,
+				return m.bridge("lists archive "+imp.ListName,
 					[]string{"lists", "archive", "--campaign", campaign, "--list", imp.ListName})
 			},
 		},
@@ -151,7 +155,7 @@ func deleteCampaignConfirm(imp store.CampaignDeleteImpact) *confirmPanel {
 			key:   "y",
 			label: "delete the campaign, its lists and its leads",
 			run: func(m *Model) tea.Cmd {
-				return bridgeCmd(m.deps.Bridge, "campaigns delete "+imp.Name,
+				return m.bridge("campaigns delete "+imp.Name,
 					[]string{"campaigns", "delete", "--campaign", imp.Name})
 			},
 		},
@@ -159,7 +163,7 @@ func deleteCampaignConfirm(imp store.CampaignDeleteImpact) *confirmPanel {
 			key:   "f",
 			label: "delete even with INTERESTED_1 leads (--force)",
 			run: func(m *Model) tea.Cmd {
-				return bridgeCmd(m.deps.Bridge, "campaigns delete --force "+imp.Name,
+				return m.bridge("campaigns delete --force "+imp.Name,
 					[]string{"campaigns", "delete", "--campaign", imp.Name, "--force"})
 			},
 		},

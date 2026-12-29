@@ -100,7 +100,7 @@ func TestRunsEnterRunsShowThroughTheBridge(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("enter on an execution returned no command")
 	}
-	cmd()
+	cmdMessages(t, cmd)
 	if len(b.ran) != 1 {
 		t.Fatalf("the bridge ran %d command(s), want 1", len(b.ran))
 	}
@@ -135,7 +135,7 @@ func TestRunsStopKeySendsTheStopCommandOfItsCampaign(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("x on an execution returned no command")
 	}
-	cmd()
+	cmdMessages(t, cmd)
 	if len(b.ran) != 1 || strings.Join(b.ran[0], " ") != "stop --campaign promo" {
 		t.Errorf("bridged stop = %v, want stop --campaign promo", b.ran)
 	}

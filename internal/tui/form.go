@@ -287,7 +287,7 @@ func (p *formPanel) submit(m *Model) tea.Cmd {
 	}
 	p.err = ""
 	label := strings.Join(p.path, " ")
-	return bridgeCmd(m.deps.Bridge, label, args)
+	return m.bridge(label, args)
 }
 
 // openFilePicker opens the file chooser for the focused field when it is a

@@ -176,6 +176,17 @@ el panel: `s` escribe la marca de `stop`, cerrar la pantalla no detiene la
 campaña y salir de la TUI con un hijo vivo pregunta si dejarlo marcando o
 pararlo.
 
+Un comando que tarda —`lists delete` sobre 200k o 1M de leads, un `import`
+grande, un `db backup`— se anuncia en dos tiempos: al pulsar la tecla aparece el
+banner `running: goivr …` y la barra de estado muestra un spinner con el tiempo
+transcurrido, y al terminar el banner dice cuánto tardó (`ok in 47s`). Mientras
+corre un comando la TUI rechaza el siguiente con un aviso en vez de chocar
+contra el lock de escritura, y `lists delete` marca la lista `DELETING` antes del
+cascade, así que la fila lo dice mientras se borra. `r` recarga la pantalla
+actual saltándose su caché; `ctrl+r` es el *hard refresh*: tira **todos** los
+contadores cacheados de la pila y los vuelve a leer (útil si un borrado dejó una
+tabla con números viejos).
+
 La CLI de siempre no cambia: sigue siendo la que usan scripts, `systemd` y `cron`.
 Teclas, pantallas y detalle de los formularios en
 [docs/uso.md](docs/uso.md#tui--interfaz-interactiva).

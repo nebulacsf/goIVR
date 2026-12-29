@@ -59,6 +59,10 @@ func (p *runsPanel) title(*Model) string {
 func (p *runsPanel) init(m *Model) tea.Cmd    { return p.refresh(m) }
 func (p *runsPanel) refresh(m *Model) tea.Cmd { return p.load(m) }
 
+// ownsDataKey claims the run list read, so a result panel opened on top of this
+// screen does not swallow the answer and leave the panel without rows.
+func (p *runsPanel) ownsDataKey(key string) bool { return key == "runs" }
+
 func (p *runsPanel) load(m *Model) tea.Cmd {
 	return fetch("runs", func(ctx context.Context) ([]store.Run, error) {
 		now := time.Now().UTC()
@@ -103,7 +107,7 @@ func (p *runsPanel) help(*Model) screenKeys {
 	b := newBindings()
 	return hints(
 		group(b.Stop, b.Enter),
-		group(b.Filter, b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
+		group(b.Filter, b.Up, b.Down, b.Refresh, b.HardRefresh, b.Back, b.Help, b.Quit),
 	)
 }
 
@@ -127,7 +131,7 @@ func (p *runsPanel) update(m *Model, msg tea.Msg) tea.Cmd {
 		return p.stopSelected(m)
 	case key.Matches(k, b.Enter):
 		if id := p.tbl.selectedID(); id != "" {
-			return bridgeCmd(m.deps.Bridge, "runs show "+id, []string{"runs", "show", "--id", id})
+			return m.bridge("runs show "+id, []string{"runs", "show", "--id", id})
 		}
 		return nil
 	case key.Matches(k, b.Filter):
@@ -160,7 +164,7 @@ func (p *runsPanel) stopSelected(m *Model) tea.Cmd {
 		m.setBanner(bannerErr, "this execution has no campaign name: stop it with `goivr stop --campaign <name>`")
 		return nil
 	}
-	return bridgeCmd(m.deps.Bridge, "stop "+target, []string{"stop", "--campaign", target})
+	return m.bridge("stop "+target, []string{"stop", "--campaign", target})
 }
 
 func (p *runsPanel) view(m *Model) string {

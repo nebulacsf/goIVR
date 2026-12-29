@@ -723,7 +723,7 @@ carga de leads. Sin `--campaign` imprime las listas de todas las campañas. El
 | `lists pause` | Pasa la lista a `PAUSED`: deja de marcarse, se puede reanudar |
 | `lists activate` | Vuelve a `ACTIVE` una lista pausada o archivada |
 | `lists archive` | Pasa la lista a `ARCHIVED`: se conserva, no se marca nunca más |
-| `lists delete` | Borra la lista **y sus leads**; conserva `call_logs` y los webhooks |
+| `lists delete` | Borra la lista **y sus leads**; conserva `call_logs` y los webhooks. La lista pasa antes a `DELETING`, visible mientras dura el borrado |
 
 `pause`, `activate` y `archive` comparten los mismos selectores:
 

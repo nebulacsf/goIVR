@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -51,14 +52,65 @@ type dataMsg struct {
 	err  error
 }
 
+// cmdStartMsg announces that a bridged CLI command was launched, before its
+// output exists. It is what turns a two-minute delete into a screen that says
+// it is working instead of a screen that looks like the keystroke was lost.
+type cmdStartMsg struct {
+	label string
+	args  []string
+}
+
 // cmdDoneMsg carries the captured output of one bridged CLI command. silent
 // asks the root not to open a result screen: the action already reported itself
 // (a table refresh is a better confirmation than a wall of text when the
 // command only moved one row).
 type cmdDoneMsg struct {
-	label  string
-	res    Result
-	silent bool
+	label   string
+	res     Result
+	elapsed time.Duration
+	silent  bool
+}
+
+// inflightCmd is the command currently running through the bridge. It exists
+// only on the event loop: cmdStartMsg fills it, cmdDoneMsg empties it and
+// inflightTickMsg advances frame so the status bar keeps moving while the
+// database works.
+type inflightCmd struct {
+	label     string
+	args      []string
+	startedAt time.Time
+	frame     int
+}
+
+// inflightTickMsg drives the spinner of the in-flight command. It is a message
+// of its own instead of a bubbles/spinner TickMsg on purpose: the run screen
+// consumes spinner.TickMsg for its own `stop` spinner, and sharing the type
+// would have one of the two steal the other's tick.
+type inflightTickMsg struct{ at time.Time }
+
+// inflightFrameInterval is how fast the in-flight spinner advances. Fast enough
+// to read as movement, slow enough not to burn CPU redrawing a dashboard.
+const inflightFrameInterval = 120 * time.Millisecond
+
+// inflightFrames is deliberately not a braille spinner: on the status bar, next
+// to the ASCII of a path and a command name, the quarter blocks keep the line
+// width identical from frame to frame so the bar does not jitter.
+var inflightFrames = []string{"◐", "◓", "◑", "◒"}
+
+// spinnerFrame returns the glyph of the current frame.
+func (c *inflightCmd) spinnerFrame() string {
+	if c == nil || len(inflightFrames) == 0 {
+		return ""
+	}
+	return inflightFrames[c.frame%len(inflightFrames)]
+}
+
+// elapsed is how long the command has been running.
+func (c *inflightCmd) elapsed(now time.Time) time.Duration {
+	if c == nil {
+		return 0
+	}
+	return now.Sub(c.startedAt)
 }
 
 // bannerKindOf maps a bridged result to the colour of the banner it produces.
@@ -110,6 +162,12 @@ type Model struct {
 	bannerKind bannerKind
 	bannerText string
 	bannerAt   time.Time
+
+	// inFlight is the bridged CLI command currently running. While it is set
+	// the banner never expires, the status bar shows a spinner with the elapsed
+	// time, and a second command is refused instead of colliding with the write
+	// lock the first one holds.
+	inFlight *inflightCmd
 
 	// activeCampaign is what the status bar shows as the campaign in focus;
 	// it is set by whichever screen opened a campaign.
@@ -221,6 +279,85 @@ type readingReporter interface {
 	reading() bool
 }
 
+// dataKeyOwner is a panel that can claim a dataMsg by the key of the query it
+// asked for. It is what keeps an answer from landing on the wrong screen: the
+// operator opens a campaign while the root aggregate is still running, the
+// answer arrives, and without this the message would be delivered to the panel
+// on top — dropped there, and the single-flight guard of the panel that asked
+// stays armed forever, which is a screen that stops refreshing for good.
+type dataKeyOwner interface {
+	ownsDataKey(key string) bool
+}
+
+// invalidateAll drops the cached aggregates of every panel on the stack. It runs
+// when a bridged command starts and again when it finishes: the start is what
+// lets a row paint DELETING while the delete is still running, because a
+// status change does not move the call_logs watermark the caches are keyed on.
+func (m *Model) invalidateAll() {
+	for _, p := range m.stack {
+		if inv, ok := p.(rowsInvalidator); ok {
+			inv.invalidateRows()
+		}
+	}
+}
+
+// flightResetter is a panel whose single-flight guards can be dropped on demand.
+// It is the escape hatch of the hard refresh: a guard left armed would make the
+// screen stop re-reading the database even though the ticks keep coming.
+type flightResetter interface {
+	resetFlight()
+}
+
+// hardRefresh is everything the interface can honestly throw away: the cached
+// aggregates of every screen on the stack and the in-flight guards of their
+// reads. It is what the operator reaches for when a counter looks impossible,
+// because it re-reads the database instead of trusting anything cached.
+func (m *Model) hardRefresh() {
+	m.invalidateAll()
+	for _, p := range m.stack {
+		if r, ok := p.(flightResetter); ok {
+			r.resetFlight()
+		}
+	}
+}
+
+// inflightTick schedules the next frame of the in-flight spinner.
+func (m *Model) inflightTick() tea.Cmd {
+	return tea.Tick(inflightFrameInterval, func(t time.Time) tea.Msg { return inflightTickMsg{at: t} })
+}
+
+// bridge launches a bridged CLI command, telling the operator immediately that
+// it started. While another command is running the second one is refused with a
+// banner instead of being sent to collide with the write lock the first holds:
+// a cascade that takes minutes would turn the second command into a
+// `database is locked` error, which reads as a bug rather than as "wait".
+func (m *Model) bridge(label string, args []string) tea.Cmd {
+	if cur := m.inFlight; cur != nil {
+		return func() tea.Msg {
+			return cmdDoneMsg{label: label, res: Result{Args: args, Err: fmt.Errorf(
+				"another command is still running (%s, %s so far): wait for it to finish",
+				cur.label, formatAge(time.Since(cur.startedAt)))}}
+		}
+	}
+	return tea.Batch(bridgeCmd(m.deps.Bridge, label, args)...)
+}
+
+// outcomeText is what the banner says once a command is over: its label plus how
+// long it took, so a slow action leaves a trace of having been slow.
+func outcomeText(msg cmdDoneMsg) string {
+	text := msg.label
+	if msg.res.Err != nil {
+		text += " failed"
+	}
+	if msg.elapsed > 0 {
+		text += " in " + formatAge(msg.elapsed)
+	}
+	if msg.res.Err != nil {
+		text += ": " + msg.res.Err.Error()
+	}
+	return text
+}
+
 // refreshNow is the manual refresh: like refresh, but bypassing any cache.
 func (m *Model) refreshNow() tea.Cmd {
 	if f, ok := m.top().(forceRefresher); ok {
@@ -279,11 +416,31 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, cmd)
 		}
 		m.lastRefresh = msg.at
-		if m.bannerText != "" && msg.at.Sub(m.bannerAt) > bannerTTL {
+		// The banner of an action still running never expires: it is the only
+		// thing on screen saying the command was received, and a delete of a
+		// million leads takes longer than bannerTTL.
+		if m.bannerText != "" && m.inFlight == nil && msg.at.Sub(m.bannerAt) > bannerTTL {
 			m.bannerText = ""
 		}
 		return m, tea.Batch(cmds...)
+	case cmdStartMsg:
+		m.inFlight = &inflightCmd{label: msg.label, args: msg.args, startedAt: time.Now()}
+		m.setBanner(bannerInfo, "running: goivr "+strings.Join(msg.args, " "))
+		// Invalidating on the start and not only on the outcome is what lets a
+		// list show DELETING while its cascade runs: the aggregate caches are
+		// keyed on the call_logs watermark, which a status change does not move.
+		m.invalidateAll()
+		return m, m.inflightTick()
+	case inflightTickMsg:
+		if m.inFlight == nil {
+			// Nothing is running any more: the spinner stops by not being
+			// rescheduled, so an idle TUI goes back to its 2 s tick.
+			return m, nil
+		}
+		m.inFlight.frame++
+		return m, m.inflightTick()
 	case cmdDoneMsg:
+		m.inFlight = nil
 		// A panel that prints command output itself (the run screen) consumes
 		// the message; everywhere else the outcome becomes a result screen, so
 		// the operator always sees exactly what the CLI would have printed.
@@ -292,18 +449,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, cmd
 			}
 		}
-		m.setBanner(bannerKindOf(msg.res), msg.label)
+		m.setBanner(bannerKindOf(msg.res), outcomeText(msg))
 		// A bridged command just changed the database: whatever aggregate the
 		// stack was caching is stale, so the next refresh reads it again.
-		for _, p := range m.stack {
-			if inv, ok := p.(rowsInvalidator); ok {
-				inv.invalidateRows()
-			}
-		}
+		m.invalidateAll()
 		if len(m.stack) > 0 && msg.silent {
 			return m, m.refresh()
 		}
 		return m, m.push(newResultPanel(msg.label, msg.res))
+
 	case quitNowMsg:
 		m.quitting = true
 		return m, tea.Quit
@@ -320,6 +474,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if key, ok := msg.(tea.KeyMsg); ok && !captures {
 		if cmd, handled := m.handleGlobal(key); handled {
 			return m, cmd
+		}
+	}
+	// A dashboard read answers the panel that asked for it, not whichever panel
+	// happens to be on top. Without this walk the operator opening a campaign
+	// while the root aggregate was still running lost that answer in the
+	// campaign screen, and the root's single-flight guard stayed armed for good:
+	// a root screen that had quietly stopped refreshing.
+	if d, ok := msg.(dataMsg); ok {
+		for i := len(m.stack) - 1; i >= 0; i-- {
+			if own, ok := m.stack[i].(dataKeyOwner); ok && own.ownsDataKey(d.key) {
+				return m, m.stack[i].update(m, d)
+			}
 		}
 	}
 	return m, m.top().update(m, msg)
@@ -345,6 +511,16 @@ func (m *Model) handleGlobal(k tea.KeyMsg) (tea.Cmd, bool) {
 		return nil, true
 	case "r":
 		m.setBanner(bannerInfo, "refreshed")
+		return m.refreshNow(), true
+	case "ctrl+r":
+		// Hard refresh: every cached aggregate of the stack is dropped together
+		// with the in-flight guards of its reads, and the visible screen reads
+		// the database again. `r` only bypasses the cache of the screen on top,
+		// which is not enough when the counters that went stale belong to the
+		// screen underneath (a list deleted from a campaign screen leaves the
+		// root table showing the old lead totals until its TTL expires).
+		m.hardRefresh()
+		m.setBanner(bannerInfo, "hard refresh: cached counters dropped, re-reading")
 		return m.refreshNow(), true
 	case ":":
 		if _, open := m.top().(*palettePanel); !open {
@@ -458,15 +634,47 @@ func (m *Model) statusBar() string {
 	if r, ok := m.top().(readingReporter); ok && r.reading() {
 		parts = append(parts, "reading…")
 	}
-	line := strings.Join(parts, "  ·  ")
-	if m.w > 0 {
-		line = truncateStr(line, m.w-2)
+	// A command still running is the other half of that honesty: it is an
+	// amber segment with a spinner and the elapsed time, so a delete that has
+	// been working for forty seconds says so instead of leaving a screen that
+	// looks untouched.
+	inflight := ""
+	if m.inFlight != nil {
+		inflight = m.inFlight.spinnerFrame() + " " + m.inFlight.label + " " +
+			formatAge(m.inFlight.elapsed(time.Now()))
+		parts = append(parts, inflight)
 	}
-	if stale {
+	line := strings.Join(parts, "  ·  ")
+	// The in-flight segment is the last one and the most valuable one, so the
+	// width is budgeted with it in mind: the bar keeps its beginning and the
+	// spinner, dropping whatever sits in between. A bar that cut the spinner off
+	// would undo the whole point of the segment.
+	if m.w > 0 {
+		if inflight != "" && visibleWidth(line) > m.w-2 {
+			prefix := strings.Join(parts[:len(parts)-1], "  ·  ")
+			budget := m.w - 2 - visibleWidth(inflight) - 5 // "  ·  "
+			if budget > 0 {
+				line = truncateStr(prefix, budget) + "  ·  " + inflight
+			} else {
+				line = truncateStr(inflight, m.w-2)
+			}
+		} else {
+			line = truncateStr(line, m.w-2)
+		}
+	}
+	if stale && inflight == "" {
 		// The stale segment is painted inside the bar instead of replacing it,
-		// so the layout and the text of the line are exactly the same.
+		// so the layout and the text of the line are exactly the same. While a
+		// command is running the age is expected to grow, so the in-flight
+		// segment is the one that gets the amber instead.
 		cut := strings.LastIndex(line, "refreshed ")
 		if cut >= 0 {
+			return m.th.statusBar.Width(m.w).Render(line[:cut]) +
+				m.th.statusAgeWarn.Render(line[cut:])
+		}
+	}
+	if inflight != "" {
+		if cut := strings.LastIndex(line, inflight); cut >= 0 {
 			return m.th.statusBar.Width(m.w).Render(line[:cut]) +
 				m.th.statusAgeWarn.Render(line[cut:])
 		}

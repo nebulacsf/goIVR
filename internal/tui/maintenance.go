@@ -30,6 +30,10 @@ func (p *maintenancePanel) title(*Model) string { return "database maintenance" 
 
 func (p *maintenancePanel) init(m *Model) tea.Cmd { return p.refresh(m) }
 
+// ownsDataKey claims the db stats read so a result screen pushed after a backup
+// cannot eat the answer of the refresh that ran behind it.
+func (p *maintenancePanel) ownsDataKey(key string) bool { return key == "maintenance" }
+
 func (p *maintenancePanel) refresh(m *Model) tea.Cmd {
 	return fetch("maintenance", func(ctx context.Context) (store.DBStats, error) {
 		return m.deps.Store.DBStats(ctx, m.deps.HeartbeatTTL, time.Now().UTC())
@@ -40,7 +44,7 @@ func (p *maintenancePanel) help(*Model) screenKeys {
 	b := newBindings()
 	return hints(
 		group(b.Backup, b.Prune, b.Enter),
-		group(b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
+		group(b.Up, b.Down, b.Refresh, b.HardRefresh, b.Back, b.Help, b.Quit),
 	)
 }
 
@@ -68,14 +72,14 @@ func (p *maintenancePanel) update(m *Model, msg tea.Msg) tea.Cmd {
 					mm.setBanner(bannerErr, "a backup needs a destination path")
 					return nil
 				}
-				return bridgeCmd(mm.deps.Bridge, "db backup", []string{"db", "backup", "--out", v})
+				return mm.bridge("db backup", []string{"db", "backup", "--out", v})
 			}))
 	case key.Matches(k, b.Prune):
 		// The prune screen only ever previews: the counts are the confirm
 		// dialog, and deleting needs the `db prune --yes` form or the palette.
 		return m.push(newFormPanel(m, []string{"db", "prune"}, "db prune (dry run)", nil))
 	case key.Matches(k, b.Enter):
-		return bridgeCmd(m.deps.Bridge, "db status", []string{"db", "status"})
+		return m.bridge("db status", []string{"db", "status"})
 	case key.Matches(k, b.Up):
 		if p.top > 0 {
 			p.top--

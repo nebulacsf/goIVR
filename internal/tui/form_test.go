@@ -198,10 +198,7 @@ func TestFormSubmitSendsTheAssembledCommandLine(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("ctrl+s on a complete form returned no command")
 	}
-	msg, ok := cmd().(cmdDoneMsg)
-	if !ok {
-		t.Fatalf("the form returned %T, want a cmdDoneMsg", cmd())
-	}
+	msg := doneOf(t, cmd)
 	if got, want := strings.Join(msg.res.Args, " "), "reset --campaign promo"; got != want {
 		t.Fatalf("bridge received %q, want %q", got, want)
 	}
@@ -249,7 +246,7 @@ func TestFormWithoutFlagsOpensOnTheRunRow(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("enter on the run row of a flagless form returned no command")
 	}
-	cmd()
+	cmdMessages(t, cmd)
 	if len(b.ran) != 1 || strings.Join(b.ran[0], " ") != "campaigns" {
 		t.Fatalf("enter on the run row ran %v, want the campaigns command", b.ran)
 	}
@@ -356,7 +353,7 @@ func TestFormSubmitsFromTheRunRowWithEnterOrSpace(t *testing.T) {
 		if cmd == nil {
 			t.Fatalf("%q on the run row returned no command", key)
 		}
-		cmd()
+		cmdMessages(t, cmd)
 		if len(b.ran) != 1 {
 			t.Fatalf("%q on the run row ran %v, want the command once", key, b.ran)
 		}

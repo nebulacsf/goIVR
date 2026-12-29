@@ -217,7 +217,7 @@ func TestCampaignsTableShowsStatusAndLifecycleKeysBridgeTheCommands(t *testing.T
 		if cmd == nil {
 			t.Fatalf("%s on a selected campaign returned no command", tc.key)
 		}
-		cmd()
+		cmdMessages(t, cmd)
 		if len(b.ran) != 1 || strings.Join(b.ran[0], " ") != tc.want {
 			t.Errorf("%s bridged %v, want %q", tc.key, b.ran, tc.want)
 		}
@@ -421,6 +421,23 @@ func cmdMessages(t *testing.T, cmd tea.Cmd) []tea.Msg {
 		return out
 	}
 	return []tea.Msg{msg}
+}
+
+// doneOf runs one bridged command and returns its completion message: the
+// bridge answers in two beats (a start and an outcome), so a test that only
+// wants the outcome flattens the batch and picks the cmdDoneMsg out of it.
+func doneOf(t *testing.T, cmd tea.Cmd) cmdDoneMsg {
+	t.Helper()
+	if cmd == nil {
+		t.Fatal("no command to run")
+	}
+	for _, msg := range cmdMessages(t, cmd) {
+		if done, ok := msg.(cmdDoneMsg); ok {
+			return done
+		}
+	}
+	t.Fatalf("the command produced no cmdDoneMsg")
+	return cmdDoneMsg{}
 }
 
 // dataKeys returns the dataMsg keys a refresh emitted, in order.

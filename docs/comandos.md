@@ -67,6 +67,13 @@ conservan `call_logs` y `webhook_queue`, porque guardan teléfono, nombre, lista
 | `ACTIVE` | sí | `import --create-list`, `lists create`, `lists activate` | `lists pause`, `lists archive`, `lists delete` |
 | `PAUSED` | no | `lists pause` (reversible) | `lists activate` |
 | `ARCHIVED` | no | `lists archive` (terminal) | `lists activate` o `lists delete` |
+| `DELETING` | no | `lists delete`, en su propia sentencia **antes** del borrado | solo termina cuando el borrado acaba; si se interrumpe, repetir `lists delete` |
+
+`DELETING` es la marca transitoria que `lists delete` escribe antes de lanzar el
+cascade: es lo que la TUI, `goivr lists` y `goivr status` ven **mientras** se
+borran los leads de una lista grande (minutos). No se puede poner ni quitar a
+mano: `lists pause/activate/archive` la rechazan. Como el dialer solo reclama de
+listas `ACTIVE`, una lista `DELETING` deja de marcarse de inmediato.
 
 `lists pause --campaign promo --all-but-last` es el comando diario: deja
 `ACTIVE` solo la última lista creada y pausa las anteriores. Pausar una lista

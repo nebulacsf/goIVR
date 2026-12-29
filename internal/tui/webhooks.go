@@ -59,6 +59,10 @@ func (p *webhooksPanel) title(*Model) string {
 func (p *webhooksPanel) init(m *Model) tea.Cmd    { return p.refresh(m) }
 func (p *webhooksPanel) refresh(m *Model) tea.Cmd { return p.load(m) }
 
+// ownsDataKey claims the webhook list read so its answer reaches this panel even
+// when a result screen is on top of it.
+func (p *webhooksPanel) ownsDataKey(key string) bool { return key == "webhooks" }
+
 // defaultWebhookStates is the "needs attention" listing: what still has to be
 // delivered, what a dispatcher holds right now, and what gave up. SENT is the
 // delivered history and is asked for explicitly with the s filter.
@@ -117,7 +121,7 @@ func (p *webhooksPanel) help(*Model) screenKeys {
 	b := newBindings()
 	return hints(
 		group(b.Retry, b.Flush, b.Prune, b.Enter),
-		group(b.Filter, b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
+		group(b.Filter, b.Up, b.Down, b.Refresh, b.HardRefresh, b.Back, b.Help, b.Quit),
 	)
 }
 
@@ -188,7 +192,7 @@ func (p *webhooksPanel) retry(m *Model) tea.Cmd {
 			key:   "y",
 			label: "requeue them (webhooks retry)",
 			run: func(mm *Model) tea.Cmd {
-				return bridgeCmd(mm.deps.Bridge, "webhooks retry "+target, args)
+				return mm.bridge("webhooks retry "+target, args)
 			},
 		}))
 }
@@ -209,7 +213,7 @@ func (p *webhooksPanel) flush(m *Model) tea.Cmd {
 		m.setBanner(bannerInfo, "nothing queued to flush")
 		return nil
 	}
-	return bridgeCmd(m.deps.Bridge, "webhooks flush", args)
+	return m.bridge("webhooks flush", args)
 }
 
 func (p *webhooksPanel) purge(m *Model, olderThan string) tea.Cmd {
@@ -223,7 +227,7 @@ func (p *webhooksPanel) purge(m *Model, olderThan string) tea.Cmd {
 	}
 	// The purge is always shown as a dry run first: the row counts are the
 	// confirm dialog of a delete that cannot be undone.
-	return bridgeCmd(m.deps.Bridge, "webhooks purge --dry-run", args)
+	return m.bridge("webhooks purge --dry-run", args)
 }
 
 // filters opens the small filter form of the panel: state, phone and limit,

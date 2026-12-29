@@ -339,6 +339,24 @@ func (p *campaignPanel) invalidateRows() {
 	p.causesAt = time.Time{}
 }
 
+// ownsDataKey claims every read of this screen, including both phases of the
+// Overview. A list delete launched from this screen pushes a result panel on
+// top of it while the fresh reads it just asked for are still running; without
+// this the answers would be delivered to that result panel and dropped there,
+// leaving the flight guards of this screen armed and the screen frozen.
+func (p *campaignPanel) ownsDataKey(key string) bool {
+	switch key {
+	case "campaign-identity", "campaign-overview", "campaign-lists", "campaign-leads",
+		"campaign-calls", "campaign-runs", "campaign-config":
+		return true
+	}
+	return false
+}
+
+// resetFlight drops every in-flight guard of this screen, which is what makes a
+// hard refresh able to re-read a tab whose answer never arrived.
+func (p *campaignPanel) resetFlight() { p.flight = map[string]bool{} }
+
 func (p *campaignPanel) init(m *Model) tea.Cmd {
 	m.activeCampaign = p.name
 	return p.refresh(m)
@@ -355,33 +373,33 @@ func (p *campaignPanel) helpForTab() screenKeys {
 	case tabLists:
 		return hints(
 			group(b.Pause, b.Activate, b.Archive, b.Delete, b.AllBut, b.NewItem, b.Import),
-			group(b.Tab, b.Window, b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
+			group(b.Tab, b.Window, b.Up, b.Down, b.Refresh, b.HardRefresh, b.Back, b.Help, b.Quit),
 		)
 	case tabLeads:
 		return hints(
 			group(b.SetState, b.Reset, b.Enter, b.Filter),
-			group(b.Tab, b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
+			group(b.Tab, b.Up, b.Down, b.Refresh, b.HardRefresh, b.Back, b.Help, b.Quit),
 		)
 	case tabCalls:
 		return hints(
 			group(b.Enter, b.Window),
-			group(b.Tab, b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
+			group(b.Tab, b.Up, b.Down, b.Refresh, b.HardRefresh, b.Back, b.Help, b.Quit),
 		)
 	case tabRuns:
 		return hints(
 			group(b.Stop, b.Enter, b.Filter, b.Window),
-			group(b.Tab, b.Up, b.Down, b.Refresh, b.Back, b.Help, b.Quit),
+			group(b.Tab, b.Up, b.Down, b.Refresh, b.HardRefresh, b.Back, b.Help, b.Quit),
 		)
 	case tabConfig:
 		return hints(
 			group(b.Setup, b.Enter),
-			group(b.Tab, b.Refresh, b.Back, b.Help, b.Quit),
+			group(b.Tab, b.Refresh, b.HardRefresh, b.Back, b.Help, b.Quit),
 		)
 	default:
 		return hints(
 			group(b.Run, b.Stop, b.Import, b.Window),
 			group(b.Tab, b.Up, b.Down, key.NewBinding(key.WithKeys("pgup", "pgdown"), key.WithHelp("pgup/pgdn", "page")),
-				b.Refresh, b.Back, b.Help, b.Quit),
+				b.Refresh, b.HardRefresh, b.Back, b.Help, b.Quit),
 		)
 	}
 }
@@ -899,6 +917,16 @@ func (p *campaignPanel) applyLists(rows []store.ListSummary) {
 	out := make([]table.Row, 0, len(rows))
 	ids := make([]string, 0, len(rows))
 	for _, l := range rows {
+		// A list marked DELETING is being cascaded away right now: its lead
+		// counters are about to be wrong, so the row says what is happening
+		// instead of printing numbers that are on their way out.
+		if l.Status == store.ListDeleting {
+			out = append(out, row(p.listCols,
+				itoa64(l.ID), l.Name, string(l.Status), "deleting…", "-", "-", "-", "-",
+				"-", "-", "-", "-", formatTS(l.CreatedAt), l.Source))
+			ids = append(ids, l.Name)
+			continue
+		}
 		out = append(out, row(p.listCols,
 			itoa64(l.ID), l.Name, string(l.Status), humanInt(l.Total), humanInt(l.Pending),
 			humanInt(l.Dialing), humanInt(l.Ringing), humanInt(l.InCall),
@@ -965,7 +993,7 @@ func (p *campaignPanel) runFilterLine(m *Model) string {
 func (p *campaignPanel) runsAction(m *Model, k tea.KeyMsg, b bindings) (tea.Cmd, bool) {
 	switch {
 	case key.Matches(k, b.Stop):
-		return bridgeCmd(m.deps.Bridge, "stop "+p.name, []string{"stop", "--campaign", p.name}), true
+		return m.bridge("stop "+p.name, []string{"stop", "--campaign", p.name}), true
 	case key.Matches(k, b.Filter):
 		return m.push(newPromptPanel("run status (RUNNING, COMPLETED, STOPPED, FAILED, CRASHED; empty = any)",
 			"COMPLETED", p.runState, func(mm *Model, v string) tea.Cmd {
@@ -974,7 +1002,7 @@ func (p *campaignPanel) runsAction(m *Model, k tea.KeyMsg, b bindings) (tea.Cmd,
 			})), true
 	case key.Matches(k, b.Enter):
 		if id := p.runs.selectedID(); id != "" {
-			return bridgeCmd(m.deps.Bridge, "runs show "+id, []string{"runs", "show", "--id", id}), true
+			return m.bridge("runs show "+id, []string{"runs", "show", "--id", id}), true
 		}
 		return nil, true
 	}
@@ -1041,7 +1069,7 @@ func (p *campaignPanel) overviewAction(m *Model, k tea.KeyMsg, b bindings) (tea.
 	case key.Matches(k, b.Run):
 		return m.openRun(p.name), true
 	case key.Matches(k, b.Stop):
-		return bridgeCmd(m.deps.Bridge, "stop "+p.name, []string{"stop", "--campaign", p.name}), true
+		return m.bridge("stop "+p.name, []string{"stop", "--campaign", p.name}), true
 	case key.Matches(k, key.NewBinding(key.WithKeys("i"))):
 		return m.push(newFormPanel(m, []string{"import"}, "import leads", map[string]string{"campaign": p.name})), true
 	case key.Matches(k, b.Up):
@@ -1073,22 +1101,22 @@ func (p *campaignPanel) listsAction(m *Model, k tea.KeyMsg, b bindings) (tea.Cmd
 		if name == "" {
 			return nil, true
 		}
-		return bridgeCmd(m.deps.Bridge, "lists pause "+name,
+		return m.bridge("lists pause "+name,
 			[]string{"lists", "pause", "--campaign", p.name, "--list", name}), true
 	case key.Matches(k, b.Activate):
 		if name == "" {
 			return nil, true
 		}
-		return bridgeCmd(m.deps.Bridge, "lists activate "+name,
+		return m.bridge("lists activate "+name,
 			[]string{"lists", "activate", "--campaign", p.name, "--list", name}), true
 	case key.Matches(k, b.Archive):
 		if name == "" {
 			return nil, true
 		}
-		return bridgeCmd(m.deps.Bridge, "lists archive "+name,
+		return m.bridge("lists archive "+name,
 			[]string{"lists", "archive", "--campaign", p.name, "--list", name}), true
 	case key.Matches(k, b.AllBut):
-		return bridgeCmd(m.deps.Bridge, "lists pause --all-but-last",
+		return m.bridge("lists pause --all-but-last",
 			[]string{"lists", "pause", "--campaign", p.name, "--all-but-last"}), true
 	case key.Matches(k, b.NewItem):
 		preset := map[string]string{"campaign": p.name}
@@ -1299,10 +1327,16 @@ func (p *campaignPanel) callFilterLine(m *Model) string {
 
 // listFilterLine is the header of the Lists tab: the lead counters are the
 // current queue, the 1/ANSWER/FAIL/CALLS columns of each row are restricted to
-// the window.
+// the window. While a `lists delete` is running it says so here as well, because
+// the row of the list being deleted is still in the table (its leads are only
+// gone at the end of the cascade) and the operator has to know why.
 func (p *campaignPanel) listFilterLine(m *Model) string {
-	return "window=" + m.window.label(time.Now()) + " (1/ANSWER/FAIL/CALLS columns; LEADS/PEND/DIAL/RINGING/INCALL are the live queue)" +
+	line := "window=" + m.window.label(time.Now()) + " (1/ANSWER/FAIL/CALLS columns; LEADS/PEND/DIAL/RINGING/INCALL are the live queue)" +
 		"  rows=" + itoa(p.lists.rowCount()) + "   (t) window"
+	if m.inFlight != nil && strings.HasPrefix(m.inFlight.label, "lists delete") {
+		line += "  ·  " + m.inFlight.spinnerFrame() + " " + m.inFlight.label + " deleting…"
+	}
+	return line
 }
 
 // overviewLines builds the whole live dashboard: the header with the stored

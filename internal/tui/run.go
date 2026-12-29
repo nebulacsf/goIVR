@@ -355,7 +355,7 @@ func (p *runPanel) handleKey(m *Model, k tea.KeyMsg) tea.Cmd {
 		}
 		p.stopping = true
 		return tea.Batch(
-			bridgeCmd(m.deps.Bridge, "stop "+p.campaign, []string{"stop", "--campaign", p.campaign}),
+			m.bridge("stop "+p.campaign, []string{"stop", "--campaign", p.campaign}),
 			p.spin.Tick,
 		)
 	case key.Matches(k, key.NewBinding(key.WithKeys("up", "k"))):

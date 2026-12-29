@@ -148,8 +148,22 @@ func fetch[T any](key string, fn func(ctx context.Context) (T, error)) tea.Cmd {
 
 // bridgeCmd executes a CLI command through the bridge from a tea.Cmd, so the
 // event loop keeps drawing while the command works.
-func bridgeCmd(b Bridge, label string, args []string) tea.Cmd {
-	return func() tea.Msg {
-		return cmdDoneMsg{label: label, res: b.Run(args)}
+//
+// It answers in two beats, because a command that takes two minutes (deleting a
+// million leads, importing a large CSV, backing up the database) must say it
+// started the instant the key is pressed and not two minutes later: the start is
+// emitted as its own message before Run is called, and the completion carries
+// how long it took. Without the first beat the interface is silent for the whole
+// operation, which reads as "the command did not run".
+func bridgeCmd(b Bridge, label string, args []string) []tea.Cmd {
+	return []tea.Cmd{
+		func() tea.Msg {
+			return cmdStartMsg{label: label, args: args}
+		},
+		func() tea.Msg {
+			started := time.Now()
+			res := b.Run(args)
+			return cmdDoneMsg{label: label, res: res, elapsed: time.Since(started)}
+		},
 	}
 }

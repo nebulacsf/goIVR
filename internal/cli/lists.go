@@ -286,6 +286,11 @@ nothing.`,
 				return nil
 			}
 
+			// The cascade of a large list takes minutes, and this line is what
+			// the operator (and the captured output of the TUI) reads while it
+			// runs: the list is marked DELETING first, so saying it here matches
+			// what the database already shows to every other reader.
+			fmt.Fprintf(out, "marking list %s (id %d) as DELETING, then removing its leads…\n", l.Name, l.ID)
 			imp, err := st.DeleteList(ctx, l.ID, force)
 			if err != nil {
 				return err

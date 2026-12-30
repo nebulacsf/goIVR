@@ -135,14 +135,14 @@ type listTargetFlags struct {
 
 // resolve picks the lists a status command operates on. The selection is always
 // inside one campaign, because a list name is only unique there.
+//
+// Only the headers are read (ListHeaders, no counters): flipping a list status
+// is a single-row UPDATE, and paying the dashboard aggregate to find out which
+// rows to flip is what made `lists pause` take seconds on a large table.
 func (t listTargetFlags) resolve(ctx context.Context, st *store.Store, campaignID int64) ([]store.List, error) {
-	rows, err := st.ListRows(ctx, campaignID)
+	all, err := st.ListHeaders(ctx, campaignID)
 	if err != nil {
 		return nil, err
-	}
-	all := make([]store.List, 0, len(rows))
-	for _, r := range rows {
-		all = append(all, r.List)
 	}
 	switch {
 	case t.all:
@@ -192,7 +192,10 @@ func newListsStatusCmd(a *app, name, short string, status store.ListStatus, long
 				return err
 			}
 			out := cmd.OutOrStdout()
-			changed := 0
+			// Decide first, write once: the status flip is one transaction, so the
+			// output is printed from the state already read and the whole batch
+			// either applies or fails together.
+			todo := make([]store.List, 0, len(lists))
 			for _, l := range lists {
 				if l.Status == status {
 					fmt.Fprintf(out, "list %s (id %d) is already %s\n", l.Name, l.ID, status)
@@ -203,11 +206,21 @@ func newListsStatusCmd(a *app, name, short string, status store.ListStatus, long
 						l.Name, l.ID, l.Status, status)
 					continue
 				}
-				if err := st.SetListStatus(ctx, l.ID, status); err != nil {
+				todo = append(todo, l)
+			}
+			changed := 0
+			if len(todo) > 0 {
+				ids := make([]int64, 0, len(todo))
+				for _, l := range todo {
+					ids = append(ids, l.ID)
+				}
+				if _, err := st.SetListsStatus(ctx, ids, status); err != nil {
 					return err
 				}
-				fmt.Fprintf(out, "list %s (id %d) %s -> %s\n", l.Name, l.ID, l.Status, status)
-				changed++
+				for _, l := range todo {
+					fmt.Fprintf(out, "list %s (id %d) %s -> %s\n", l.Name, l.ID, l.Status, status)
+				}
+				changed = len(todo)
 			}
 			if !dryRun && changed > 0 && status != store.ListActive {
 				fmt.Fprintf(out, "\n%d list(s) are no longer dialed; the next `goivr run --campaign %s` claims nothing from them\n",

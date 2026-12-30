@@ -314,6 +314,51 @@ func (s *Store) ListRowsWindow(ctx context.Context, campaignID int64, w Window) 
 	return out, nil
 }
 
+// validateListStatusTarget rejects the two statuses that are not a valid
+// destination for a status change: an unknown one, and DELETING, which only
+// DeleteList writes.
+func validateListStatusTarget(listID int64, status ListStatus) error {
+	if status == ListDeleting {
+		return fmt.Errorf(
+			"store: list %d: DELETING is a transient mark written by `goivr lists delete` itself, not a status you can set",
+			listID)
+	}
+	if !status.Valid() {
+		return fmt.Errorf("store: unknown list status %q (valid: %s)", status, listStatusList())
+	}
+	return nil
+}
+
+// setListStatus applies the guards of a status change to one list and writes
+// it. SetListStatus (one row) and SetListsStatus (a whole batch inside a
+// transaction) both go through here, so the two cannot drift: DELETING stays
+// unreachable as a destination, and a list whose delete is halfway through
+// stays frozen. It reports whether the row actually changed.
+func setListStatus(ctx context.Context, q dbTX, listID int64, status ListStatus) (bool, error) {
+	var current string
+	if err := q.QueryRowContext(ctx, `SELECT status FROM lists WHERE id = ?`, listID).Scan(&current); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		return false, fmt.Errorf("store: set list %d status: %w", listID, err)
+	}
+	if ListStatus(current) == ListDeleting {
+		return false, fmt.Errorf(
+			"store: list %d is being deleted (status DELETING): wait for `goivr lists delete` to finish, "+
+				"or run it again to complete an interrupted delete", listID)
+	}
+	res, err := q.ExecContext(ctx,
+		`UPDATE lists SET status = ?, updated_at = ? WHERE id = ?`,
+		string(status), nowStr(), listID)
+	if err != nil {
+		return false, fmt.Errorf("store: set list %d status: %w", listID, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, ErrNotFound
+	}
+	return ListStatus(current) != status, nil
+}
+
 // SetListStatus moves a list to a new status and reports whether the row
 // actually changed.
 //
@@ -324,36 +369,48 @@ func (s *Store) ListRowsWindow(ctx context.Context, campaignID int64, w Window) 
 // the message names the command that resolves the state instead of just
 // refusing.
 func (s *Store) SetListStatus(ctx context.Context, listID int64, status ListStatus) error {
-	if status == ListDeleting {
-		return fmt.Errorf(
-			"store: list %d: DELETING is a transient mark written by `goivr lists delete` itself, not a status you can set",
-			listID)
+	if err := validateListStatusTarget(listID, status); err != nil {
+		return err
 	}
-	if !status.Valid() {
-		return fmt.Errorf("store: unknown list status %q (valid: %s)", status, listStatusList())
+	_, err := setListStatus(ctx, s.db, listID, status)
+	return err
+}
+
+// SetListsStatus moves several lists in one transaction and returns the ids
+// that actually changed, in the order they were given.
+//
+// The batch is all-or-nothing: the single transaction takes the write lock once
+// instead of once per list, which is what keeps a status flip fast while a run
+// is filling call_logs, and it means a guard that refuses one list (a DELETING
+// row, an id that no longer exists) leaves every other list untouched instead
+// of half the batch applied.
+func (s *Store) SetListsStatus(ctx context.Context, ids []int64, status ListStatus) ([]int64, error) {
+	if len(ids) == 0 {
+		return nil, nil
 	}
-	var current string
-	if err := s.db.QueryRowContext(ctx, `SELECT status FROM lists WHERE id = ?`, listID).Scan(&current); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		return fmt.Errorf("store: set list %d status: %w", listID, err)
+	if err := validateListStatusTarget(ids[0], status); err != nil {
+		return nil, err
 	}
-	if ListStatus(current) == ListDeleting {
-		return fmt.Errorf(
-			"store: list %d is being deleted (status DELETING): wait for `goivr lists delete` to finish, "+
-				"or run it again to complete an interrupted delete", listID)
-	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE lists SET status = ?, updated_at = ? WHERE id = ?`,
-		string(status), nowStr(), listID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("store: set list %d status: %w", listID, err)
+		return nil, fmt.Errorf("store: set %d list statuses: %w", len(ids), err)
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrNotFound
+	defer func() { _ = tx.Rollback() }()
+
+	changed := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		did, err := setListStatus(ctx, tx, id, status)
+		if err != nil {
+			return nil, err
+		}
+		if did {
+			changed = append(changed, id)
+		}
 	}
-	return nil
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: set %d list statuses: %w", len(ids), err)
+	}
+	return changed, nil
 }
 
 // ListDeleteImpact counts what deleting a list would remove and what it would
@@ -625,4 +682,48 @@ func (s *Store) ActiveLists(ctx context.Context, campaignID int64) ([]List, erro
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) listHeadersWhere(ctx context.Context, where string, args ...any) ([]List, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+listColumns+` FROM lists l JOIN campaigns c ON c.id = l.campaign_id
+		  WHERE `+where+` ORDER BY l.id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: list headers: %w", err)
+	}
+	defer rows.Close()
+	var out []List
+	for rows.Next() {
+		var (
+			l         List
+			status    string
+			createdAt string
+			updatedAt string
+		)
+		if err := rows.Scan(&l.ID, &l.CampaignID, &l.CampaignName, &l.Name, &status, &l.Source,
+			&createdAt, &updatedAt); err != nil {
+			return nil, err
+		}
+		l.Status = ListStatus(status)
+		l.CreatedAt, _ = time.Parse(timeLayout, createdAt)
+		l.UpdatedAt, _ = time.Parse(timeLayout, updatedAt)
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// ListHeaders returns the lists of a campaign, or of every campaign when
+// campaignID is 0, in the same ORDER BY l.id as ListRows but without a single
+// counter.
+//
+// It exists because the status commands (`lists pause/activate/archive`) only
+// need ID, name and status to decide what to flip: reading them through ListRows
+// made a one-row UPDATE wait behind the whole dashboard aggregate, which is the
+// LEFT JOIN over leads plus a correlated call_logs count per list. A list status
+// is a flag on the `lists` row and reading it must cost a scan of that table.
+func (s *Store) ListHeaders(ctx context.Context, campaignID int64) ([]List, error) {
+	if campaignID <= 0 {
+		return s.listHeadersWhere(ctx, `1 = 1`)
+	}
+	return s.listHeadersWhere(ctx, `l.campaign_id = ?`, campaignID)
 }

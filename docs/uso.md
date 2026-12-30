@@ -747,6 +747,13 @@ Pausar una lista mientras un `run` está marcando surte efecto en la siguiente
 reclamación de lote: las llamadas ya establecidas terminan con normalidad y no
 se cogen leads nuevos de esa lista. No hay que reiniciar nada.
 
+`pause`, `activate` y `archive` son un cambio de estado inmediato: leen solo las
+cabeceras de `lists` (sin contar leads ni llamadas) y escriben todo el lote en
+una sola transacción, así que no tardan lo que tarda el dashboard de `goivr
+lists` y no se quedan esperando al escritor del dialer lista por lista. Como el
+lote es todo-o-nada, una lista en `DELETING` aborta el cambio completo sin dejar
+las anteriores a medias.
+
 ### `lists delete`
 
 ```

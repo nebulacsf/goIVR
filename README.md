@@ -41,6 +41,10 @@ goivr lists pause --campaign promo --all-but-last   # retira las anteriores
 goivr run --campaign promo --yes                    # marca todas las ACTIVE
 ```
 
+`lists pause/activate/archive` son un cambio de estado inmediato: no recalculan
+los contadores de leads ni de llamadas, y escriben el lote entero en una sola
+transacción (todo-o-nada).
+
 Cada lista deduplica por `(list, phone)`, así que el mismo número puede volver a
 marcarse en una lista posterior; el importador avisa si un número ya está en
 otra lista `ACTIVE` de la campaña. Borrar una lista (`lists delete`) elimina sus

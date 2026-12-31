@@ -67,6 +67,12 @@ func overviewPanel(t *testing.T, data overviewData) (*Model, *campaignPanel) {
 	p := newCampaignPanel("promo")
 	p.tab = tabOverview
 	p.overview = data
+	// The fixture stands for a screen whose reads have all answered: the view
+	// only paints "…" in the blocks of a phase that has not arrived yet, and a
+	// fixture that left the flags false would exercise that placeholder instead
+	// of the numbers these tests assert.
+	p.coreLoaded = true
+	p.listsPainted, p.causesPainted = true, true
 	m.push(p)
 	return m, p
 }
@@ -397,7 +403,7 @@ func TestHandleOverviewDataAppliesTheSampleDelta(t *testing.T) {
 	first := overviewFixture(now)
 	first.observedSet = false
 	p.handleData(m, dataMsg{
-		key:  "campaign-overview",
+		key:  "campaign-overview-core",
 		data: overviewResult{data: first, sample: overviewSample{at: now, originated: 500, finalized: 1040}},
 	})
 	if p.overview.observedSet {
@@ -409,7 +415,7 @@ func TestHandleOverviewDataAppliesTheSampleDelta(t *testing.T) {
 
 	second := overviewFixture(now.Add(5 * time.Second))
 	p.handleData(m, dataMsg{
-		key: "campaign-overview",
+		key: "campaign-overview-core",
 		data: overviewResult{
 			data:   second,
 			sample: overviewSample{at: now.Add(5 * time.Second), originated: 520, finalized: 1040},
@@ -562,7 +568,7 @@ func TestOverviewCachesTheCauseRanking(t *testing.T) {
 	p := newCampaignPanel("promo")
 	p.tab = tabOverview
 	now := time.Now().UTC()
-	first := p.loadCauses(ctx, m, camp.ID, 5, store.Window{}, now, 0)
+	first := p.loadCauses(ctx, m, camp.ID, 5, store.Window{}, now, false, 0)
 	if len(first) != 1 || first[0].Value != "Call rejected" {
 		t.Fatalf("first ranking = %+v, want the only logged cause", first)
 	}
@@ -570,24 +576,24 @@ func TestOverviewCachesTheCauseRanking(t *testing.T) {
 	// A call that ends while the cache is still valid must not be visible yet:
 	// that is the query the dashboard was reissuing every tick.
 	log("User busy")
-	cached := p.loadCauses(ctx, m, camp.ID, 5, store.Window{}, now.Add(2*time.Second), 0)
+	cached := p.loadCauses(ctx, m, camp.ID, 5, store.Window{}, now.Add(2*time.Second), false, 0)
 	if len(cached) != 1 {
 		t.Fatalf("ranking inside the TTL = %+v, want the cached one", cached)
 	}
 
 	// The failure counter moving is the signal a call ended, so it invalidates.
-	afterFailure := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(3*time.Second), 2)
+	afterFailure := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(3*time.Second), false, 2)
 	if len(afterFailure) != 2 {
 		t.Fatalf("ranking after the failure counter moved = %+v, want both causes", afterFailure)
 	}
 
 	// And so does the TTL, even with the counters untouched.
 	log("Normal Congestion")
-	stale := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(4*time.Second), 2)
+	stale := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(4*time.Second), false, 2)
 	if len(stale) != 2 {
 		t.Fatalf("ranking right after the refresh = %+v, want the two known causes", stale)
 	}
-	expired := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(causesCacheTTL+5*time.Second), 3)
+	expired := p.loadCauses(ctx, m, camp.ID, 6, store.Window{}, now.Add(causesCacheTTL+5*time.Second), false, 3)
 	if len(expired) != 3 {
 		t.Fatalf("ranking after the TTL = %+v, want the third cause", expired)
 	}
@@ -613,7 +619,7 @@ func TestOverviewKeepsTheRankingWhenTheAggregateFails(t *testing.T) {
 	p := newCampaignPanel("promo")
 	p.tab = tabOverview
 	now := time.Now().UTC()
-	p.loadCauses(ctx, m, camp.ID, 1, store.Window{}, now, 1)
+	p.loadCauses(ctx, m, camp.ID, 1, store.Window{}, now, false, 1)
 	if len(p.causes) != 1 {
 		t.Fatalf("setup: ranking = %+v, want one cause", p.causes)
 	}
@@ -623,7 +629,7 @@ func TestOverviewKeepsTheRankingWhenTheAggregateFails(t *testing.T) {
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	kept := p.loadCauses(ctx, m, camp.ID, 2, store.Window{}, now.Add(time.Minute), 1)
+	kept := p.loadCauses(ctx, m, camp.ID, 2, store.Window{}, now.Add(time.Minute), false, 1)
 	if len(kept) != 1 || kept[0].Value != "Call rejected" {
 		t.Fatalf("ranking after a failed aggregate = %+v, want the previous one", kept)
 	}
@@ -693,7 +699,7 @@ func TestOverviewKeepsTheDataWhenTheReadTimesOut(t *testing.T) {
 	m, p := overviewPanel(t, overviewFixture(now))
 	before := p.overview
 
-	p.handleData(m, dataMsg{key: "campaign-overview", err: context.DeadlineExceeded})
+	p.handleData(m, dataMsg{key: "campaign-overview-core", err: context.DeadlineExceeded})
 
 	if m.bannerKind != bannerInfo {
 		t.Errorf("banner kind = %v, want bannerInfo for a timeout", m.bannerKind)
@@ -709,7 +715,7 @@ func TestOverviewKeepsTheDataWhenTheReadTimesOut(t *testing.T) {
 	}
 
 	// Any other error is real and still deserves the red banner.
-	p.handleData(m, dataMsg{key: "campaign-overview", err: store.ErrNotFound})
+	p.handleData(m, dataMsg{key: "campaign-overview-core", err: store.ErrNotFound})
 	if m.bannerKind != bannerErr {
 		t.Errorf("banner kind = %v, want bannerErr for a real error", m.bannerKind)
 	}
@@ -800,7 +806,7 @@ func TestOverviewRefreshesInTwoPhases(t *testing.T) {
 	if phase2 == nil {
 		t.Fatal("phase 1 did not trigger the counters read")
 	}
-	if keys := dataKeys(cmdMessages(t, phase2)); !hasKey(keys, "campaign-overview") {
+	if keys := dataKeys(cmdMessages(t, phase2)); !hasKey(keys, "campaign-overview-core") {
 		t.Errorf("phase 1 emitted %v, want the counters read", keys)
 	}
 }
@@ -839,6 +845,186 @@ func TestOverviewPhaseOneKeepsTheCounters(t *testing.T) {
 	}
 }
 
+// The Lists tab paints in two phases, like the root screen. Phase 1 is the
+// identity read: one row per list with its name, status and dates, and no
+// aggregate at all. The counter columns must say "…" until the aggregate of the
+// same refresh answers, because a zero nobody read would tell the operator the
+// campaign is empty.
+func TestListsTabPaintsIdentityBeforeCounters(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	if _, err := st.CreateList(ctx, camp.ID, "2026-06-01", "csv"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateList(ctx, camp.ID, "2026-06-02", "csv"); err != nil {
+		t.Fatal(err)
+	}
+
+	p := newCampaignPanel("promo")
+	p.tab = tabLists
+	cmd := m.push(p)
+	if cmd == nil {
+		t.Fatal("the first Lists refresh emitted nothing")
+	}
+	if !p.reading() {
+		t.Error("the status bar does not report the Lists read as in flight")
+	}
+	keys := dataKeys(cmdMessages(t, cmd))
+	if !hasKey(keys, "campaign-lists-headers") || !hasKey(keys, "campaign-lists-rows") {
+		t.Fatalf("the first Lists refresh emitted %v, want both phases", keys)
+	}
+	// The identity answer alone must already paint the two lists.
+	p.handleData(m, dataMsg{key: "campaign-lists-headers", data: []store.List{
+		{ID: 1, CampaignID: camp.ID, Name: "2026-06-01", Status: store.ListActive},
+		{ID: 2, CampaignID: camp.ID, Name: "2026-06-02", Status: store.ListPaused},
+	}})
+	if got := p.lists.rowCount(); got != 2 {
+		t.Fatalf("after the identity read the table holds %d rows, want 2", got)
+	}
+	// ID, LIST, STATUS, then the counters: LEADS is column 4 and must be "…".
+	cells := p.lists.tbl.Rows()[0]
+	if cells[1] != "2026-06-01" || cells[2] != "ACTIVE" {
+		t.Errorf("identity cells = %q/%q, want name and status", cells[2], cells[1])
+	}
+	for _, col := range []int{3, 4, 5, 6, 7, 8, 9, 10, 11} {
+		if cells[col] != "…" {
+			t.Errorf("counter column %d = %q before the aggregate, want a placeholder", col, cells[col])
+		}
+	}
+	// And the aggregate then fills them in without losing the rows.
+	p.handleData(m, dataMsg{key: "campaign-lists-rows", data: []store.ListSummary{{
+		List:  store.List{ID: 1, CampaignID: camp.ID, Name: "2026-06-01", Status: store.ListActive},
+		Stats: store.Stats{Total: 42, Pending: 40},
+	}}})
+	cells = p.lists.tbl.Rows()[0]
+	if cells[3] != "42" || cells[4] != "40" {
+		t.Errorf("after the aggregate LEADS/PEND = %q/%q, want 42/40", cells[3], cells[4])
+	}
+}
+
+// A list being cascaded away says so in the identity phase as well: its counters
+// are about to be wrong, so the row must not print placeholders as if the read
+// had not answered yet.
+func TestListsTabIdentityMarksADeletingRow(t *testing.T) {
+	p := newCampaignPanel("promo")
+	p.applyListHeaders([]store.List{{
+		ID: 3, CampaignID: 1, Name: "2026-06-03", Status: store.ListDeleting,
+	}})
+	cells := p.lists.tbl.Rows()[0]
+	// The LEADS column is 7 cells wide, so the note is clipped there; what
+	// matters is that it says the list is going away instead of a placeholder.
+	if cells[2] != "DELETING" || !strings.HasPrefix(cells[3], "delet") {
+		t.Errorf("DELETING row = %q/%q, want the status and the deleting note", cells[2], cells[3])
+	}
+	for _, col := range []int{4, 5, 6, 7, 8, 9, 10, 11} {
+		if cells[col] != "-" {
+			t.Errorf("DELETING counter column %d = %q, want \"-\"", col, cells[col])
+		}
+	}
+}
+
+// The two heavy aggregates of the Overview travel on their own: a slow cause
+// ranking must not hold back the rate or the queue, and the blocks already
+// painted must survive both the core of the next tick and each other.
+func TestOverviewAggregatesArriveIndependently(t *testing.T) {
+	m, st := campaignsModel(t)
+	ctx := context.Background()
+	camp, err := st.EnsureCampaign(ctx, "promo")
+	if err != nil {
+		t.Fatalf("EnsureCampaign: %v", err)
+	}
+	if _, err := st.CreateList(ctx, camp.ID, "2026-06-01", "csv"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertCallLog(ctx, store.CallLog{
+		CampaignID: camp.ID, Outcome: string(store.StateFailed),
+		HangupCause: "Call rejected", StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := newCampaignPanel("promo")
+	p.tab = tabOverview
+	cmd := m.push(p)
+	if cmd == nil {
+		t.Fatal("the first Overview refresh emitted nothing")
+	}
+	// Drain the three phases through the real message path.
+	var coreCmd tea.Cmd
+	for _, msg := range cmdMessages(t, cmd) {
+		if _, c := m.Update(msg); c != nil {
+			coreCmd = c
+		}
+	}
+	if coreCmd == nil {
+		t.Fatal("the identity answer did not trigger the core read")
+	}
+	var aggCmd tea.Cmd
+	for _, msg := range cmdMessages(t, coreCmd) {
+		if _, c := m.Update(msg); c != nil {
+			aggCmd = c
+		}
+	}
+	if aggCmd == nil {
+		t.Fatal("the core answer did not trigger the two aggregates")
+	}
+	keys := dataKeys(cmdMessages(t, aggCmd))
+	if !hasKey(keys, "campaign-overview-lists") || !hasKey(keys, "campaign-overview-causes") {
+		t.Fatalf("the core emitted %v, want both aggregates", keys)
+	}
+	// The cause ranking answers first: its block is painted, the list block is
+	// still a placeholder, and the core counters stay exactly as they were.
+	p.handleData(m, dataMsg{key: "campaign-overview-causes", data: []store.HangupCauseStat{
+		{Value: "Call rejected", Count: 1},
+	}})
+	if len(p.overview.causes) != 1 {
+		t.Fatalf("the cause ranking did not land: %+v", p.overview.causes)
+	}
+	view := strings.Join(p.overviewLines(m), "\n")
+	if strings.Contains(view, "Top Causes: …") {
+		t.Errorf("the cause block is still a placeholder:\n%s", view)
+	}
+	if !strings.Contains(view, "LISTS (") {
+		t.Errorf("the lists block disappeared while its aggregate is in flight:\n%s", view)
+	}
+	// The list breakdown answers later and fills its own block only.
+	p.handleData(m, dataMsg{key: "campaign-overview-lists", data: []store.ListSummary{{
+		List:  store.List{ID: 1, Name: "2026-06-01", Status: store.ListActive},
+		Stats: store.Stats{Total: 5},
+	}}})
+	if len(p.overview.lists) != 1 {
+		t.Fatalf("the list breakdown did not land: %+v", p.overview.lists)
+	}
+	if len(p.overview.causes) != 1 {
+		t.Errorf("the list aggregate dropped the cause ranking: %+v", p.overview.causes)
+	}
+}
+
+// Before the first aggregate answers the blocks that depend on it say "…": a
+// zero there would read as "no lists" and "no failures", which is a wrong answer
+// to a question that simply has not been read yet.
+func TestOverviewPlaceholdersInsteadOfZerosBeforeTheReads(t *testing.T) {
+	now := time.Now().UTC()
+	m, p := overviewPanel(t, overviewData{campaign: overviewFixture(now).campaign})
+	p.coreLoaded = false
+	p.listsPainted, p.causesPainted = false, false
+	p.overview.campaign = overviewFixture(now).campaign
+
+	view := strings.Join(p.overviewLines(m), "\n")
+	for _, want := range []string{"Top Causes: …", "Pressed 1:        …"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("the dashboard does not show the placeholder %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "no ACTIVE list") {
+		t.Errorf("a list block that has not been read claims there is no ACTIVE list:\n%s", view)
+	}
+}
+
 // The cached aggregates of the screen are keyed on the call_logs watermark too:
 // with an expired TTL and no new attempt, the ranking is reused instead of being
 // recomputed over the whole table.
@@ -858,13 +1044,13 @@ func TestOverviewReusesTheCacheWhenTheLogDidNotGrow(t *testing.T) {
 	p := newCampaignPanel("promo")
 	p.tab = tabOverview
 	now := time.Now().UTC()
-	first := p.loadCauses(ctx, m, camp.ID, 1, store.Window{}, now, 1)
+	first := p.loadCauses(ctx, m, camp.ID, 1, store.Window{}, now, false, 1)
 	if len(first) != 1 {
 		t.Fatalf("first ranking = %+v, want the one cause", first)
 	}
 	// A later call moved the log, but the ranking is asked again with the same
 	// watermark: the cache answers with the ranking of that watermark.
-	again := p.loadCauses(ctx, m, camp.ID, 1, store.Window{}, now.Add(causesCacheTTL+time.Second), 1)
+	again := p.loadCauses(ctx, m, camp.ID, 1, store.Window{}, now.Add(causesCacheTTL+time.Second), false, 1)
 	if len(again) != 1 || again[0].Value != "Call rejected" {
 		t.Fatalf("ranking for the same watermark = %+v, want the cached one", again)
 	}

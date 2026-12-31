@@ -127,6 +127,7 @@ func TestSetWindowInvalidatesCachedAggregates(t *testing.T) {
 	p := newCampaignPanel("promo")
 	m.push(p)
 	p.listsInit, p.causesInit = true, true
+	p.tabListsInit = true
 	p.listsAt, p.causesAt = time.Now().UTC(), time.Now().UTC()
 	p.listsWindow, p.causesWindow = "old", "old"
 	root, ok := m.stack[0].(*campaignsPanel)
@@ -137,7 +138,7 @@ func TestSetWindowInvalidatesCachedAggregates(t *testing.T) {
 
 	m.setWindow(dateWindow{mode: windowYesterday})
 
-	if p.listsInit || p.causesInit {
+	if p.listsInit || p.causesInit || p.tabListsInit {
 		t.Error("the campaign panel kept its cached aggregates after the window changed")
 	}
 	if root.rowsInit || root.rowsWindow != "" {

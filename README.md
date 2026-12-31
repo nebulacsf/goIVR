@@ -191,6 +191,25 @@ actual saltándose su caché; `ctrl+r` es el *hard refresh*: tira **todos** los
 contadores cacheados de la pila y los vuelve a leer (útil si un borrado dejó una
 tabla con números viejos).
 
+La carga está partida en dos siempre que una pantalla mezcla identidad y
+agregados, para que lo principal aparezca de inmediato:
+
+- **Campañas**: los nombres, estados y el badge de run vivo salen de
+  `CampaignShells` (una fila por campaña, sin agregar nada); los recuentos de
+  leads, llamadas y webhooks llegan después desde `ListCampaignsWindow`.
+- **Lists**: la identidad de cada lista (nombre, estado, creada, fuente) es un
+  solo `ListHeaders`; `LEADS/PEND/DIAL/…` se piden aparte a `ListRowsWindow` y
+  hasta que llegan se pinta `…`, nunca un `0` que nadie leyó.
+- **Overview**: primero el campaign + heartbeats + watermark, luego el núcleo
+  (cola viva, tasa, ventana, webhooks) y por último, en paralelo, el desglose
+  por lista y el ranking de causas. Un ranking lento ya no frena la tasa ni el
+  contador de cola, y lo ya pintado se conserva.
+
+Los agregados se cachean por TTL y por `MAX(id)` de `call_logs` (el watermark):
+si el log no creció, se reutiliza el número en vez de recalcularlo, y
+`lists pause/activate/archive` es un simple cambio de estado que no recalcula
+contadores.
+
 La CLI de siempre no cambia: sigue siendo la que usan scripts, `systemd` y `cron`.
 Teclas, pantallas y detalle de los formularios en
 [docs/uso.md](docs/uso.md#tui--interfaz-interactiva).

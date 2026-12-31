@@ -70,9 +70,12 @@ type overviewSample struct {
 }
 
 // overviewResult bundles a refresh with the sample the next one diffs against.
+// force records that the operator asked for a read that bypasses the aggregate
+// caches, so the two aggregates the core triggers know to recompute themselves.
 type overviewResult struct {
 	data   overviewData
 	sample overviewSample
+	force  bool
 }
 
 // overviewIdentity is phase 1 of an Overview refresh: the campaign row, the
@@ -183,6 +186,27 @@ type campaignPanel struct {
 	// for the same reason as causesWindow.
 	listsWindow string
 
+	// coreLoaded is true once the Overview has painted the numbers of its core
+	// read (the live queue, the rate, the window and the webhook depth). Until
+	// then the numeric blocks say "…" instead of a zero nobody read.
+	coreLoaded bool
+	// listsPainted and causesPainted record that the two heavy aggregates of the
+	// Overview have answered at least once, so the blocks that depend on them
+	// distinguish "not read yet" (…) from "read and empty".
+	listsPainted  bool
+	causesPainted bool
+
+	// The Lists tab has the same two phases as the root screen. listsHeadersInit
+	// records that the identity of every list - one row per list, no aggregate at
+	// all - has been painted, and it is what the table is drawn from in
+	// milliseconds; the counters are a LEFT JOIN over every lead of the campaign
+	// plus a call_logs count per list, so they travel as their own message and are
+	// cached for listsCacheTTL.
+	listsHeadersInit bool
+	tabListsAt       time.Time
+	tabListsWindow   string
+	tabListsInit     bool
+
 	// flight holds the dataMsg key of every read this panel has emitted and not
 	// yet received. The tick fires every two seconds and a slow read takes
 	// longer than that, so without this guard three sequences of six queries
@@ -290,7 +314,7 @@ func (p *campaignPanel) title(*Model) string { return "campaign " + p.name }
 func (p *campaignPanel) tabKey() string {
 	switch p.tab {
 	case tabLists:
-		return "campaign-lists"
+		return "campaign-lists-headers"
 	case tabLeads:
 		return "campaign-leads"
 	case tabCalls:
@@ -300,7 +324,7 @@ func (p *campaignPanel) tabKey() string {
 	case tabConfig:
 		return "campaign-config"
 	default:
-		return "campaign-overview"
+		return "campaign-overview-core"
 	}
 }
 
@@ -324,30 +348,47 @@ func (p *campaignPanel) reading() bool {
 	if p.flight[p.tabKey()] {
 		return true
 	}
-	// The Overview is the one tab whose refresh has two phases, so the status bar
-	// must also report the identity read: a slow database there is what the
-	// operator would otherwise read as a frozen screen.
-	return p.tab == tabOverview && p.flight["campaign-identity"]
+	// The Overview and the Lists tab are the two tabs whose refresh has phases of
+	// its own, so the status bar must report every one of them: a slow database
+	// there is what the operator would otherwise read as a frozen screen.
+	switch p.tab {
+	case tabOverview:
+		return p.flight["campaign-identity"] || p.flight["campaign-overview-core"] ||
+			p.flight["campaign-overview-lists"] || p.flight["campaign-overview-causes"]
+	case tabLists:
+		return p.flight["campaign-lists-headers"]
+	}
+	return false
 }
 
 // invalidateRows drops the cached aggregates of the campaign screen, so the
-// next refresh reads them again after a bridged command changed the data.
+// next refresh reads them again after a bridged command changed the data. The
+// identities are cheap enough to keep: they are re-read on every tick anyway.
 func (p *campaignPanel) invalidateRows() {
 	p.listsInit = false
 	p.listsAt = time.Time{}
 	p.causesInit = false
 	p.causesAt = time.Time{}
+	p.tabListsInit = false
+	p.tabListsAt = time.Time{}
+	// The identity of the Lists tab is dropped too: a command that just ran may
+	// have created or removed a list, and a header read is one scan of `lists`,
+	// so it costs nothing to ask again.
+	p.listsHeadersInit = false
 }
 
 // ownsDataKey claims every read of this screen, including both phases of the
-// Overview. A list delete launched from this screen pushes a result panel on
-// top of it while the fresh reads it just asked for are still running; without
-// this the answers would be delivered to that result panel and dropped there,
-// leaving the flight guards of this screen armed and the screen frozen.
+// Overview and of the Lists tab. A list delete launched from this screen pushes
+// a result panel on top of it while the fresh reads it just asked for are still
+// running; without this the answers would be delivered to that result panel and
+// dropped there, leaving the flight guards of this screen armed and the screen
+// frozen.
 func (p *campaignPanel) ownsDataKey(key string) bool {
 	switch key {
-	case "campaign-identity", "campaign-overview", "campaign-lists", "campaign-leads",
-		"campaign-calls", "campaign-runs", "campaign-config":
+	case "campaign-identity", "campaign-overview",
+		"campaign-overview-core", "campaign-overview-lists", "campaign-overview-causes",
+		"campaign-lists", "campaign-lists-headers", "campaign-lists-rows",
+		"campaign-leads", "campaign-calls", "campaign-runs", "campaign-config":
 		return true
 	}
 	return false
@@ -409,51 +450,121 @@ func (p *campaignPanel) helpForTab() screenKeys {
 // looking at the counters.
 func (p *campaignPanel) refresh(m *Model) tea.Cmd { return p.refreshForce(m, false) }
 
-// refreshForce is the read of the active tab; force bypasses the aggregate
-// caches of the tab (the manual `r` key).
+// refreshOverview is the Overview read, split in phases with very different
+// costs so the screen never waits for a whole aggregate to show the campaign.
 //
-// Two things keep a slow database from turning into a red banner. The first is
-// single flight: the tick fires every two seconds and a heavy read takes
-// longer, so a second sequence of queries must never start while the first is
-// still in flight; that pile-up on the four connections of the pool is what
-// made the Overview expire while a run was dialing. The second is that the
-// flight is keyed by the tab, so switching tabs reads the new one immediately
-// instead of waiting for a query nobody is waiting for any more.
-func (p *campaignPanel) refreshForce(m *Model, force bool) tea.Cmd {
-	key := p.tabKey()
-	// The Overview has two phases with two different keys: the identity read
-	// (campaign row, heartbeats, watermark) and the aggregate. Arming the
-	// identity under its own key is what lets the identity answer emit the
-	// aggregate read inmediately, without waiting for another tick.
-	if p.tab == tabOverview && !p.identityLoaded {
-		key = "campaign-identity"
+// Phase 1 is campaign-identity: the campaign row, the live heartbeats and the
+// call_logs watermark - no aggregate at all, so the header, the channel bar and
+// the warnings paint in milliseconds. It runs once, because from then on the
+// core of every tick carries the heartbeats too.
+// Phase 2 is campaign-overview-core: the live queue, the rate, the window
+// breakdown and the webhook depth - the numbers without the two heavy
+// aggregates.
+// Phase 3 is two independent reads, campaign-overview-lists and
+// campaign-overview-causes, emitted by the core's answer; each one fills its own
+// block, so a slow cause ranking no longer holds back the rate or the queue, and
+// each keeps its own cache and its own single-flight guard.
+func (p *campaignPanel) refreshOverview(m *Model, force bool) tea.Cmd {
+	if !p.identityLoaded {
+		if !p.arm("campaign-identity") {
+			return nil
+		}
+		return fetch("campaign-identity", func(ctx context.Context) (overviewIdentity, error) {
+			return p.loadIdentity(ctx, m)
+		})
 	}
-	if !p.arm(key) {
+	if !p.arm("campaign-overview-core") {
 		return nil
 	}
-	switch p.tab {
-	case tabOverview:
-		// Two phases with very different costs. Phase 1 is the campaign row plus
-		// the heartbeats, which paints the header, the channel bar and the
-		// warnings in milliseconds; phase 2 is every aggregate of the screen and
-		// arrives as a separate message that fills the numbers in without
-		// erasing what is already painted.
-		if !p.identityLoaded {
-			return fetch("campaign-identity", func(ctx context.Context) (overviewIdentity, error) {
-				return p.loadIdentity(ctx, m)
-			})
-		}
-		return fetch(key, func(ctx context.Context) (overviewResult, error) {
-			return p.loadOverview(ctx, m, force, p.watermark)
-		})
-	case tabLists:
+	return fetch("campaign-overview-core", func(ctx context.Context) (overviewResult, error) {
+		res, err := p.loadOverviewCore(ctx, m)
+		res.force = force
+		return res, err
+	})
+}
+
+// aggregateCmd emits one of the two heavy aggregates of the Overview under its
+// own key and its own single-flight guard. Only the guard and the painted state
+// are read here, on the event loop; the cache (TTL + watermark + lead count) is
+// consulted inside the read itself, which is where the cached counters already
+// live, so no cache field is touched by two goroutines at once.
+func (p *campaignPanel) aggregateCmd(m *Model, key string, force bool) tea.Cmd {
+	camp := p.overview.campaign
+	if camp == nil || !p.arm(key) {
+		return nil
+	}
+	now := time.Now().UTC()
+	win := m.window.resolve(now)
+	id, wm := camp.ID, p.watermark
+	switch key {
+	case "campaign-overview-lists":
+		total := p.overview.stats.Total
 		return fetch(key, func(ctx context.Context) ([]store.ListSummary, error) {
+			return p.loadLists(ctx, m, id, total, now, force, wm), nil
+		})
+	default:
+		windowTotal := p.overview.winStats.Total
+		return fetch(key, func(ctx context.Context) ([]store.HangupCauseStat, error) {
+			return p.loadCauses(ctx, m, id, windowTotal, win, now, force, wm), nil
+		})
+	}
+}
+
+// refreshLists is the Lists tab read, split in the same two phases as the root
+// screen: campaign-lists-headers is one row per list and no aggregate at all, so
+// the identities (name, status, created, source) paint in milliseconds, and
+// campaign-lists-rows is the per-list aggregate - a LEFT JOIN over every lead of
+// the campaign plus a call_logs count per list - which arrives as its own
+// message and is cached for listsCacheTTL.
+func (p *campaignPanel) refreshLists(m *Model, force bool) tea.Cmd {
+	var cmds []tea.Cmd
+	if !p.listsHeadersInit {
+		if !p.arm("campaign-lists-headers") {
+			return nil
+		}
+		// While nothing has been painted yet the table shows "loading…" instead
+		// of the empty-state message, which would tell the operator the campaign
+		// has no lists on a campaign that simply has not answered.
+		p.lists.setLoading(p.lists.rowCount() == 0)
+		cmds = append(cmds, fetch("campaign-lists-headers", func(ctx context.Context) ([]store.List, error) {
 			c, err := m.deps.Store.CampaignByName(ctx, p.name)
 			if err != nil {
 				return nil, err
 			}
-			return m.deps.Store.ListRowsWindow(ctx, c.ID, m.window.resolve(time.Now()))
-		})
+			return m.deps.Store.ListHeaders(ctx, c.ID)
+		}))
+	}
+	win := m.window.resolve(time.Now())
+	winKey := win.SinceStamp() + "|" + win.UntilStamp()
+	if force || !p.tabListsInit || p.tabListsWindow != winKey || time.Since(p.tabListsAt) >= listsCacheTTL {
+		if p.arm("campaign-lists-rows") {
+			// A second fetch on the last tick is refused by the guard above, so a
+			// heavy aggregate can never be asked twice at once.
+			p.tabListsWindow = winKey
+			cmds = append(cmds, fetch("campaign-lists-rows", func(ctx context.Context) ([]store.ListSummary, error) {
+				c, err := m.deps.Store.CampaignByName(ctx, p.name)
+				if err != nil {
+					return nil, err
+				}
+				return m.deps.Store.ListRowsWindow(ctx, c.ID, m.window.resolve(time.Now()))
+			}))
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+func (p *campaignPanel) refreshForce(m *Model, force bool) tea.Cmd {
+	switch p.tab {
+	case tabOverview:
+		return p.refreshOverview(m, force)
+	case tabLists:
+		return p.refreshLists(m, force)
+	}
+	key := p.tabKey()
+	if !p.arm(key) {
+		return nil
+	}
+	switch p.tab {
 	case tabLeads:
 		return fetch(key, func(ctx context.Context) (leadsData, error) {
 			c, err := m.deps.Store.CampaignByName(ctx, p.name)
@@ -577,7 +688,16 @@ func (p *campaignPanel) loadIdentity(ctx context.Context, m *Model) (overviewIde
 // the sequence started): it is the freshness token of the two cached aggregates
 // of the screen, so an expired TTL with no new call logged reuses them instead
 // of recomputing the same numbers.
-func (p *campaignPanel) loadOverview(ctx context.Context, m *Model, force bool, watermark int64) (overviewResult, error) {
+// loadOverviewCore is the middle of an Overview refresh: the campaign row, the
+// lead counters, the heartbeats, the rate, the window breakdown and the webhook
+// depth. It deliberately stops before the two heavy aggregates (the list
+// breakdown and the hangup-cause ranking), which travel as their own reads, so a
+// slow ranking can no longer hold the whole dashboard hostage.
+//
+// Every store call goes through read, so each one carries its own deadline: the
+// queries of a refresh no longer share a single budget, which is what used to
+// expire the whole sequence as soon as one of them was slow.
+func (p *campaignPanel) loadOverviewCore(ctx context.Context, m *Model) (overviewResult, error) {
 	c, err := read(ctx, func(ctx context.Context) (*store.Campaign, error) {
 		return m.deps.Store.CampaignByName(ctx, p.name)
 	})
@@ -625,7 +745,6 @@ func (p *campaignPanel) loadOverview(ctx context.Context, m *Model, force bool, 
 	if err != nil {
 		return overviewResult{}, err
 	}
-	causes := p.loadCauses(ctx, m, c.ID, winStats.Total, win, now, watermark)
 	type hookDepth struct{ pending, dead int }
 	hooks, err := read(ctx, func(ctx context.Context) (hookDepth, error) {
 		pending, dead, err := m.deps.Store.WebhookQueueDepth(ctx)
@@ -635,7 +754,6 @@ func (p *campaignPanel) loadOverview(ctx context.Context, m *Model, force bool, 
 		return overviewResult{}, err
 	}
 	hooksP, hooksD := hooks.pending, hooks.dead
-	lists := p.loadLists(ctx, m, c.ID, stats.Total, now, force, watermark)
 	finalized := stats.Total - stats.Pending - stats.InProgress
 	if finalized < 0 {
 		finalized = 0
@@ -647,10 +765,8 @@ func (p *campaignPanel) loadOverview(ctx context.Context, m *Model, force bool, 
 		fresh:     fresh,
 		rate:      rate,
 		winStats:  winStats,
-		causes:    causes,
 		hooksP:    hooksP,
 		hooksD:    hooksD,
-		lists:     lists,
 		taken:     now,
 		finalized: finalized,
 		// answered is the denominator of the conversion ratio and now comes from
@@ -695,9 +811,9 @@ func (p *campaignPanel) loadOverview(ctx context.Context, m *Model, force bool, 
 // watermark is the call_logs MAX(id) read by phase 1: it joins the window in
 // the cache key, so an expired TTL with no new call logged reuses the ranking
 // instead of recomputing the same numbers.
-func (p *campaignPanel) loadCauses(ctx context.Context, m *Model, campaignID int64, windowTotal int, win store.Window, now time.Time, watermark int64) []store.HangupCauseStat {
+func (p *campaignPanel) loadCauses(ctx context.Context, m *Model, campaignID int64, windowTotal int, win store.Window, now time.Time, force bool, watermark int64) []store.HangupCauseStat {
 	key := win.SinceStamp() + "|" + win.UntilStamp() + "|" + itoa64(watermark)
-	if p.causesInit && windowTotal == p.causesFailed && key == p.causesWindow && now.Sub(p.causesAt) < causesCacheTTL {
+	if !force && p.causesInit && windowTotal == p.causesFailed && key == p.causesWindow && now.Sub(p.causesAt) < causesCacheTTL {
 		return p.causes
 	}
 	actx, cancel := aggregateContext(ctx)
@@ -858,8 +974,8 @@ func (p *campaignPanel) handleData(m *Model, d dataMsg) tea.Cmd {
 		p.watermark = id.watermark
 		// Phase 1 only carries what a header needs; the counters of the previous
 		// read (if any) are kept as they are, so the screen never shows a zero it
-		// did not read. The numbers of this refresh arrive as a campaign-overview
-		// message right behind this one.
+		// did not read. The numbers of this refresh arrive as a
+		// campaign-overview-core message right behind this one.
 		data := p.overview
 		data.campaign = id.campaign
 		data.runs = id.runs
@@ -868,19 +984,22 @@ func (p *campaignPanel) handleData(m *Model, d dataMsg) tea.Cmd {
 		data.taken = time.Now().UTC()
 		data.warnings = overviewWarnings(data, m.deps.HeartbeatTTL)
 		p.overview = data
-		// The counters that phase 1 does not carry are asked for now, in the
-		// same refresh, so a screen that already paid for its identity never
-		// waits a whole tick for the numbers.
-		if !p.flight["campaign-overview"] {
-			p.flight["campaign-overview"] = true
-			wm := p.watermark
-			return fetch("campaign-overview", func(ctx context.Context) (overviewResult, error) {
-				return p.loadOverview(ctx, m, false, wm)
+		// The core the identity does not carry is asked for now, in the same
+		// refresh, so a screen that already paid for its identity never waits a
+		// whole tick for the numbers.
+		if p.arm("campaign-overview-core") {
+			return fetch("campaign-overview-core", func(ctx context.Context) (overviewResult, error) {
+				return p.loadOverviewCore(ctx, m)
 			})
 		}
-	case "campaign-overview":
+	case "campaign-overview-core":
 		res, _ := d.data.(overviewResult)
 		data := res.data
+		// The two heavy aggregates are not part of the core: whatever the screen
+		// was already showing for them is kept, so the blocks the operator is
+		// reading do not blink to empty while their own refresh is on its way.
+		data.lists = p.overview.lists
+		data.causes = p.overview.causes
 		// The delta between two refreshes is what turns the raw counters into
 		// an observed CPS and a real finalization rate. It is computed here,
 		// on the event loop, because the previous sample belongs to the panel
@@ -889,15 +1008,40 @@ func (p *campaignPanel) handleData(m *Model, d dataMsg) tea.Cmd {
 		prev := res.sample
 		p.overviewPrev = &prev
 		p.overview = data
+		p.coreLoaded = true
 		// The sparkline ring is fed on the same path, one entry per refresh:
 		// pure presentation state, capped so a long session cannot grow it.
 		p.samples = append(p.samples, prev)
 		if len(p.samples) > overviewSamplesKept {
 			p.samples = p.samples[len(p.samples)-overviewSamplesKept:]
 		}
-	case "campaign-lists":
+		// The two aggregates of the screen travel on their own from here, so a
+		// slow cause ranking no longer holds back the rate or the queue.
+		var cmds []tea.Cmd
+		if cmd := p.aggregateCmd(m, "campaign-overview-lists", res.force); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		if cmd := p.aggregateCmd(m, "campaign-overview-causes", res.force); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		return tea.Batch(cmds...)
+	case "campaign-overview-lists":
+		rows, _ := d.data.([]store.ListSummary)
+		p.overview.lists = rows
+		p.listsPainted = true
+	case "campaign-overview-causes":
+		causes, _ := d.data.([]store.HangupCauseStat)
+		p.overview.causes = causes
+		p.causesPainted = true
+	case "campaign-lists-headers":
+		rows, _ := d.data.([]store.List)
+		p.listsHeadersInit = true
+		p.applyListHeaders(rows)
+	case "campaign-lists-rows":
 		rows, _ := d.data.([]store.ListSummary)
 		p.applyLists(rows)
+		p.tabListsInit = true
+		p.tabListsAt = time.Now().UTC()
 	case "campaign-leads":
 		rows, _ := d.data.(leadsData)
 		p.applyLeads(rows.rows)
@@ -913,6 +1057,34 @@ func (p *campaignPanel) handleData(m *Model, d dataMsg) tea.Cmd {
 	return nil
 }
 
+// applyListHeaders paints the Lists tab from the identity read: one row per list
+// with its name, status, creation date and source, which is a single scan of
+// `lists`. Every counter column says "…" until the aggregate of the same refresh
+// arrives, because a zero the screen never read is a lie the operator would act
+// on. A list being cascaded away says so instead.
+func (p *campaignPanel) applyListHeaders(rows []store.List) {
+	out := make([]table.Row, 0, len(rows))
+	ids := make([]string, 0, len(rows))
+	for _, l := range rows {
+		if l.Status == store.ListDeleting {
+			out = append(out, row(p.listCols,
+				itoa64(l.ID), l.Name, string(l.Status), "deleting…", "-", "-", "-", "-",
+				"-", "-", "-", "-", formatTS(l.CreatedAt), l.Source))
+			ids = append(ids, l.Name)
+			continue
+		}
+		out = append(out, row(p.listCols,
+			itoa64(l.ID), l.Name, string(l.Status), "…", "…", "…", "…", "…",
+			"…", "…", "…", "…", formatTS(l.CreatedAt), l.Source))
+		ids = append(ids, l.Name)
+	}
+	p.lists.setRows(out, ids)
+}
+
+// applyLists merges the per-list aggregate over the headers of the same
+// campaign: the identities come from the aggregate too (it selects the same
+// columns), so the merge is a plain replacement and a list that appeared or
+// disappeared between the two reads ends up right either way.
 func (p *campaignPanel) applyLists(rows []store.ListSummary) {
 	out := make([]table.Row, 0, len(rows))
 	ids := make([]string, 0, len(rows))
@@ -1366,19 +1538,44 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 	}
 
 	// --- progress ---------------------------------------------------------
+	// The core of the Overview is its own read: until it answers, every number
+	// that comes from it is drawn as "…" instead of a zero nobody read. A zero
+	// here would read as "the campaign is finished", which is a lie the operator
+	// would act on.
+	loaded := p.coreLoaded
+	num := func(v int) string {
+		if !loaded {
+			return "…"
+		}
+		return humanInt(v)
+	}
+	cnum := func(v int) string {
+		if !loaded {
+			return "…"
+		}
+		return commaInt(v)
+	}
+	pct := func(v float64) string {
+		if !loaded {
+			return "…"
+		}
+		return percent(v)
+	}
 	done := 0.0
 	if s.Total > 0 {
 		done = float64(o.finalized) / float64(s.Total)
 	}
 	eta := "ETA unknown"
 	switch {
+	case !loaded:
+		eta = "…"
 	case s.Pending == 0 && s.Total > 0:
 		eta = "done"
 	case o.etaSet:
 		eta = "ETA ~" + o.eta.Round(time.Second).String()
 	}
-	lines = append(lines, barLineStyled(m.th, "PROGRESS (live queue)", "  [", "] "+percent(done)+"  ("+commaInt(o.finalized)+" / "+
-		commaInt(s.Total)+" finalized │ "+commaInt(s.Pending)+" to go │ "+eta+")", done, width, m.th.barFill))
+	lines = append(lines, barLineStyled(m.th, "PROGRESS (live queue)", "  [", "] "+pct(done)+"  ("+cnum(o.finalized)+" / "+
+		cnum(s.Total)+" finalized │ "+cnum(s.Pending)+" to go │ "+eta+")", done, width, m.th.barFill))
 	lines = append(lines, "")
 
 	// --- live pipeline ----------------------------------------------------
@@ -1386,11 +1583,11 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 	if cap > 0 {
 		occ = float64(live) / float64(cap)
 	}
-	lines = append(lines, m.th.section.Render(truncateStr("LIVE PIPELINE ("+humanInt(s.InProgress)+" active claims)", width)))
+	lines = append(lines, m.th.section.Render(truncateStr("LIVE PIPELINE ("+num(s.InProgress)+" active claims)", width)))
 	lines = append(lines, barLineStyled(m.th, "  Channels:", " [",
-		"] "+itoa(live)+"/"+itoa(cap)+" ("+percent(occ)+")   Queue waiting channel: "+humanInt(s.Dialing),
+		"] "+num(live)+"/"+itoa(cap)+" ("+pct(occ)+")   Queue waiting channel: "+num(s.Dialing),
 		occ, width, channelFill(m.th, occ)))
-	lines = append(lines, "  Ringing: "+humanInt(s.Ringing)+"   │  In call (IVR): "+humanInt(s.InCall))
+	lines = append(lines, "  Ringing: "+num(s.Ringing)+"   │  In call (IVR): "+num(s.InCall))
 	if s.Dialing > cap && cap > 0 {
 		// Expected, not a problem: the batch is claimed before a slot is free.
 		lines = append(lines, truncateStr("  Queue ahead of the semaphore: "+humanInt(s.Dialing)+
@@ -1441,24 +1638,30 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 	asr := share(ws.Answered, ws.Total)
 	conv := share(ws.Pressed1, ws.Answered)
 	outcomes := []string{
-		"[★] Pressed 1:        " + humanInt(ws.Pressed1) + " (" + percent(conv) + " ans / " + percent(share(ws.Pressed1, ws.Total)) + " tot)",
-		"[·] Answered (no 1):  " + humanInt(ws.AnsweredNoDtm) + " (" + percent(share(ws.AnsweredNoDtm, ws.Total)) + ")",
-		"[·] No Answer:        " + humanInt(ws.NoAnswer) + " (" + percent(share(ws.NoAnswer, ws.Total)) + ")",
-		"[·] Busy:             " + humanInt(ws.Busy) + " (" + percent(share(ws.Busy, ws.Total)) + ")",
-		"[!] Failed:           " + humanInt(ws.Failed) + " (" + percent(share(ws.Failed, ws.Total)) + ")",
+		"[★] Pressed 1:        " + num(ws.Pressed1) + " (" + pct(conv) + " ans / " + pct(share(ws.Pressed1, ws.Total)) + " tot)",
+		"[·] Answered (no 1):  " + num(ws.AnsweredNoDtm) + " (" + pct(share(ws.AnsweredNoDtm, ws.Total)) + ")",
+		"[·] No Answer:        " + num(ws.NoAnswer) + " (" + pct(share(ws.NoAnswer, ws.Total)) + ")",
+		"[·] Busy:             " + num(ws.Busy) + " (" + pct(share(ws.Busy, ws.Total)) + ")",
+		"[!] Failed:           " + num(ws.Failed) + " (" + pct(share(ws.Failed, ws.Total)) + ")",
 	}
 	window := "5m"
-	calls5m := humanInt(o.rate.Total)
+	calls5m := num(o.rate.Total)
 	if o.rate.Total > 0 {
 		calls5m += " (~" + trimFloat(float64(o.rate.Total)/(5*60)) + "/s)"
 	}
+	hooks := func(v int) string {
+		if !loaded {
+			return "…"
+		}
+		return itoa(v)
+	}
 	health := []string{
-		"ASR (Answer Rate):   " + percent(asr),
-		"Conversion (of ans): " + percent(conv),
+		"ASR (Answer Rate):   " + pct(asr),
+		"Conversion (of ans): " + pct(conv),
 		"Observed CPS:        " + observedText(o) + " / " + trimFloat(c.CPS),
 		"Calls (" + window + "):        " + calls5m,
-		"Webhooks Queued:     " + itoa(o.hooksP),
-		"Webhooks Dead:       " + itoa(o.hooksD),
+		"Webhooks Queued:     " + hooks(o.hooksP),
+		"Webhooks Dead:       " + hooks(o.hooksD),
 	}
 	leftWidth := width * 48 / 100
 	if leftWidth < 30 {
@@ -1490,10 +1693,15 @@ func (p *campaignPanel) overviewLines(m *Model) []string {
 			m.th.value, m.th.subtitle))
 	}
 	// The cause ranking needs the whole width: it is the line that tells a bad
-	// lead list apart from a saturated trunk.
-	if len(o.causes) == 0 {
+	// lead list apart from a saturated trunk. It is one of the two aggregates that
+	// arrive on their own, so before its first answer the line says "…" instead
+	// of claiming there is no cause yet.
+	switch {
+	case !p.causesPainted && !p.causesInit && len(o.causes) == 0:
+		lines = append(lines, m.th.dim.Render("  Top Causes: …"))
+	case len(o.causes) == 0:
 		lines = append(lines, m.th.dim.Render("  Top Causes: none yet"))
-	} else {
+	default:
 		// The share is computed against the sum of the ranking itself, not
 		// against stats.Failed: the counts come from a cached aggregate over the
 		// whole call_logs history while stats.Failed is the failure counter of

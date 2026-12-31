@@ -145,7 +145,7 @@ func TestHandleOverviewDataFeedsTheSparklineRing(t *testing.T) {
 		at := now.Add(time.Duration(i) * 2 * time.Second)
 		d := overviewFixture(at)
 		p.handleData(m, dataMsg{
-			key: "campaign-overview",
+			key: "campaign-overview-core",
 			data: overviewResult{
 				data:   d,
 				sample: overviewSample{at: at, originated: 100 * i, finalized: 50 * i},

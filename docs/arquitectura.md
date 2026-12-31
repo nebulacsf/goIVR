@@ -333,3 +333,34 @@ PENDING ──claim──▶ SENDING ──2xx──▶ SENT
 
 `SENDING` es transitorio: al arrancar, `ResetStaleWebhooks` devuelve a `PENDING`
 lo que quedó colgado de un proceso anterior.
+
+## TUI: identidad inmediata, estadísticas progresivas
+
+El TUI (`internal/tui`) no bloquea la primera pintura de una pantalla en un
+agregado. Cada lectura se parte en dos o más fases que viajan como `dataMsg`
+independientes, cada una con su clave y su guarda de *single flight*:
+
+| Pantalla | Fase inmediata (sin agregados) | Fases diferidas |
+| --- | --- | --- |
+| Campañas (raíz) | `CampaignShells` + `ListRunStates` + `CallLogWatermark` | `ListCampaignsWindow` (contadores) |
+| Lista de una campaña | `ListHeaders` (nombre, estado, creada, fuente) | `ListRowsWindow` (recuentos y ventana) |
+| Overview | `CampaignByName` + `ListRunStates` + watermark | `CampaignStats`, `CallRateSince`, `CallWindowStatsFor`, `WebhookQueueDepth`, y en paralelo el desglose por lista y el ranking de causas |
+
+Reglas que sostienen el diseño:
+
+- **Nunca un cero que nadie leyó**: mientras una fase no ha llegado, la columna o
+  el bloque se pinta `…`; `0` se reserva para un dato realmente leído.
+- **Fusión progresiva**: al llegar el núcleo del Overview se conservan los
+  bloques de lista y causas ya pintados, y al llegar cada agregado solo se
+  reemplaza su bloque, así que la pantalla no parpadea a ceros.
+- **Caché por TTL + watermark**: los agregados pesados se cachean con
+  `campaignsCacheTTL`, `listsCacheTTL` y `causesCacheTTL`, y su clave incluye el
+  `MAX(id)` de `call_logs`; si el log no creció, el número se reutiliza y
+  `r`/`ctrl+r` fuerzan la relectura.
+- **El estado de la UI solo se toca en el bucle de eventos**: las claves de
+  caché se consultan dentro de la lectura y se guardan al recibir el mensaje, de
+  modo que ningún campo del panel lo leen dos goroutines a la vez.
+
+El dialer y el esquema no participan de esto: es composición de lecturas, y las
+consultas de identidad (`CampaignShells`, `ListHeaders`) se apoyan en los
+índices de `internal/store/indexes.go`.

@@ -159,7 +159,8 @@ func TestHardRefreshDropsEveryCachedAggregate(t *testing.T) {
 	root.rowsInFlight = true
 	camp := newCampaignPanel("promo")
 	camp.listsInit, camp.causesInit = true, true
-	camp.flight = map[string]bool{"campaign-lists": true}
+	camp.tabListsInit = true
+	camp.flight = map[string]bool{"campaign-lists-rows": true}
 	m.push(camp)
 
 	cmd := press(m, "ctrl+r")
@@ -172,10 +173,10 @@ func TestHardRefreshDropsEveryCachedAggregate(t *testing.T) {
 	if root.rowsInFlight {
 		t.Error("hard refresh kept the in-flight guard of the root screen")
 	}
-	if camp.listsInit || camp.causesInit {
+	if camp.listsInit || camp.causesInit || camp.tabListsInit {
 		t.Error("hard refresh kept the cached aggregates of the campaign screen")
 	}
-	if camp.flight["campaign-lists"] {
+	if camp.flight["campaign-lists-rows"] {
 		t.Errorf("hard refresh kept the stale flight guard %v", camp.flight)
 	}
 	if !strings.Contains(m.bannerText, "hard refresh") {

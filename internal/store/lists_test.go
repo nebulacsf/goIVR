@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -287,5 +288,193 @@ func TestSetListsStatusAbortsTheWholeBatchOnDeleting(t *testing.T) {
 	}
 	if _, err := st.SetListsStatus(ctx, []int64{99999}, ListPaused); err == nil {
 		t.Fatal("SetListsStatus accepted an id that does not exist")
+	}
+}
+
+// ClearListLeads is what `import --replace` runs before its insert loop: the
+// leads of the list go, the list row and its INTERESTED_1 leads stay.
+func TestClearListLeadsKeepsTheListAndItsInterestedLeads(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	c, l := seedList(t, st, "promo", "2026-06-01")
+
+	leads, err := st.ListLeads(ctx, LeadFilter{CampaignID: c.ID, ListID: l.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkLeadInterested(ctx, leads[0].ID, "uid-hot"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteLead(ctx, leads[0].ID, StateInterested, "uid-hot", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertCallLog(ctx, CallLog{CampaignID: c.ID, ListID: l.ID, LeadID: leads[0].ID,
+		Phone: leads[0].Phone, ActionID: "1", Uniqueid: "uid-hot", Outcome: "ANSWERED"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.EnqueueWebhook(ctx, leads[0].ID, c.ID, l.ID, l.Name,
+		leads[0].Phone, "https://example.test/hook", "{}"); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.ClearListLeads(ctx, ListClearOptions{ListID: l.ID})
+	if err != nil {
+		t.Fatalf("ClearListLeads: %v", err)
+	}
+	if !res.Applied {
+		t.Error("Applied = false, want true")
+	}
+	if res.Removed != 1 {
+		t.Errorf("Removed = %d, want 1 (the PENDING lead)", res.Removed)
+	}
+	if res.KeptInterested != 1 {
+		t.Errorf("KeptInterested = %d, want 1", res.KeptInterested)
+	}
+	if res.ListName != "2026-06-01" {
+		t.Errorf("ListName = %q, want the name of the list", res.ListName)
+	}
+
+	after, err := st.ListLeads(ctx, LeadFilter{CampaignID: c.ID, ListID: l.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != 1 || after[0].State != StateInterested {
+		t.Fatalf("leads after the clear = %+v, want only the INTERESTED_1", after)
+	}
+
+	// The list row itself survives, with its id, status and source, so the
+	// audit trail (call_logs, webhook_queue) keeps resolving against it.
+	kept, err := st.ListByID(ctx, l.ID)
+	if err != nil {
+		t.Fatalf("the list is gone after the clear: %v", err)
+	}
+	if kept.Status != ListActive || kept.Name != l.Name {
+		t.Errorf("list after the clear = %+v, want it unchanged", kept)
+	}
+	if res.Calls != 1 {
+		t.Errorf("Calls = %d, want the 1 call_log of the list to be reported as kept", res.Calls)
+	}
+	if res.WebhooksPending != 1 {
+		t.Errorf("WebhooksPending = %d, want 1 pending webhook reported as kept", res.WebhooksPending)
+	}
+}
+
+// A phone that comes back in the new CSV is a duplicate of the kept
+// INTERESTED_1, so the reload does not revive it as PENDING and dial it again.
+func TestClearListLeadsKeepsTheInterestedLeadAsADuplicateOnReimport(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	c, l := seedList(t, st, "promo", "2026-06-01")
+	leads, err := st.ListLeads(ctx, LeadFilter{CampaignID: c.ID, ListID: l.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hot := leads[0]
+	if err := st.CompleteLead(ctx, hot.ID, StateInterested, "uid-hot", true); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.ClearListLeads(ctx, ListClearOptions{ListID: l.ID}); err != nil {
+		t.Fatal(err)
+	}
+	inserted, duplicates, err := st.ImportLeads(ctx, c.ID, l.ID, []LeadInput{
+		{Phone: hot.Phone, Name: hot.Name},
+		{Phone: "5552000009", Name: "New"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inserted != 1 || duplicates != 1 {
+		t.Fatalf("reimport = %d inserted, %d duplicates; want 1 and 1", inserted, duplicates)
+	}
+	rows, err := st.ListLeads(ctx, LeadFilter{CampaignID: c.ID, ListID: l.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	states := map[string]LeadState{}
+	for _, r := range rows {
+		states[r.Phone] = r.State
+	}
+	if states[hot.Phone] != StateInterested {
+		t.Errorf("the interested lead came back as %q, want INTERESTED_1", states[hot.Phone])
+	}
+	if states["5552000009"] != StatePending {
+		t.Errorf("the new number is %q, want PENDING", states["5552000009"])
+	}
+}
+
+// A lead in a transient state is held in memory by a running dialer: removing
+// it would leave the call with no row to write to, so it is refused unless the
+// operator passes --force.
+func TestClearListLeadsRefusesTransientStatesUnlessForced(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	c, l := seedList(t, st, "promo", "2026-06-01")
+	if _, err := st.ClaimPendingLeads(ctx, c.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.ClearListLeads(ctx, ListClearOptions{ListID: l.ID})
+	if err == nil {
+		t.Fatal("ClearListLeads removed a lead in DIALING without --force")
+	}
+	if !strings.Contains(err.Error(), "goivr stop") {
+		t.Errorf("refusal %q does not tell the operator to stop the run", err)
+	}
+	if res.Transient != 1 {
+		t.Errorf("Transient = %d, want 1", res.Transient)
+	}
+	if rows, err := st.ListLeads(ctx, LeadFilter{CampaignID: c.ID, ListID: l.ID}); err != nil {
+		t.Fatal(err)
+	} else if len(rows) != 2 {
+		t.Errorf("%d leads left after the refusal, want both", len(rows))
+	}
+
+	forced, err := st.ClearListLeads(ctx, ListClearOptions{ListID: l.ID, Force: true})
+	if err != nil {
+		t.Fatalf("ClearListLeads --force: %v", err)
+	}
+	if !forced.Applied || forced.Removed != 2 {
+		t.Errorf("forced clear = %+v, want 2 leads removed", forced)
+	}
+}
+
+// --dry-run reports the same numbers and writes nothing.
+func TestClearListLeadsDryRunWritesNothing(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	c, l := seedList(t, st, "promo", "2026-06-01")
+	leads, err := st.ListLeads(ctx, LeadFilter{CampaignID: c.ID, ListID: l.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CompleteLead(ctx, leads[0].ID, StateInterested, "uid-hot", true); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.ClearListLeads(ctx, ListClearOptions{ListID: l.ID, DryRun: true})
+	if err != nil {
+		t.Fatalf("ClearListLeads dry-run: %v", err)
+	}
+	if res.Applied {
+		t.Error("Applied = true in dry-run")
+	}
+	if res.Removed != 1 || res.KeptInterested != 1 {
+		t.Errorf("dry-run = %d removed, %d kept; want 1 and 1", res.Removed, res.KeptInterested)
+	}
+	if rows, err := st.ListLeads(ctx, LeadFilter{CampaignID: c.ID, ListID: l.ID}); err != nil {
+		t.Fatal(err)
+	} else if len(rows) != 2 {
+		t.Errorf("%d leads left after a dry-run, want both", len(rows))
+	}
+}
+
+func TestClearListLeadsRejectsAMissingList(t *testing.T) {
+	st := newTestStore(t)
+	if _, err := st.ClearListLeads(context.Background(), ListClearOptions{ListID: 999999}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("ClearListLeads on a missing list = %v, want ErrNotFound", err)
+	}
+	if _, err := st.ClearListLeads(context.Background(), ListClearOptions{}); err == nil {
+		t.Error("ClearListLeads accepted a zero list id")
 	}
 }

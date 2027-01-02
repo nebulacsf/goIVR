@@ -45,6 +45,22 @@ goivr run --campaign promo --yes                    # marca todas las ACTIVE
 los contadores de leads ni de llamadas, y escriben el lote entero en una sola
 transacción (todo-o-nada).
 
+Para **recargar** una lista que ya existe con el CSV corregido o del día, sin
+borrarla ni cambiarle el nombre, `import --replace` la vacía antes de insertar:
+
+```bash
+goivr import --campaign promo --list 2026-06-01 --replace --file leads.csv
+```
+
+La fila de la lista sobrevive (mismo id, `status` y `source`), y con ella sus
+leads `INTERESTED_1`: un número que vuelve a aparecer en el CSV nuevo se cuenta
+como duplicado en vez de resucitar como `PENDING`, así que no se le llama ni se
+le manda un segundo webhook. No hace falta `lists delete`. Si la lista tiene
+llamadas en vuelo (`DIALING`/`RINGING`/`IN_CALL`) el vaciado se niega: para el
+`run` con `goivr stop` o añade `--force`. `--dry-run` informa de cuántos leads
+saldrían y cuántos `INTERESTED_1` se quedan, sin escribir nada. `call_logs` y
+`webhook_queue` nunca se tocan.
+
 Cada lista deduplica por `(list, phone)`, así que el mismo número puede volver a
 marcarse en una lista posterior; el importador avisa si un número ya está en
 otra lista `ACTIVE` de la campaña. Borrar una lista (`lists delete`) elimina sus

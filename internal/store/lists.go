@@ -448,6 +448,129 @@ func (s *Store) ListDeleteImpact(ctx context.Context, listID int64) (ListDeleteI
 	return imp, nil
 }
 
+// ListClearOptions is the selection of `import --replace`: which list is
+// emptied, whether stale transient states may be discarded and whether the
+// caller only wants the counts.
+type ListClearOptions struct {
+	ListID int64
+	Force  bool
+	DryRun bool
+}
+
+// ListClearResult is what ClearListLeads removed and what it kept. It mirrors
+// ListDeleteImpact, minus the part about the list itself going away: the list
+// survives a clear.
+type ListClearResult struct {
+	ListID          int64
+	ListName        string
+	Removed         int
+	KeptInterested  int
+	Transient       int
+	Calls           int
+	WebhooksPending int
+	Applied         bool
+}
+
+// ClearListLeads empties the leads of one list so a fresh CSV can be imported
+// into it under the same name, which is what `goivr import --replace` does
+// before its insert loop.
+//
+// The list ROW is deliberately kept: call_logs.list_id and webhook_queue.list_id
+// are plain columns with no foreign key, and deleting the row (DeleteList) is
+// what leaves them pointing at an id that no longer exists. Clearing the leads
+// instead keeps the id, the name, the status and the source of the list, so the
+// audit trail keeps resolving and the next import lands on the same row.
+//
+// INTERESTED_1 leads are never deleted: they are what `export
+// --only-interested` prints, and a callee who already pressed 1 must not be
+// dialed (and sent a second webhook) because the list was reloaded. The DELETE
+// carries `state <> 'INTERESTED_1'` for exactly that reason, and the ON
+// CONFLICT (list_id, phone) DO NOTHING of the following import then treats a
+// repeated phone as a duplicate instead of reviving it as PENDING.
+//
+// Leads in DIALING/RINGING/IN_CALL are claimed by a running dialer that holds
+// them in memory: removing them would leave the call with no row to write its
+// outcome into. That is refused unless Force is set, the same criterion
+// ResetLeads applies.
+func (s *Store) ClearListLeads(ctx context.Context, opts ListClearOptions) (ListClearResult, error) {
+	res := ListClearResult{ListID: opts.ListID}
+	if opts.ListID <= 0 {
+		return res, errors.New("store: clear needs a list id")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return res, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	err = tx.QueryRowContext(ctx, `SELECT name FROM lists WHERE id = ?`, opts.ListID).Scan(&res.ListName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return res, ErrNotFound
+	}
+	if err != nil {
+		return res, fmt.Errorf("store: clear list %d: %w", opts.ListID, err)
+	}
+
+	byState := map[LeadState]int{}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT state, COUNT(*) FROM leads WHERE list_id = ? GROUP BY state`, opts.ListID)
+	if err != nil {
+		return res, fmt.Errorf("store: clear list %d breakdown: %w", opts.ListID, err)
+	}
+	total := 0
+	for rows.Next() {
+		var (
+			st string
+			n  int
+		)
+		if err := rows.Scan(&st, &n); err != nil {
+			rows.Close()
+			return res, err
+		}
+		byState[LeadState(st)] = n
+		total += n
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return res, err
+	}
+	res.KeptInterested = byState[StateInterested]
+	res.Removed = total - res.KeptInterested
+	for _, t := range TransientStates {
+		res.Transient += byState[t]
+	}
+
+	// The audit counters are reported so the operator sees what a reload leaves
+	// behind: call_logs and webhook_queue are never touched by a clear.
+	if err := tx.QueryRowContext(ctx,
+		`SELECT (SELECT COUNT(*) FROM call_logs WHERE list_id = ?),
+		        (SELECT COUNT(*) FROM webhook_queue WHERE list_id = ? AND state IN (?, ?))`,
+		opts.ListID, opts.ListID, WebhookPending, WebhookSending).
+		Scan(&res.Calls, &res.WebhooksPending); err != nil {
+		return res, fmt.Errorf("store: list %d clear audit counts: %w", opts.ListID, err)
+	}
+
+	if res.Transient > 0 && !opts.Force {
+		return res, fmt.Errorf(
+			"store: list %q has %d lead(s) in DIALING/RINGING/IN_CALL (a `goivr run` may be active): "+
+				"stop it first with `goivr stop` or pass --force",
+			res.ListName, res.Transient)
+	}
+	if opts.DryRun {
+		return res, nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM leads WHERE list_id = ? AND state <> ?`,
+		opts.ListID, string(StateInterested)); err != nil {
+		return res, fmt.Errorf("store: clear list %q leads: %w", res.ListName, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return res, fmt.Errorf("store: clear list %q leads: %w", res.ListName, err)
+	}
+	res.Applied = true
+	return res, nil
+}
+
 // DeleteList removes a list and, by the ON DELETE CASCADE on leads.list_id, its
 // leads. call_logs and webhook_queue carry phone, name and list_id inside the
 // row and hold no foreign key to leads, so the audit trail and the pending

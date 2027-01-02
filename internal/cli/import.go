@@ -31,6 +31,8 @@ func newImportCmd(a *app) *cobra.Command {
 		fileFlags   []string
 		create      bool
 		createList  bool
+		replace     bool
+		force       bool
 		warnOverlap bool
 		minDigits   int
 		dryRun      bool
@@ -60,7 +62,21 @@ publish today's list, and retire yesterday's with
 
 Numbers already present in another ACTIVE list of the same campaign are called
 twice in the same run; the importer counts them and warns, but never blocks,
-because whether that is wrong is a business decision.`,
+because whether that is wrong is a business decision.
+
+--replace empties the target list before the CSV is inserted, so the file
+becomes the whole content of the list instead of being added to it. This is how
+today's list is reloaded under the same name. The list itself survives — its id,
+name, status and source stay — and so do its INTERESTED_1 leads: a callee who
+already pressed 1 is never dialed again (nor sent a second webhook) by a reload,
+and a phone that comes back in the new CSV is counted as a duplicate instead of
+being revived as PENDING. call_logs and webhook_queue are never touched.
+
+--replace refuses to run while the list has leads in DIALING/RINGING/IN_CALL,
+because an active dialer holds them in memory: stop the run with
+` + "`goivr stop`" + ` first, or pass --force if you know the states are stale.
+--dry-run reports how many leads would be removed and how many INTERESTED_1
+would be kept, without writing anything.`,
 		Args: cobra.MinimumNArgs(0),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			st, err := a.requireStore()
@@ -145,12 +161,37 @@ because whether that is wrong is a business decision.`,
 				}
 			}
 
+			// --replace empties the list before the insert loop below, so the CSV
+			// becomes the whole content of the list instead of being added to
+			// it. The list row survives, and so do its INTERESTED_1 leads.
+			// Nothing is written when the list does not exist yet (nothing to
+			// clear) and nothing is written in --dry-run.
+			clear := store.ListClearResult{}
+			if replace && list.ID != 0 {
+				clear, err = st.ClearListLeads(ctx, store.ListClearOptions{
+					ListID: list.ID,
+					Force:  force,
+					DryRun: dryRun,
+				})
+				if err != nil {
+					return err
+				}
+			}
+
 			if dryRun {
 				fmt.Fprintf(out, "dry run: %d leads parsed, %d rows skipped", totalLeads, totalSkipped)
 				if multi {
 					fmt.Fprintf(out, " in %d files", len(results))
 				}
 				fmt.Fprintf(out, ", campaign %s (id %d), list %s (id %d)\n", c.Name, c.ID, list.Name, list.ID)
+				if replace {
+					if list.ID == 0 {
+						fmt.Fprintln(out, "  replace: the list does not exist yet, nothing to clear")
+					} else {
+						fmt.Fprintf(out, "  replace: would remove %d leads, keep %d INTERESTED_1\n",
+							clear.Removed, clear.KeptInterested)
+					}
+				}
 				if multi {
 					for _, r := range results {
 						fmt.Fprintf(out, "  %s: parsed %d, malformed %d\n", r.path, len(r.leads), len(r.skipped))
@@ -177,6 +218,10 @@ because whether that is wrong is a business decision.`,
 
 			fmt.Fprintf(out, "campaign: %s (id %d)\n", c.Name, c.ID)
 			fmt.Fprintf(out, "list: %s (id %d)\n", list.Name, list.ID)
+			if replace {
+				fmt.Fprintf(out, "leads removed by --replace: %d\n", clear.Removed)
+				fmt.Fprintf(out, "INTERESTED_1 kept: %d\n", clear.KeptInterested)
+			}
 			if multi {
 				fmt.Fprintf(out, "files: %d\n", len(results))
 			}
@@ -217,6 +262,8 @@ because whether that is wrong is a business decision.`,
 	cmd.Flags().StringVar(&campaignRef, "campaign", "", "campaign id or name (required)")
 	cmd.Flags().StringVar(&listName, "list", "", "list to import into (default: a list named after the campaign)")
 	cmd.Flags().BoolVar(&createList, "create-list", false, "create --list when it does not exist")
+	cmd.Flags().BoolVar(&replace, "replace", false, "empty the list before inserting, keeping the list and its INTERESTED_1 leads")
+	cmd.Flags().BoolVar(&force, "force", false, "with --replace: clear even if leads are DIALING/RINGING/IN_CALL")
 	cmd.Flags().BoolVar(&warnOverlap, "warn-overlap", true, "warn when numbers also exist in another ACTIVE list of the campaign")
 	cmd.Flags().StringArrayVar(&fileFlags, "file", nil, "CSV file with phone numbers, repeatable (paths can also be positional arguments)")
 	cmd.Flags().BoolVar(&create, "create", false, "create the campaign when it does not exist")
